@@ -1385,9 +1385,10 @@ constexpr float kRopeBase = 10000.0f;
 
 struct BuildOpts {
     bool merged = false;
-    bool drop_indexer = false;   // indexer configured but tensors missing
-    bool drop_ssm_a = false;     // no ssm_a at all on layer 0
-    bool bad_out_shape = false;  // ssm_out with the wrong output width
+    bool drop_indexer = false;     // indexer configured but tensors missing
+    bool drop_ssm_a = false;       // no ssm_a at all on layer 0
+    bool bad_out_shape = false;    // ssm_out with the wrong output width
+    bool transposed_conv = false;  // ssm_conv1d written as [C, K] instead of [K, C]
     uint32_t ple_layer = synth::kPleLayer;
     uint32_t block_count = synth::kL;
 };
@@ -1576,7 +1577,11 @@ struct SynthModel {
                     t2(b + "ssm_beta.weight", M(b + "ssm_beta.weight"));
                     t2(b + "ssm_alpha.weight", M(b + "ssm_alpha.weight"));
                 }
-                vf(b + "ssm_conv1d.weight", {kConvK, C}, V(b + "ssm_conv1d.weight"));
+                if (o.transposed_conv && il == 0) {
+                    vf(b + "ssm_conv1d.weight", {C, kConvK}, V(b + "ssm_conv1d.weight"));
+                } else {
+                    vf(b + "ssm_conv1d.weight", {kConvK, C}, V(b + "ssm_conv1d.weight"));
+                }
                 vf(b + "ssm_dt.bias", {kNv}, V(b + "ssm_dt.bias"));
                 // Real qwen4exp GGUFs store blk.N.ssm_a without ".weight"; the
                 // separate layout uses the ".weight" fallback on layer 2.
@@ -2120,6 +2125,10 @@ static void test_model_unload_and_guards() {
     o.bad_out_shape = true;
     CHECK(!load_engine(eng, sm.write("synth_badshape", o), &err) && err.find("ssm_out") != std::string::npos);
     CHECK(eng.allocated_bytes() == 0);
+    o = BuildOpts();
+    o.transposed_conv = true;
+    CHECK(!load_engine(eng, sm.write("synth_transconv", o), &err) && err.find("ssm_conv1d") != std::string::npos);
+    CHECK(eng.allocated_bytes() == 0);
     // PLE layer comes from hp.ple_layers (moving it to il = 2 loads il = 2 weights).
     o = BuildOpts();
     o.ple_layer = 2;
@@ -2137,6 +2146,69 @@ static void test_model_unload_and_guards() {
     co.max_gpu_bytes = 1 << 20;
     CHECK(!capped.load(g_unmerged_path, co, &err) && err.find("max_gpu_bytes") != std::string::npos);
     CHECK(capped.allocated_bytes() == 0);
+
+    // Multi-ubatch mid-prefill failure poisons sequence state until reset_state().
+    // With max_ubatch = 2 and ratio = 4, chunk 0 (pos 0..1, nb = 0) does not allocate
+    // QSA indexer score/mask buffers while chunk 1 (pos 2..3, nb = 1) adds two buffers
+    // (>= 2 minimum MTLBuffer quanta). Coarse binary search + 1-byte pad buffers pin
+    // remaining headroom below 1 buffer quantum regardless of device page rounding.
+    Qwen4Engine partial;
+    EngineOptions po;
+    po.max_ctx = 64;
+    po.max_ubatch = 2;
+    po.max_gpu_bytes = resident + (32ull << 20);
+    CHECK_MSG(partial.load(g_unmerged_path, po, &err), err);
+    const uint64_t avail = po.max_gpu_bytes - partial.allocated_bytes();
+    uint64_t lo = 0, hi = avail;
+    while (lo + 16384 < hi) {
+        const uint64_t mid = ((lo + hi) / 2) & ~16383ull;
+        if (mid <= lo) break;
+        MetalBuffer hold;
+        bool ok = partial.context().alloc(mid, &hold, &err) && partial.reset_state(&err) &&
+                  partial.forward({g_prompt.data(), 2}, &l, &err);
+        if (ok) lo = mid;
+        else hi = mid;
+    }
+    CHECK_MSG(lo > 0, "failed to bracket chunk-0 GPU headroom");
+    {
+        MetalBuffer hold;
+        CHECK_MSG(partial.context().alloc(lo, &hold, &err), err);
+        std::vector<MetalBuffer> pads;
+        bool saw_chunk0_fail = false;
+        for (uint64_t step = 65536; step >= 1; step >>= 1) {
+            while (pads.size() < 256) {
+                MetalBuffer pad;
+                if (!partial.context().alloc(step, &pad, &err)) break;
+                pads.push_back(std::move(pad));
+                CHECK_MSG(partial.reset_state(&err), err);
+                if (!partial.forward({g_prompt.data(), 2}, &l, &err)) {
+                    // Chunk 0 failed on host alloc: n_past stays 0, logits cleared, state NOT poisoned.
+                    CHECK(partial.n_past() == 0 && l.empty());
+                    saw_chunk0_fail = true;
+                    pads.pop_back();
+                    break;
+                }
+            }
+        }
+        CHECK_MSG(saw_chunk0_fail, "failed to tighten headroom below one GPU buffer quantum");
+        // Verify chunk-0 failure did NOT poison state_ok (succeeds without reset_state()).
+        CHECK_MSG(partial.forward({g_prompt.data(), 2}, &l, &err), "chunk-0 failure must not poison state: " + err);
+        // Now chunk 0 (nb = 0) fits, and chunk 1 (nb = 1, +2 buffers) MUST fail after commit.
+        CHECK_MSG(partial.reset_state(&err), err);
+        err.clear();
+        CHECK(!partial.forward({g_prompt.data(), 4}, &l, &err));
+        CHECK_MSG(partial.n_past() == 2, "expected chunk 0 committed (n_past==2), got " + std::to_string(partial.n_past()));
+        CHECK_MSG(l.empty(), "partial failure must clear stale logits");
+        CHECK_MSG(err.find("partial prefill") != std::string::npos && err.find("reset_state") != std::string::npos, err);
+    }
+    // Even after releasing hold+pads, retrying without reset_state() must fail closed.
+    err.clear();
+    CHECK(!partial.forward({g_prompt.data(), 1}, &l, &err) && err.find("reset_state") != std::string::npos);
+    CHECK_MSG(partial.reset_state(&err), err);
+    CHECK(partial.n_past() == 0);
+    CHECK_MSG(partial.forward({g_prompt.data(), 4}, &l, &err), err);
+    partial.unload();
+    CHECK(partial.allocated_bytes() == 0);
 }
 
 // ===========================================================================
@@ -2419,12 +2491,35 @@ static void test_cli() {
     CHECK_MSG(rc == 0, eout);
     rc = run_cmd(bin + samp, &out2, &eout);
     CHECK(rc == 0 && out == out2 && !out.empty());
+    // Context-full auto-reset in --chat resets and still answers the current turn.
+    const std::string in_full = tmp_path("chat_full.txt");
+    const std::string script_full = "hello world\nhello\n/exit\n";
+    write_file(in_full, std::vector<uint8_t>(script_full.begin(), script_full.end()));
+    std::string turn1_txt, turn2_txt;
+    format_chat({{"user", "hello world"}}, false, &turn1_txt, nullptr);
+    format_chat({{"user", "hello"}}, false, &turn2_txt, nullptr);
+    rc = run_cmd(bin + " --model '" + g_merged_path + "' --max-ctx 40 --chat --temp 0 --max-tokens 4 --no-think < '" +
+                     in_full + "'",
+                 &out, &eout);
+    CHECK_MSG(rc == 0, eout);
+    CHECK_MSG(eout.find("resetting conversation") != std::string::npos, eout);
+    const std::string want_full =
+        greedy_text(g_merged_path, turn1_txt, 4) + "\n" + greedy_text(g_merged_path, turn2_txt, 4) + "\n";
+    CHECK_MSG(out == want_full, "CLI --chat context-full reset dropped or altered turn 2");
+    // A single turn exceeding max_ctx alone is reported clearly and skipped without crashing.
+    rc = run_cmd(bin + " --model '" + g_merged_path + "' --max-ctx 20 --chat --temp 0 --max-tokens 4 --no-think < '" +
+                     in_full + "'",
+                 &out, &eout);
+    CHECK_MSG(rc == 0 && eout.find("exceeds max_ctx") != std::string::npos, eout);
     // Guardrails and usage errors.
     rc = run_cmd(bin + model + " --prompt hi --min-free-gb 1000000", &out, &eout);
     CHECK_MSG(rc == 1 && eout.find("load failed") != std::string::npos &&
                   eout.find("min_free_ram_bytes") != std::string::npos,
               eout);
     rc = run_cmd(bin + model + " --prompt hi --max-gpu-gb 0.0001", &out, &eout);
+    CHECK_MSG(rc == 1 && eout.find("max_gpu_bytes") != std::string::npos, eout);
+    // Tiny positive --max-gpu-gb must NOT truncate to 0 (uncapped).
+    rc = run_cmd(bin + model + " --prompt hi --max-gpu-gb 1e-10", &out, &eout);
     CHECK_MSG(rc == 1 && eout.find("max_gpu_bytes") != std::string::npos, eout);
     CHECK(run_cmd(bin + model + " --prompt hi --chat", &out, &eout) == 2);
     CHECK(run_cmd(bin + model + " --prompt hi --top-p 0", &out, &eout) == 2);

@@ -242,10 +242,12 @@ int parse_gen_args(int argc, char** argv, GenOptions* o) {
             o->sampling.seed = u;
         } else if (a == "--max-gpu-gb") {
             if (!parse_f64_arg(val(), &f) || f < 0 || f > 1e6) return bad("--max-gpu-gb");
-            o->engine.max_gpu_bytes = static_cast<uint64_t>(f * 1073741824.0);
+            o->engine.max_gpu_bytes =
+                f == 0.0 ? 0 : std::max<uint64_t>(1, static_cast<uint64_t>(std::ceil(f * 1073741824.0)));
         } else if (a == "--min-free-gb") {
             if (!parse_f64_arg(val(), &f) || f < 0 || f > 1e6) return bad("--min-free-gb");
-            o->engine.min_free_ram_bytes = static_cast<uint64_t>(f * 1073741824.0);
+            o->engine.min_free_ram_bytes =
+                f == 0.0 ? 0 : std::max<uint64_t>(1, static_cast<uint64_t>(std::ceil(f * 1073741824.0)));
         } else if (a == "--help" || a == "-h") {
             usage(stdout);
             std::exit(0);
@@ -405,31 +407,45 @@ int run_generate(int argc, char** argv) {
             continue;
         }
         if (line.empty()) continue;
-        std::string text;
-        std::vector<int32_t> ids;
-        if (fresh) {
+        auto encode_fresh = [&](const std::string& msg, std::vector<int32_t>* out_ids) -> bool {
             std::vector<q4m::ChatMessage> msgs;
             if (!o.system.empty()) msgs.push_back({"system", o.system});
-            msgs.push_back({"user", line});
-            if (!q4m::format_chat(msgs, o.think, &text, &err)) return gen_fail(err);
+            msgs.push_back({"user", msg});
+            std::string formatted;
+            if (!q4m::format_chat(msgs, o.think, &formatted, &err)) return false;
+            out_ids->clear();
+            return encode(formatted, out_ids);
+        };
+        std::vector<int32_t> ids;
+        if (fresh) {
+            if (!encode_fresh(line, &ids)) return gen_fail("encode: " + err);
         } else {
             // Close the previous assistant turn, then append the new user turn.
             const int32_t im_end = tok.token_id("<|im_end|>");
             if (last >= 0) ids.push_back(last);  // sampled but not yet fed (stop token or truncation)
+            std::string text;
             if (last < 0 || last != im_end) text = "<|im_end|>";
             std::string turn;
             if (!q4m::format_chat({{"user", line}}, o.think, &turn, &err)) return gen_fail(err);
             text += "\n" + turn;
+            std::vector<int32_t> more;
+            if (!encode(text, &more)) return gen_fail("encode: " + err);
+            ids.insert(ids.end(), more.begin(), more.end());
         }
-        std::vector<int32_t> more;
-        if (!encode(text, &more)) return gen_fail("encode: " + err);
-        ids.insert(ids.end(), more.begin(), more.end());
         if (static_cast<uint64_t>(eng.n_past()) + ids.size() + 1 > eng.max_ctx()) {
-            std::fprintf(stderr, "chat: context full (%u tokens); conversation reset\n", eng.n_past());
-            if (!eng.reset_state(&err)) return gen_fail(err);
-            fresh = true;
-            last = -1;
-            continue;
+            if (!fresh) {
+                std::fprintf(stderr, "chat: context full (%u tokens); resetting conversation and retrying turn\n",
+                             eng.n_past());
+                if (!eng.reset_state(&err)) return gen_fail(err);
+                fresh = true;
+                last = -1;
+                if (!encode_fresh(line, &ids)) return gen_fail("encode: " + err);
+            }
+            if (ids.size() + 1 > eng.max_ctx()) {
+                std::fprintf(stderr, "chat: message alone (%zu tokens) exceeds max_ctx (%u); skipped\n", ids.size(),
+                             eng.max_ctx());
+                continue;
+            }
         }
         const uint32_t room = eng.max_ctx() - eng.n_past() - static_cast<uint32_t>(ids.size());
         if (!g.run(ids, std::min(o.max_tokens, room), &last, &err)) return gen_fail(err);

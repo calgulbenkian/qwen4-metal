@@ -245,6 +245,26 @@ struct Qwen4Engine::Impl {
         return true;
     }
 
+    // Depthwise conv1d filter: GGML shape [K, C] or [K, 1, C] (never transposed [C, K]).
+    bool load_conv_vec(const std::string& name, uint64_t K, uint64_t C, Vec* v, std::string* err) {
+        const GGUFTensorInfo* ti = find(name);
+        if (!ti) {
+            set_err(err, "load: missing tensor '" + name + "'");
+            return false;
+        }
+        const bool ok_shape = ti->ne[0] == K &&
+                              ((ti->ne[1] == C && ti->ne[2] == 1) || (ti->ne[1] == 1 && ti->ne[2] == C)) &&
+                              ti->ne[3] == 1;
+        if (!ok_shape) {
+            set_err(err, "load: tensor '" + name + "' has shape [" + std::to_string(ti->ne[0]) + ", " +
+                             std::to_string(ti->ne[1]) + ", " + std::to_string(ti->ne[2]) + "], expected [" +
+                             std::to_string(K) + ", " + std::to_string(C) + "] or [" + std::to_string(K) + ", 1, " +
+                             std::to_string(C) + "]");
+            return false;
+        }
+        return load_vec(name, {K * C}, v, err);
+    }
+
     // hc_{attn,ffn} or the final output_hc head (prefix without the trailing '_').
     bool load_hc(const std::string& prefix, bool with_inject, HcW* w, std::string* err) {
         const uint64_t n = hp.n_embd, hc = hp.hc_count, lr = hp.hc_lowrank, HD = n * hc;
@@ -296,7 +316,7 @@ struct Qwen4Engine::Impl {
         }
         std::string dt_name = blk(il, "ssm_dt.bias");
         if (!find(dt_name) && find(blk(il, "ssm_dt.weight"))) dt_name = blk(il, "ssm_dt.weight");
-        return load_vec(blk(il, "ssm_conv1d.weight"), {C * d.conv_kernel}, &L.conv, err) &&
+        return load_conv_vec(blk(il, "ssm_conv1d.weight"), d.conv_kernel, C, &L.conv, err) &&
                load_vec(dt_name, {H}, &L.dt, err) && load_vec(a_name, {H}, &L.ssm_a, err) &&
                load_vec(blk(il, "ssm_norm.weight"), {d.head_v_dim}, &L.ssm_norm, err) &&
                load_mat(blk(il, "ssm_out.weight"), VD, n, &L.ssm_out, err) && L.gdn_state.init(ctx, d, err);
@@ -440,7 +460,7 @@ struct Qwen4Engine::Impl {
                load_vec(blk(il, "ple_norm_key.weight"), {C, n}, &L.ple_nk, err) &&
                load_vec(blk(il, "ple_norm_query.weight"), {C, n}, &L.ple_nq, err) &&
                load_vec(blk(il, "ple_norm_conv.weight"), {C, n}, &L.ple_nc, err) &&
-               load_vec(blk(il, "ple_conv1d.weight"), {C * ple_dims.conv_kernel}, &L.ple_conv, err) &&
+               load_conv_vec(blk(il, "ple_conv1d.weight"), ple_dims.conv_kernel, C, &L.ple_conv, err) &&
                L.ple_state.init(ctx, ple_dims, err);
     }
 
@@ -641,7 +661,7 @@ struct Qwen4Engine::Impl {
             return false;
         }
         if (!state_ok) {
-            set_err(err, "engine: sequence state is invalid after a GPU failure; call reset_state()");
+            set_err(err, "engine: sequence state is invalid after a partial or GPU failure; call reset_state()");
             return false;
         }
         if (tokens.empty() || !logits) {
@@ -665,7 +685,17 @@ struct Qwen4Engine::Impl {
         for (size_t t0 = 0; t0 < T;) {
             const uint32_t c = static_cast<uint32_t>(std::min<size_t>(opt.max_ubatch, T - t0));
             float* dst = all_logits ? logits->data() + t0 * n_vocab : logits->data();
-            if (!forward_chunk(tokens.data() + t0, c, all_logits, dst, err)) return false;
+            if (!forward_chunk(tokens.data() + t0, c, all_logits, dst, err)) {
+                logits->clear();
+                if (t0 > 0) {
+                    state_ok = false;
+                    if (err) {
+                        *err += " (partial prefill committed after " + std::to_string(t0) +
+                                " tokens; call reset_state())";
+                    }
+                }
+                return false;
+            }
             t0 += c;
         }
         return true;
