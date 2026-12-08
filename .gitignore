@@ -1,0 +1,8 @@
+build/
+models/
+*.gguf
+*.bin
+*.metallib
+*.air
+*.o
+.DS_Store
