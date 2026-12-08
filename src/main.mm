@@ -1,16 +1,25 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <iostream>
 #include <map>
 #include <string>
 #include <vector>
 
+#include <unistd.h>
+
 #include "dequant.hpp"
 #include "engram.hpp"
 #include "gguf.hpp"
+#include "qwen4_model.hpp"
+#include "sampler.hpp"
 #include "tokenizer.hpp"
 
 namespace {
@@ -119,6 +128,335 @@ int run_inspect(const char* path) {
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+// Generation (--prompt / --chat)
+// ---------------------------------------------------------------------------
+struct GenOptions {
+    std::string model;
+    std::string prompt;
+    std::string system;
+    bool have_prompt = false;
+    bool chat = false;
+    bool think = true;
+    bool raw = false;
+    uint32_t max_tokens = 512;
+    q4m::EngineOptions engine;
+    q4m::SamplerParams sampling;
+};
+
+void usage(FILE* f) {
+    std::fprintf(f,
+                 "usage:\n"
+                 "  qwen4-metal --version\n"
+                 "  qwen4-metal --inspect <gguf_path>\n"
+                 "  qwen4-metal --model <gguf_path> (--prompt <text> | --chat) [options]\n"
+                 "options:\n"
+                 "  --system <text>     system message (chat template)\n"
+                 "  --think | --no-think  enable / disable the <think> block (default: --think)\n"
+                 "  --raw               feed --prompt verbatim (no chat template)\n"
+                 "  --max-tokens N      tokens to generate per reply (default 512)\n"
+                 "  --max-ctx N         context capacity in tokens (default 4096)\n"
+                 "  --ubatch N          prefill micro-batch tokens (default 256)\n"
+                 "  --temp F --top-p F --min-p F --top-k N --seed N\n"
+                 "                      sampling (defaults 0.7 / 0.95 / 0.08 / 0; --temp 0 = greedy)\n"
+                 "  --max-gpu-gb F      cap on GPU memory (0 = uncapped)\n"
+                 "  --min-free-gb F     refuse to load unless this much host RAM stays free\n"
+                 "Generated text goes to stdout; telemetry goes to stderr. Nothing is written to disk.\n");
+}
+
+bool parse_u64_arg(const char* s, uint64_t* out) {
+    if (!s || !*s || *s == '-') return false;
+    char* end = nullptr;
+    errno = 0;
+    const unsigned long long v = std::strtoull(s, &end, 10);
+    if (errno != 0 || !end || *end != '\0') return false;
+    *out = v;
+    return true;
+}
+
+bool parse_f64_arg(const char* s, double* out) {
+    if (!s || !*s) return false;
+    char* end = nullptr;
+    errno = 0;
+    const double v = std::strtod(s, &end);
+    if (errno != 0 || !end || *end != '\0' || !std::isfinite(v)) return false;
+    *out = v;
+    return true;
+}
+
+// Returns 0 on success, 2 on a usage error.
+int parse_gen_args(int argc, char** argv, GenOptions* o) {
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = argv[i];
+        auto val = [&]() -> const char* { return i + 1 < argc ? argv[++i] : nullptr; };
+        auto bad = [&](const char* what) {
+            std::fprintf(stderr, "qwen4-metal: invalid or missing value for %s\n", what);
+            return 2;
+        };
+        uint64_t u = 0;
+        double f = 0;
+        if (a == "--model" || a == "-m") {
+            const char* v = val();
+            if (!v) return bad("--model");
+            o->model = v;
+        } else if (a == "--prompt" || a == "-p") {
+            const char* v = val();
+            if (!v) return bad("--prompt");
+            o->prompt = v;
+            o->have_prompt = true;
+        } else if (a == "--system") {
+            const char* v = val();
+            if (!v) return bad("--system");
+            o->system = v;
+        } else if (a == "--chat") {
+            o->chat = true;
+        } else if (a == "--think") {
+            o->think = true;
+        } else if (a == "--no-think") {
+            o->think = false;
+        } else if (a == "--raw") {
+            o->raw = true;
+        } else if (a == "--max-tokens") {
+            if (!parse_u64_arg(val(), &u) || u > (1u << 24)) return bad("--max-tokens");
+            o->max_tokens = static_cast<uint32_t>(u);
+        } else if (a == "--max-ctx") {
+            if (!parse_u64_arg(val(), &u) || u == 0 || u > (1u << 24)) return bad("--max-ctx");
+            o->engine.max_ctx = static_cast<uint32_t>(u);
+        } else if (a == "--ubatch") {
+            if (!parse_u64_arg(val(), &u) || u == 0 || u > 65536) return bad("--ubatch");
+            o->engine.max_ubatch = static_cast<uint32_t>(u);
+        } else if (a == "--temp") {
+            if (!parse_f64_arg(val(), &f) || f < 0) return bad("--temp");
+            o->sampling.temperature = static_cast<float>(f);
+        } else if (a == "--top-p") {
+            if (!parse_f64_arg(val(), &f)) return bad("--top-p");
+            o->sampling.top_p = static_cast<float>(f);
+        } else if (a == "--min-p") {
+            if (!parse_f64_arg(val(), &f)) return bad("--min-p");
+            o->sampling.min_p = static_cast<float>(f);
+        } else if (a == "--top-k") {
+            if (!parse_u64_arg(val(), &u) || u > 0x7FFFFFFF) return bad("--top-k");
+            o->sampling.top_k = static_cast<int32_t>(u);
+        } else if (a == "--seed") {
+            if (!parse_u64_arg(val(), &u)) return bad("--seed");
+            o->sampling.seed = u;
+        } else if (a == "--max-gpu-gb") {
+            if (!parse_f64_arg(val(), &f) || f < 0 || f > 1e6) return bad("--max-gpu-gb");
+            o->engine.max_gpu_bytes =
+                f == 0.0 ? 0 : std::max<uint64_t>(1, static_cast<uint64_t>(std::ceil(f * 1073741824.0)));
+        } else if (a == "--min-free-gb") {
+            if (!parse_f64_arg(val(), &f) || f < 0 || f > 1e6) return bad("--min-free-gb");
+            o->engine.min_free_ram_bytes =
+                f == 0.0 ? 0 : std::max<uint64_t>(1, static_cast<uint64_t>(std::ceil(f * 1073741824.0)));
+        } else if (a == "--help" || a == "-h") {
+            usage(stdout);
+            std::exit(0);
+        } else {
+            std::fprintf(stderr, "qwen4-metal: unknown argument '%s'\n", a.c_str());
+            usage(stderr);
+            return 2;
+        }
+    }
+    std::string err;
+    if (o->model.empty()) {
+        std::fprintf(stderr, "qwen4-metal: --model is required\n");
+        return 2;
+    }
+    if (o->chat == o->have_prompt) {
+        std::fprintf(stderr, "qwen4-metal: pass exactly one of --prompt or --chat\n");
+        return 2;
+    }
+    if (o->chat && o->raw) {
+        std::fprintf(stderr, "qwen4-metal: --raw applies to --prompt only\n");
+        return 2;
+    }
+    if (!o->sampling.valid(&err)) {
+        std::fprintf(stderr, "qwen4-metal: %s\n", err.c_str());
+        return 2;
+    }
+    return 0;
+}
+
+double secs_since(std::chrono::steady_clock::time_point t0) {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
+
+struct Telemetry {
+    uint64_t prefill_tokens = 0, decode_tokens = 0;
+    double prefill_s = 0, decode_s = 0;
+};
+
+void print_telemetry(const Telemetry& t, q4m::Qwen4Engine& eng) {
+    auto rate = [](uint64_t n, double s) { return s > 0 ? static_cast<double>(n) / s : 0.0; };
+    std::fprintf(stderr,
+                 "stats: prefill %llu tok in %.3f s (%.2f tok/s) | decode %llu tok in %.3f s (%.2f tok/s) | "
+                 "gpu resident %.1f MB | engram nvme rows %llu bytes %llu | ctx %u/%u\n",
+                 static_cast<unsigned long long>(t.prefill_tokens), t.prefill_s, rate(t.prefill_tokens, t.prefill_s),
+                 static_cast<unsigned long long>(t.decode_tokens), t.decode_s, rate(t.decode_tokens, t.decode_s),
+                 static_cast<double>(eng.allocated_bytes()) / (1024.0 * 1024.0),
+                 static_cast<unsigned long long>(eng.engram_rows_read()),
+                 static_cast<unsigned long long>(eng.engram_bytes_read()), eng.n_past(), eng.max_ctx());
+}
+
+struct Generator {
+    q4m::Qwen4Engine& eng;
+    const q4m::Tokenizer& tok;
+    q4m::Sampler sampler;
+    std::vector<int32_t> stops;
+    Telemetry tel;
+
+    bool is_stop(int32_t id) const { return std::find(stops.begin(), stops.end(), id) != stops.end(); }
+
+    // Prefills `prompt` then streams up to max_tokens sampled tokens to stdout.
+    // *last receives the final sampled token (a stop token, or a generated
+    // token that has not been fed back yet; -1 if nothing was sampled).
+    bool run(const std::vector<int32_t>& prompt, uint32_t max_tokens, int32_t* last, std::string* err) {
+        *last = -1;
+        std::vector<float> logits;
+        const auto t0 = std::chrono::steady_clock::now();
+        if (!eng.forward(prompt, &logits, err)) return false;
+        tel.prefill_s += secs_since(t0);
+        tel.prefill_tokens += prompt.size();
+        q4m::Utf8Stream utf8;
+        const auto t1 = std::chrono::steady_clock::now();
+        uint64_t fed = 0;
+        for (uint32_t i = 0; i < max_tokens; ++i) {
+            const int32_t id = sampler.sample(logits, err);
+            if (id < 0) return false;
+            *last = id;
+            if (is_stop(id)) break;
+            std::string piece;
+            if (!tok.decode_piece(id, &piece, err)) return false;
+            const std::string out = utf8.push(piece);
+            if (!out.empty()) {
+                std::fwrite(out.data(), 1, out.size(), stdout);
+                std::fflush(stdout);
+            }
+            if (i + 1 == max_tokens || eng.n_past() >= eng.max_ctx()) break;
+            const int32_t one[1] = {id};
+            if (!eng.forward(one, &logits, err)) return false;
+            ++fed;
+            *last = -1;
+        }
+        const std::string tail = utf8.finish();
+        if (!tail.empty()) std::fwrite(tail.data(), 1, tail.size(), stdout);
+        std::fflush(stdout);
+        tel.decode_s += secs_since(t1);
+        tel.decode_tokens += fed;
+        return true;
+    }
+};
+
+int gen_fail(const std::string& msg) {
+    std::fprintf(stderr, "qwen4-metal: %s\n", msg.c_str());
+    return 1;
+}
+
+int run_generate(int argc, char** argv) {
+    GenOptions o;
+    if (const int rc = parse_gen_args(argc, argv, &o)) return rc;
+    std::string err;
+    q4m::Qwen4Engine eng;
+    const auto tl = std::chrono::steady_clock::now();
+    if (!eng.load(o.model, o.engine, &err)) return gen_fail("load failed: " + err);
+    std::fprintf(stderr, "load: %s in %.2f s (%u layers, vocab %u, gpu resident %.1f MB)\n", o.model.c_str(),
+                 secs_since(tl), eng.hparams().n_layer, eng.n_vocab(),
+                 static_cast<double>(eng.allocated_bytes()) / (1024.0 * 1024.0));
+    q4m::Tokenizer tok;
+    if (!tok.load(eng.model(), &err)) return gen_fail("tokenizer: " + err);
+    Generator g{eng, tok, q4m::Sampler(o.sampling), {}, {}};
+    for (int32_t id : {tok.eos_id(), tok.token_id("<|im_end|>"), tok.token_id("<|endoftext|>")}) {
+        if (id >= 0 && !g.is_stop(id)) g.stops.push_back(id);
+    }
+    auto encode = [&](const std::string& text, std::vector<int32_t>* ids) { return tok.encode(text, ids, &err, true); };
+
+    if (!o.chat) {
+        std::string text = o.prompt;
+        if (!o.raw) {
+            std::vector<q4m::ChatMessage> msgs;
+            if (!o.system.empty()) msgs.push_back({"system", o.system});
+            msgs.push_back({"user", o.prompt});
+            if (!q4m::format_chat(msgs, o.think, &text, &err)) return gen_fail(err);
+        }
+        std::vector<int32_t> ids;
+        if (!encode(text, &ids)) return gen_fail("encode: " + err);
+        if (ids.empty()) return gen_fail("prompt encodes to zero tokens");
+        int32_t last = -1;
+        if (!g.run(ids, o.max_tokens, &last, &err)) return gen_fail(err);
+        std::fputc('\n', stdout);
+        print_telemetry(g.tel, eng);
+        return 0;
+    }
+
+    // --chat: interactive private REPL (stdin lines; /reset, /exit). The
+    // conversation lives only in memory and in the engine state.
+    const bool tty = ::isatty(STDIN_FILENO) != 0;
+    bool fresh = true;
+    int32_t last = -1;
+    std::string line;
+    std::fprintf(stderr, "chat: type a message; /reset clears the conversation, /exit quits\n");
+    while (true) {
+        if (tty) std::fprintf(stderr, "> ");
+        if (!std::getline(std::cin, line)) break;
+        if (line == "/exit" || line == "/quit") break;
+        if (line == "/reset") {
+            if (!eng.reset_state(&err)) return gen_fail(err);
+            fresh = true;
+            last = -1;
+            std::fprintf(stderr, "chat: conversation reset\n");
+            continue;
+        }
+        if (line.empty()) continue;
+        auto encode_fresh = [&](const std::string& msg, std::vector<int32_t>* out_ids) -> bool {
+            std::vector<q4m::ChatMessage> msgs;
+            if (!o.system.empty()) msgs.push_back({"system", o.system});
+            msgs.push_back({"user", msg});
+            std::string formatted;
+            if (!q4m::format_chat(msgs, o.think, &formatted, &err)) return false;
+            out_ids->clear();
+            return encode(formatted, out_ids);
+        };
+        std::vector<int32_t> ids;
+        if (fresh) {
+            if (!encode_fresh(line, &ids)) return gen_fail("encode: " + err);
+        } else {
+            // Close the previous assistant turn, then append the new user turn.
+            const int32_t im_end = tok.token_id("<|im_end|>");
+            if (last >= 0) ids.push_back(last);  // sampled but not yet fed (stop token or truncation)
+            std::string text;
+            if (last < 0 || last != im_end) text = "<|im_end|>";
+            std::string turn;
+            if (!q4m::format_chat({{"user", line}}, o.think, &turn, &err)) return gen_fail(err);
+            text += "\n" + turn;
+            std::vector<int32_t> more;
+            if (!encode(text, &more)) return gen_fail("encode: " + err);
+            ids.insert(ids.end(), more.begin(), more.end());
+        }
+        if (static_cast<uint64_t>(eng.n_past()) + ids.size() + 1 > eng.max_ctx()) {
+            if (!fresh) {
+                std::fprintf(stderr, "chat: context full (%u tokens); resetting conversation and retrying turn\n",
+                             eng.n_past());
+                if (!eng.reset_state(&err)) return gen_fail(err);
+                fresh = true;
+                last = -1;
+                if (!encode_fresh(line, &ids)) return gen_fail("encode: " + err);
+            }
+            if (ids.size() + 1 > eng.max_ctx()) {
+                std::fprintf(stderr, "chat: message alone (%zu tokens) exceeds max_ctx (%u); skipped\n", ids.size(),
+                             eng.max_ctx());
+                continue;
+            }
+        }
+        const uint32_t room = eng.max_ctx() - eng.n_past() - static_cast<uint32_t>(ids.size());
+        if (!g.run(ids, std::min(o.max_tokens, room), &last, &err)) return gen_fail(err);
+        std::fputc('\n', stdout);
+        std::fflush(stdout);
+        fresh = false;
+    }
+    print_telemetry(g.tel, eng);
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -134,6 +472,11 @@ int main(int argc, char** argv) {
             }
             return run_inspect(argv[2]);
         }
+        if (argc > 1 && (std::strcmp(argv[1], "--help") == 0 || std::strcmp(argv[1], "-h") == 0)) {
+            usage(stdout);
+            return 0;
+        }
+        if (argc > 1) return run_generate(argc, argv);
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
         if (!dev) {
             std::fprintf(stderr, "qwen4-metal: no Metal device available\n");

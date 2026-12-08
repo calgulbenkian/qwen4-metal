@@ -1,9 +1,11 @@
 // C++ dispatch wrappers (see metal_ops.hpp for the contract).
 #include "metal_ops.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <vector>
 
 #include "metal_shaders.hpp"
 
@@ -319,27 +321,75 @@ bool moe_combine_shared(MetalContext& ctx, MetalBinding routed_out, MetalBinding
                       MetalGrid{kMetalEltThreads, 1, 1}, err);
 }
 
+namespace {
+
+bool swiglu_split(MetalContext& ctx, MetalBinding x, uint32_t n, uint32_t n_rows, MetalBinding y, std::string* err) {
+    uint64_t in_b = 0, out_b = 0;
+    if (n == 0 || n_rows == 0) return fail(ctx, err, "swiglu_split: invalid dims");
+    if (!f32_bytes(ctx, err, static_cast<uint64_t>(n) * 2, n_rows, "swiglu_split", &in_b) ||
+        !f32_bytes(ctx, err, n, n_rows, "swiglu_split", &out_b)) {
+        return false;
+    }
+    if (!need(ctx, err, x, in_b, "swiglu_split", "x") || !need(ctx, err, y, out_b, "swiglu_split", "y")) return false;
+    const MetalSplitParams p{n, n_rows, 0, 0};
+    return ctx.encode("kernel_swiglu_split", {x, y}, &p, sizeof(p),
+                      MetalGrid{ceil_div(out_b / kF, kMetalEltThreads), 1, 1}, MetalGrid{kMetalEltThreads, 1, 1}, err);
+}
+
+bool moe_combine_routed(MetalContext& ctx, MetalBinding routed_out, MetalBinding weights, uint32_t n_embd, uint32_t k,
+                        uint32_t T, MetalBinding out, std::string* err) {
+    if (n_embd == 0 || k == 0 || T == 0) return fail(ctx, err, "moe_combine_routed: invalid dims");
+    uint64_t r_bytes = 0, w_bytes = 0, o_bytes = 0;
+    if (!f32_bytes(ctx, err, static_cast<uint64_t>(n_embd) * k, T, "moe_combine_routed", &r_bytes) ||
+        !f32_bytes(ctx, err, k, T, "moe_combine_routed", &w_bytes) ||
+        !f32_bytes(ctx, err, n_embd, T, "moe_combine_routed", &o_bytes)) {
+        return false;
+    }
+    if (!need(ctx, err, routed_out, r_bytes, "moe_combine_routed", "routed_out") ||
+        !need(ctx, err, weights, w_bytes, "moe_combine_routed", "weights") ||
+        !need(ctx, err, out, o_bytes, "moe_combine_routed", "out")) {
+        return false;
+    }
+    const MetalCombineParams p{n_embd, k, T, 0};
+    return ctx.encode("kernel_moe_combine_routed", {routed_out, weights, out}, &p, sizeof(p),
+                      MetalGrid{ceil_div(o_bytes / kF, kMetalEltThreads), 1, 1}, MetalGrid{kMetalEltThreads, 1, 1},
+                      err);
+}
+
+}  // namespace
+
 bool moe_ffn_forward(MetalContext& ctx, const MoeDims& d, const MoeWeights& w, MetalBinding x, uint32_t T,
                      MetalBinding out, std::string* err, MetalBinding out_ids, MetalBinding out_weights) {
-    if (d.n_embd == 0 || d.n_expert == 0 || d.k == 0 || d.n_ff == 0 || d.n_ff_sh == 0 || T == 0) {
+    if (d.n_embd == 0 || d.n_expert == 0 || d.k == 0 || d.n_ff == 0 || T == 0) {
         return fail(ctx, err, "moe_ffn_forward: invalid dims");
     }
-    uint64_t logit_b = 0, kt_b = 0, ff_b = 0, routed_b = 0, sh_b = 0, emb_b = 0, tok_b = 0;
+    const bool merged = w.gate_up_exps.buf != nullptr;
+    const bool shared = d.n_ff_sh != 0;
+    uint64_t logit_b = 0, kt_b = 0, ff_b = 0, ff2_b = 0, routed_b = 0, sh_b = 0, emb_b = 0, tok_b = 0;
     if (!f32_bytes(ctx, err, d.n_expert, T, "moe_ffn_forward", &logit_b) ||
         !f32_bytes(ctx, err, d.k, T, "moe_ffn_forward", &kt_b) ||
         !f32_bytes(ctx, err, static_cast<uint64_t>(d.n_ff) * d.k, T, "moe_ffn_forward", &ff_b) ||
+        !f32_bytes(ctx, err, static_cast<uint64_t>(d.n_ff) * 2 * d.k, T, "moe_ffn_forward", &ff2_b) ||
         !f32_bytes(ctx, err, static_cast<uint64_t>(d.n_embd) * d.k, T, "moe_ffn_forward", &routed_b) ||
-        !f32_bytes(ctx, err, d.n_ff_sh, T, "moe_ffn_forward", &sh_b) ||
         !f32_bytes(ctx, err, d.n_embd, T, "moe_ffn_forward", &emb_b) ||
         !f32_bytes(ctx, err, 1, T, "moe_ffn_forward", &tok_b)) {
         return false;
     }
-    const MetalBuffer *logits = nullptr, *ids_s = nullptr, *wts_s = nullptr, *g = nullptr, *u = nullptr, *h = nullptr,
-                      *routed = nullptr, *sg = nullptr, *su = nullptr, *sh = nullptr, *sout = nullptr, *sgl = nullptr;
-    if (!scratch(ctx, err, logit_b, &logits) || !scratch(ctx, err, ff_b, &g) || !scratch(ctx, err, ff_b, &u) ||
-        !scratch(ctx, err, ff_b, &h) || !scratch(ctx, err, routed_b, &routed) || !scratch(ctx, err, sh_b, &sg) ||
-        !scratch(ctx, err, sh_b, &su) || !scratch(ctx, err, sh_b, &sh) || !scratch(ctx, err, emb_b, &sout) ||
-        !scratch(ctx, err, tok_b, &sgl)) {
+    if (shared && !f32_bytes(ctx, err, d.n_ff_sh, T, "moe_ffn_forward", &sh_b)) return false;
+    const MetalBuffer *logits = nullptr, *ids_s = nullptr, *wts_s = nullptr, *g = nullptr, *u = nullptr, *gu = nullptr,
+                      *h = nullptr, *routed = nullptr, *sg = nullptr, *su = nullptr, *sh = nullptr, *sout = nullptr,
+                      *sgl = nullptr;
+    if (!scratch(ctx, err, logit_b, &logits) || !scratch(ctx, err, ff_b, &h) ||
+        !scratch(ctx, err, routed_b, &routed)) {
+        return false;
+    }
+    if (merged) {
+        if (!scratch(ctx, err, ff2_b, &gu)) return false;
+    } else if (!scratch(ctx, err, ff_b, &g) || !scratch(ctx, err, ff_b, &u)) {
+        return false;
+    }
+    if (shared && (!scratch(ctx, err, sh_b, &sg) || !scratch(ctx, err, sh_b, &su) || !scratch(ctx, err, sh_b, &sh) ||
+                   !scratch(ctx, err, emb_b, &sout) || !scratch(ctx, err, tok_b, &sgl))) {
         return false;
     }
     MetalBinding ids = out_ids, wts = out_weights;
@@ -352,16 +402,30 @@ bool moe_ffn_forward(MetalContext& ctx, const MoeDims& d, const MoeWeights& w, M
         wts = MetalBinding(*wts_s);
     }
     const uint32_t kt_ff = static_cast<uint32_t>(ff_b / kF);
+    if (!(mul_mat(ctx, w.router_type, w.router, d.n_embd, d.n_expert, x, T, *logits, err) &&
+          moe_router_topk(ctx, *logits, d.n_expert, T, d.k, ids, wts, err))) {
+        return false;
+    }
+    if (merged) {
+        if (!(mul_mat_id(ctx, w.gate_up_exps_type, w.gate_up_exps, d.n_embd, 2 * d.n_ff, d.n_expert, ids, d.k, x, true,
+                         T, *gu, err) &&
+              swiglu_split(ctx, *gu, d.n_ff, d.k * T, *h, err))) {
+            return false;
+        }
+    } else if (!(mul_mat_id(ctx, w.gate_exps_type, w.gate_exps, d.n_embd, d.n_ff, d.n_expert, ids, d.k, x, true, T, *g,
+                            err) &&
+                 mul_mat_id(ctx, w.up_exps_type, w.up_exps, d.n_embd, d.n_ff, d.n_expert, ids, d.k, x, true, T, *u,
+                            err) &&
+                 swiglu_mul(ctx, *g, *u, kt_ff, *h, err))) {
+        return false;
+    }
+    if (!mul_mat_id(ctx, w.down_exps_type, w.down_exps, d.n_ff, d.n_embd, d.n_expert, ids, d.k, *h, false, T, *routed,
+                    err)) {
+        return false;
+    }
+    if (!shared) return moe_combine_routed(ctx, *routed, wts, d.n_embd, d.k, T, out, err);
     const uint32_t t_sh = static_cast<uint32_t>(sh_b / kF);
-    return mul_mat(ctx, w.router_type, w.router, d.n_embd, d.n_expert, x, T, *logits, err) &&
-           moe_router_topk(ctx, *logits, d.n_expert, T, d.k, ids, wts, err) &&
-           mul_mat_id(ctx, w.gate_exps_type, w.gate_exps, d.n_embd, d.n_ff, d.n_expert, ids, d.k, x, true, T, *g,
-                      err) &&
-           mul_mat_id(ctx, w.up_exps_type, w.up_exps, d.n_embd, d.n_ff, d.n_expert, ids, d.k, x, true, T, *u, err) &&
-           swiglu_mul(ctx, *g, *u, kt_ff, *h, err) &&
-           mul_mat_id(ctx, w.down_exps_type, w.down_exps, d.n_ff, d.n_embd, d.n_expert, ids, d.k, *h, false, T,
-                      *routed, err) &&
-           mul_mat(ctx, w.gate_sh_type, w.gate_sh, d.n_embd, d.n_ff_sh, x, T, *sg, err) &&
+    return mul_mat(ctx, w.gate_sh_type, w.gate_sh, d.n_embd, d.n_ff_sh, x, T, *sg, err) &&
            mul_mat(ctx, w.up_sh_type, w.up_sh, d.n_embd, d.n_ff_sh, x, T, *su, err) &&
            swiglu_mul(ctx, *sg, *su, t_sh, *sh, err) &&
            mul_mat(ctx, w.down_sh_type, w.down_sh, d.n_ff_sh, d.n_embd, *sh, T, *sout, err) &&
@@ -473,6 +537,579 @@ bool ple_metal_forward(MetalContext& ctx, const PleDims& dims, const PleMetalWei
     if (p.hist == 0) return true;
     return ctx.encode("kernel_ple_state_update", {*normed, st}, &p, sizeof(p),
                       MetalGrid{ceil_div(C, kMetalEltThreads), 1, 1}, MetalGrid{kMetalEltThreads, 1, 1}, err);
+}
+
+// ===========================================================================
+// Slice 3 forward pass
+// ===========================================================================
+namespace {
+
+bool mat_need(MetalContext& ctx, std::string* err, const MatW& m, uint32_t in, uint32_t out, const char* op,
+              const char* what) {
+    if (!m.bound()) return fail(ctx, err, std::string(op) + ": weight '" + what + "' is not bound");
+    if (!mul_mat_supported(m.type)) {
+        return fail(ctx, err, std::string(op) + ": weight '" + what + "' has unsupported type " + ggml_type_name(m.type));
+    }
+    uint64_t rb = 0, bytes = 0;
+    if (!ggml_row_bytes(m.type, in, &rb) || !checked_mul_u64(rb, out, &bytes)) {
+        return fail(ctx, err, std::string(op) + ": weight '" + what + "' has an invalid shape for its type");
+    }
+    return need(ctx, err, m.w, bytes, op, what);
+}
+
+bool fp32_need(MetalContext& ctx, std::string* err, const MetalBinding& b, uint64_t n, const char* op, const char* what) {
+    return need(ctx, err, b, n * kF, op, what);
+}
+
+// Inverse RoPE frequencies freq[i] = base^(-2 i / n_rot), i < n_rot / 2, in FP64 rounded once.
+std::vector<float> rope_inv_freq(float base, uint32_t n_rot) {
+    std::vector<float> f(std::max<uint32_t>(1, n_rot / 2), 0.0f);
+    for (uint32_t i = 0; i < n_rot / 2; ++i) {
+        f[i] = static_cast<float>(std::pow(static_cast<double>(base), -2.0 * i / static_cast<double>(n_rot)));
+    }
+    return f;
+}
+
+struct HeadJob {
+    uint32_t n_heads, dim, n_rot, n_tok, pos0, pos_step, pool;
+    bool has_norm;
+    uint32_t src_tok_stride, src_head_stride, src_off, dst_tok_stride, dst_head_stride;
+    float eps;
+};
+
+// Validated launch of kernel_head_norm_rope (all extents checked on the host).
+bool head_norm_rope(MetalContext& ctx, const HeadJob& j, MetalBinding src, MetalBinding w, MetalBinding freq,
+                    MetalBinding dst, std::string* err) {
+    const char* op = "head_norm_rope";
+    if (j.n_heads == 0 || j.dim == 0 || j.dim > kMetalHeadMaxDim || j.n_tok == 0 || j.pool == 0 || j.n_rot > j.dim ||
+        (j.n_rot & 1u) != 0) {
+        return fail(ctx, err, "head_norm_rope: invalid dims");
+    }
+    // Highest element index read / written (+1), in 64-bit.
+    const uint64_t src_rows = static_cast<uint64_t>(j.n_tok) * j.pool;
+    const uint64_t src_end = (src_rows - 1) * j.src_tok_stride + static_cast<uint64_t>(j.n_heads - 1) * j.src_head_stride +
+                             j.src_off + j.dim;
+    const uint64_t dst_end = static_cast<uint64_t>(j.n_tok - 1) * j.dst_tok_stride +
+                             static_cast<uint64_t>(j.n_heads - 1) * j.dst_head_stride + j.dim;
+    const uint64_t last_pos = j.pos0 + static_cast<uint64_t>(j.n_tok - 1) * j.pos_step;
+    if (last_pos > (1ull << 24)) return fail(ctx, err, "head_norm_rope: position exceeds 2^24 (FP32 exact range)");
+    if (!fp32_need(ctx, err, src, src_end, op, "src") || !fp32_need(ctx, err, dst, dst_end, op, "dst") ||
+        !fp32_need(ctx, err, freq, std::max<uint32_t>(1, j.n_rot / 2), op, "freq") ||
+        (j.has_norm && !fp32_need(ctx, err, w, j.dim, op, "norm"))) {
+        return false;
+    }
+    MetalHeadParams p{};
+    p.n_heads = j.n_heads;
+    p.dim = j.dim;
+    p.n_rot = j.n_rot;
+    p.n_tok = j.n_tok;
+    p.pos0 = j.pos0;
+    p.pos_step = j.pos_step;
+    p.pool = j.pool;
+    p.has_norm = j.has_norm ? 1u : 0u;
+    p.src_tok_stride = j.src_tok_stride;
+    p.src_head_stride = j.src_head_stride;
+    p.src_off = j.src_off;
+    p.dst_tok_stride = j.dst_tok_stride;
+    p.dst_head_stride = j.dst_head_stride;
+    p.eps = j.eps;
+    const MetalBinding wb = j.has_norm ? w : freq;  // any valid buffer when unused
+    return ctx.encode("kernel_head_norm_rope", {src, wb, freq, dst}, &p, sizeof(p), MetalGrid{j.n_heads, j.n_tok, 1},
+                      MetalGrid{kMetalHeadThreads, 1, 1}, err);
+}
+
+}  // namespace
+
+bool get_rows(MetalContext& ctx, GGMLType wtype, MetalBinding W, uint32_t n_embd, uint32_t n_vocab, MetalBinding ids,
+              uint32_t T, uint32_t n_rep, MetalBinding out, std::string* err) {
+    const char* sfx = metal_type_suffix(wtype);
+    if (!sfx) return fail(ctx, err, std::string("get_rows: unsupported weight type ") + ggml_type_name(wtype));
+    if (n_embd == 0 || n_vocab == 0 || T == 0 || n_rep == 0 || n_embd > kU32Max - kMetalChunkElems) {
+        return fail(ctx, err, "get_rows: invalid dims");
+    }
+    uint64_t rb = 0, w_bytes = 0, o_bytes = 0;
+    if (!ggml_row_bytes(wtype, n_embd, &rb) || !checked_mul_u64(rb, n_vocab, &w_bytes)) {
+        return fail(ctx, err, "get_rows: n_embd is not a whole number of blocks");
+    }
+    if (!f32_bytes(ctx, err, static_cast<uint64_t>(n_embd) * n_rep, T, "get_rows", &o_bytes)) return false;
+    if (!need(ctx, err, W, w_bytes, "get_rows", "W") || !need(ctx, err, ids, static_cast<uint64_t>(T) * 4, "get_rows", "ids") ||
+        !need(ctx, err, out, o_bytes, "get_rows", "out")) {
+        return false;
+    }
+    MetalGetRowsParams p{};
+    p.row_bytes = rb;
+    p.n_embd = n_embd;
+    p.n_tok = T;
+    p.n_rep = n_rep;
+    p.n_chunks = ceil_div(n_embd, kMetalChunkElems);
+    p.n_vocab = n_vocab;
+    return ctx.encode(std::string("get_rows_") + sfx, {W, ids, out}, &p, sizeof(p),
+                      MetalGrid{ceil_div(p.n_chunks, kMetalSimdWidth), T, 1}, MetalGrid{kMetalSimdWidth, 1, 1}, err);
+}
+
+bool slice_cols(MetalContext& ctx, MetalBinding src, uint32_t src_stride, uint32_t src_off, uint32_t n_cols, uint32_t T,
+                MetalBinding dst, uint32_t dst_stride, uint32_t dst_off, std::string* err) {
+    if (n_cols == 0 || T == 0) return fail(ctx, err, "slice_cols: invalid dims");
+    if (static_cast<uint64_t>(src_off) + n_cols > src_stride || static_cast<uint64_t>(dst_off) + n_cols > dst_stride) {
+        return fail(ctx, err, "slice_cols: column range exceeds the row stride");
+    }
+    uint64_t n = 0, s_b = 0, d_b = 0;
+    if (!f32_bytes(ctx, err, n_cols, T, "slice_cols", &n) || !f32_bytes(ctx, err, src_stride, T, "slice_cols", &s_b) ||
+        !f32_bytes(ctx, err, dst_stride, T, "slice_cols", &d_b)) {
+        return false;
+    }
+    // Last row only needs off + n_cols elements.
+    const uint64_t s_need = (static_cast<uint64_t>(T - 1) * src_stride + src_off + n_cols) * kF;
+    const uint64_t d_need = (static_cast<uint64_t>(T - 1) * dst_stride + dst_off + n_cols) * kF;
+    if (!need(ctx, err, src, s_need, "slice_cols", "src") || !need(ctx, err, dst, d_need, "slice_cols", "dst")) {
+        return false;
+    }
+    const MetalSliceParams p{n_cols, T, src_stride, src_off, dst_stride, dst_off, 0, 0};
+    return ctx.encode("kernel_slice_cols", {src, dst}, &p, sizeof(p), MetalGrid{ceil_div(n / kF, kMetalEltThreads), 1, 1},
+                      MetalGrid{kMetalEltThreads, 1, 1}, err);
+}
+
+bool sigmoid_mul(MetalContext& ctx, MetalBinding a, MetalBinding b, uint32_t n, MetalBinding y, std::string* err) {
+    if (n == 0) return fail(ctx, err, "sigmoid_mul: n must be > 0");
+    if (!need(ctx, err, a, n * kF, "sigmoid_mul", "a") || !need(ctx, err, b, n * kF, "sigmoid_mul", "b") ||
+        !need(ctx, err, y, n * kF, "sigmoid_mul", "y")) {
+        return false;
+    }
+    return elementwise(ctx, "kernel_sigmoid_mul", {a, b, y}, n, 0.0f, err);
+}
+
+bool hc_mix(MetalContext& ctx, const HcDims& d, const HcMixWeights& w, MetalBinding x, uint32_t T,
+            MetalBinding out_mixed, MetalBinding out_inject, std::string* err) {
+    const char* op = "hc_mix";
+    if (d.n_embd == 0 || d.hc == 0 || d.lowrank == 0 || T == 0) return fail(ctx, err, "hc_mix: invalid dims");
+    const uint64_t HD64 = static_cast<uint64_t>(d.n_embd) * d.hc;
+    if (HD64 > kU32Max || static_cast<uint64_t>(d.lowrank) + d.hc > kU32Max) return fail(ctx, err, "hc_mix: dims too large");
+    const uint32_t HD = static_cast<uint32_t>(HD64), lr = d.lowrank, hc = d.hc;
+    const bool merged = w.down_inject.bound();
+    const bool want_inj = out_inject.buf != nullptr;
+    uint64_t hd_b = 0, lr_b = 0, mix_b = 0, inj_b = 0, di_b = 0;
+    if (!f32_bytes(ctx, err, HD, T, op, &hd_b) || !f32_bytes(ctx, err, lr, T, op, &lr_b) ||
+        !f32_bytes(ctx, err, d.n_embd, T, op, &mix_b) || !f32_bytes(ctx, err, hc, T, op, &inj_b) ||
+        !f32_bytes(ctx, err, static_cast<uint64_t>(lr) + hc, T, op, &di_b)) {
+        return false;
+    }
+    if (!need(ctx, err, x, hd_b, op, "x") || !need(ctx, err, out_mixed, mix_b, op, "out_mixed") ||
+        (want_inj && !need(ctx, err, out_inject, inj_b, op, "out_inject"))) {
+        return false;
+    }
+    if (!mat_need(ctx, err, w.up, lr, HD, op, "up")) return false;
+    if (merged) {
+        if (!mat_need(ctx, err, w.down_inject, HD, lr + hc, op, "down_inject")) return false;
+    } else {
+        if (!mat_need(ctx, err, w.down, HD, lr, op, "down")) return false;
+        if (want_inj && !mat_need(ctx, err, w.inject, HD, hc, op, "inject")) return false;
+    }
+    const MetalBuffer *xn = nullptr, *lo = nullptr, *gate = nullptr, *di = nullptr;
+    if (!scratch(ctx, err, hd_b, &xn) || !scratch(ctx, err, lr_b, &lo) || !scratch(ctx, err, hd_b, &gate)) return false;
+    const float inv_hc = 1.0f / static_cast<float>(hc);
+    if (!hc_grouped_rms_norm(ctx, x, w.norm, w.norm_len, d.n_embd, hc, T, d.eps, *xn, err)) return false;
+    if (merged) {
+        if (!scratch(ctx, err, di_b, &di)) return false;
+        if (!(mul_mat(ctx, w.down_inject.type, w.down_inject.w, HD, lr + hc, *xn, T, *di, err) &&
+              slice_cols(ctx, *di, lr + hc, 0, lr, T, *lo, lr, 0, err))) {
+            return false;
+        }
+        if (want_inj && !(slice_cols(ctx, *di, lr + hc, lr, hc, T, out_inject, hc, 0, err) &&
+                          scale(ctx, out_inject, inv_hc, hc * T, out_inject, err))) {
+            return false;
+        }
+    } else {
+        if (!mul_mat(ctx, w.down.type, w.down.w, HD, lr, *xn, T, *lo, err)) return false;
+        if (want_inj && !(mul_mat(ctx, w.inject.type, w.inject.w, HD, hc, *xn, T, out_inject, err) &&
+                          scale(ctx, out_inject, inv_hc, hc * T, out_inject, err))) {
+            return false;
+        }
+    }
+    const uint32_t lrT = static_cast<uint32_t>(lr_b / kF);
+    return scale(ctx, *lo, inv_hc, lrT, *lo, err) && silu(ctx, *lo, lrT, *lo, err) &&
+           mul_mat(ctx, w.up.type, w.up.w, lr, HD, *lo, T, *gate, err) &&
+           hc_pre_mix(ctx, *xn, *gate, d.n_embd, hc, T, out_mixed, err);
+}
+
+// ---------------------------------------------------------------------------
+// Gated DeltaNet
+// ---------------------------------------------------------------------------
+bool GdnDims::valid(std::string* err) const {
+    auto bad = [&](const char* m) {
+        if (err) *err = std::string("gdn: ") + m;
+        return false;
+    };
+    if (n_embd == 0 || n_k_heads == 0 || n_v_heads == 0 || head_k_dim == 0 || head_v_dim == 0 || conv_kernel == 0) {
+        return bad("all dims must be > 0");
+    }
+    if (head_k_dim > kMetalGdnMaxKeyDim) return bad("head_k_dim exceeds 256");
+    if (conv_kernel > 64) return bad("conv_kernel exceeds 64");
+    if (!(eps > 0.0f) || !std::isfinite(eps)) return bad("eps must be finite and > 0");
+    const uint64_t kd = static_cast<uint64_t>(n_k_heads) * head_k_dim, vd = static_cast<uint64_t>(n_v_heads) * head_v_dim;
+    if (2 * kd + 2 * vd > (1u << 28) || static_cast<uint64_t>(n_v_heads) * head_v_dim * head_k_dim > (1u << 30)) {
+        return bad("dims too large");
+    }
+    return true;
+}
+
+bool GdnState::init(MetalContext& ctx, const GdnDims& d, std::string* err) {
+    release();
+    if (!d.valid(err)) return false;
+    const uint32_t C = d.conv_dim(), hist = d.conv_kernel - 1;
+    const uint64_t ssm = static_cast<uint64_t>(d.n_v_heads) * d.head_v_dim * d.head_k_dim;
+    if (!ctx.alloc(static_cast<uint64_t>(std::max<uint32_t>(hist, 1)) * C * kF, &conv_, err) ||
+        !ctx.alloc(ssm * kF, &ssm_, err)) {
+        release();
+        return false;
+    }
+    conv_dim_ = C;
+    hist_ = hist;
+    ssm_elems_ = static_cast<uint32_t>(ssm);
+    return true;
+}
+
+void GdnState::reset() {
+    if (conv_.valid()) std::memset(conv_.data(), 0, static_cast<size_t>(conv_.bytes()));
+    if (ssm_.valid()) std::memset(ssm_.data(), 0, static_cast<size_t>(ssm_.bytes()));
+}
+
+void GdnState::release() {
+    conv_.release();
+    ssm_.release();
+    conv_dim_ = hist_ = ssm_elems_ = 0;
+}
+
+bool GdnState::ready_for(const GdnDims& d) const {
+    return conv_.valid() && ssm_.valid() && conv_dim_ == d.conv_dim() && hist_ == d.conv_kernel - 1 &&
+           static_cast<uint64_t>(ssm_elems_) == static_cast<uint64_t>(d.n_v_heads) * d.head_v_dim * d.head_k_dim;
+}
+
+bool gdn_forward(MetalContext& ctx, const GdnDims& d, const GdnWeights& w, MetalBinding x, uint32_t T, GdnState* state,
+                 MetalBinding out, std::string* err) {
+    const char* op = "gdn_forward";
+    std::string verr;
+    if (!d.valid(&verr)) return fail(ctx, err, verr);
+    if (T == 0) return fail(ctx, err, "gdn_forward: T must be > 0");
+    if (!state || !state->ready_for(d)) return fail(ctx, err, "gdn_forward: state not initialized for these dims");
+    const uint32_t C = d.conv_dim(), VD = d.value_dim(), KD = d.key_dim(), H = d.n_v_heads, K = d.conv_kernel;
+    const bool merged_qkv = w.qkv_gate.bound(), merged_ba = w.beta_alpha.bound();
+    uint64_t x_b = 0, proj_b = 0, c_b = 0, vd_b = 0, h_b = 0, ba_b = 0;
+    if (!f32_bytes(ctx, err, d.n_embd, T, op, &x_b) || !f32_bytes(ctx, err, static_cast<uint64_t>(C) + VD, T, op, &proj_b) ||
+        !f32_bytes(ctx, err, C, T, op, &c_b) || !f32_bytes(ctx, err, VD, T, op, &vd_b) ||
+        !f32_bytes(ctx, err, H, T, op, &h_b) || !f32_bytes(ctx, err, 2ull * H, T, op, &ba_b)) {
+        return false;
+    }
+    if (!need(ctx, err, x, x_b, op, "x") || !need(ctx, err, out, x_b, op, "out") ||
+        !fp32_need(ctx, err, w.conv, static_cast<uint64_t>(C) * K, op, "conv") ||
+        !fp32_need(ctx, err, w.dt_bias, H, op, "dt_bias") || !fp32_need(ctx, err, w.ssm_a, H, op, "ssm_a") ||
+        !fp32_need(ctx, err, w.norm, d.head_v_dim, op, "norm") || !mat_need(ctx, err, w.out, VD, d.n_embd, op, "out")) {
+        return false;
+    }
+    if (merged_qkv) {
+        if (!mat_need(ctx, err, w.qkv_gate, d.n_embd, C + VD, op, "qkv_gate")) return false;
+    } else if (!mat_need(ctx, err, w.qkv, d.n_embd, C, op, "qkv") || !mat_need(ctx, err, w.gate, d.n_embd, VD, op, "gate")) {
+        return false;
+    }
+    if (merged_ba) {
+        if (!mat_need(ctx, err, w.beta_alpha, d.n_embd, 2 * H, op, "beta_alpha")) return false;
+    } else if (!mat_need(ctx, err, w.beta, d.n_embd, H, op, "beta") ||
+               !mat_need(ctx, err, w.alpha, d.n_embd, H, op, "alpha")) {
+        return false;
+    }
+    const MetalBuffer *proj = nullptr, *z = nullptr, *ba = nullptr, *ar = nullptr, *beta = nullptr, *g = nullptr,
+                      *conv_out = nullptr, *o = nullptr;
+    if (!scratch(ctx, err, merged_qkv ? proj_b : c_b, &proj) || !scratch(ctx, err, vd_b, &z) ||
+        !scratch(ctx, err, merged_ba ? ba_b : h_b, &ba) || !scratch(ctx, err, h_b, &beta) ||
+        !scratch(ctx, err, h_b, &g) || !scratch(ctx, err, c_b, &conv_out) || !scratch(ctx, err, vd_b, &o)) {
+        return false;
+    }
+    if (!merged_ba && !scratch(ctx, err, h_b, &ar)) return false;
+    uint32_t src_stride = C;
+    if (merged_qkv) {
+        src_stride = C + VD;
+        if (!(mul_mat(ctx, w.qkv_gate.type, w.qkv_gate.w, d.n_embd, C + VD, x, T, *proj, err) &&
+              slice_cols(ctx, *proj, C + VD, C, VD, T, *z, VD, 0, err))) {
+            return false;
+        }
+    } else if (!(mul_mat(ctx, w.qkv.type, w.qkv.w, d.n_embd, C, x, T, *proj, err) &&
+                 mul_mat(ctx, w.gate.type, w.gate.w, d.n_embd, VD, x, T, *z, err))) {
+        return false;
+    }
+    MetalGdnGateParams gp{};
+    gp.n_heads = H;
+    gp.n_tok = T;
+    MetalBinding bsrc(*ba), asrc(*ba);
+    if (merged_ba) {
+        if (!mul_mat(ctx, w.beta_alpha.type, w.beta_alpha.w, d.n_embd, 2 * H, x, T, *ba, err)) return false;
+        gp.beta_stride = gp.alpha_stride = 2 * H;
+        gp.beta_off = 0;
+        gp.alpha_off = H;
+    } else {
+        if (!(mul_mat(ctx, w.beta.type, w.beta.w, d.n_embd, H, x, T, *ba, err) &&
+              mul_mat(ctx, w.alpha.type, w.alpha.w, d.n_embd, H, x, T, *ar, err))) {
+            return false;
+        }
+        asrc = MetalBinding(*ar);
+        gp.beta_stride = gp.alpha_stride = H;
+    }
+    if (!ctx.encode("kernel_gdn_gates", {bsrc, asrc, w.dt_bias, w.ssm_a, *beta, *g}, &gp, sizeof(gp),
+                    MetalGrid{ceil_div(h_b / kF, kMetalEltThreads), 1, 1}, MetalGrid{kMetalEltThreads, 1, 1}, err)) {
+        return false;
+    }
+    MetalConvParams cp{};
+    cp.channels = C;
+    cp.n_tok = T;
+    cp.taps = K;
+    cp.hist = K - 1;
+    cp.src_stride = src_stride;
+    cp.src_off = 0;
+    const MetalBinding cst(state->conv());
+    if (!ctx.encode("kernel_ssm_conv_silu", {*proj, w.conv, cst, *conv_out}, &cp, sizeof(cp),
+                    MetalGrid{ceil_div(c_b / kF, kMetalEltThreads), 1, 1}, MetalGrid{kMetalEltThreads, 1, 1}, err)) {
+        return false;
+    }
+    if (cp.hist > 0 && !ctx.encode("kernel_ssm_conv_state_update", {*proj, cst}, &cp, sizeof(cp),
+                                   MetalGrid{ceil_div(C, kMetalEltThreads), 1, 1}, MetalGrid{kMetalEltThreads, 1, 1},
+                                   err)) {
+        return false;
+    }
+    const MetalL2Params lp{d.head_k_dim, 2 * d.n_k_heads, T, C, 0, d.eps, 0, 0};
+    if (!ctx.encode("kernel_l2_norm_rows", {*conv_out}, &lp, sizeof(lp), MetalGrid{2 * d.n_k_heads * T, 1, 1},
+                    MetalGrid{kMetalSimdWidth, 1, 1}, err)) {
+        return false;
+    }
+    MetalGdnParams rp{};
+    rp.n_v_heads = H;
+    rp.n_k_heads = d.n_k_heads;
+    rp.dk = d.head_k_dim;
+    rp.dv = d.head_v_dim;
+    rp.n_tok = T;
+    rp.qkv_stride = C;
+    rp.q_off = 0;
+    rp.k_off = KD;
+    rp.v_off = 2 * KD;
+    rp.scale = static_cast<float>(1.0 / std::sqrt(static_cast<double>(d.head_k_dim)));
+    const MetalBinding sst(state->ssm());
+    if (!ctx.encode("kernel_gdn_recurrence", {*conv_out, *beta, *g, sst, *o}, &rp, sizeof(rp),
+                    MetalGrid{ceil_div(static_cast<uint64_t>(H) * d.head_v_dim, kMetalGdnRowsPerTG), 1, 1},
+                    MetalGrid{kMetalGdnRowsPerTG * kMetalSimdWidth, 1, 1}, err)) {
+        return false;
+    }
+    const uint32_t vdT = static_cast<uint32_t>(vd_b / kF);
+    return rms_norm(ctx, *o, w.norm, d.head_v_dim, d.head_v_dim, H * T, d.eps, *o, err) &&
+           sigmoid_mul(ctx, *o, *z, vdT, *o, err) && mul_mat(ctx, w.out.type, w.out.w, VD, d.n_embd, *o, T, out, err);
+}
+
+// ---------------------------------------------------------------------------
+// QSA + Block-4 indexer
+// ---------------------------------------------------------------------------
+bool QsaDims::valid(std::string* err) const {
+    auto bad = [&](const std::string& m) {
+        if (err) *err = "qsa: " + m;
+        return false;
+    };
+    if (n_embd == 0 || n_head == 0 || n_kv == 0 || head_dim == 0 || max_ctx == 0) return bad("dims must be > 0");
+    if (n_head % n_kv != 0) return bad("n_head must be a multiple of n_kv");
+    if (head_dim > kMetalAttnMaxHeadDim) return bad("head_dim exceeds 512");
+    if (rope_dim > head_dim || (rope_dim & 1u) != 0) return bad("rope_dim must be even and <= head_dim");
+    if (!(rope_base > 0.0f) || !std::isfinite(rope_base)) return bad("rope_base must be finite and > 0");
+    if (!(eps > 0.0f) || !std::isfinite(eps)) return bad("eps must be finite and > 0");
+    if (max_ctx > (1u << 24)) return bad("max_ctx exceeds 2^24");
+    if (static_cast<uint64_t>(max_ctx) * n_kv * head_dim > (1ull << 31)) return bad("KV cache too large");
+    if (static_cast<uint64_t>(n_head) * 2 * head_dim + 2ull * n_kv * head_dim > kU32Max) return bad("dims too large");
+    if (top_k > 0) {
+        if (idx_n_head == 0 || idx_dim == 0 || ratio == 0) return bad("indexer dims must be > 0");
+        if (idx_dim > kMetalHeadMaxDim) return bad("indexer key_length exceeds 1024");
+        if (idx_rope_dim > idx_dim || (idx_rope_dim & 1u) != 0) return bad("indexer rope dims must be even and <= idx_dim");
+        if (top_k < ratio) return bad("indexer top_k must be >= the compress ratio (block budget >= 1)");
+        if (static_cast<uint64_t>(max_ctx) * idx_dim > (1ull << 31)) return bad("indexer cache too large");
+    }
+    return true;
+}
+
+bool QsaCache::init(MetalContext& ctx, const QsaDims& d, std::string* err) {
+    release();
+    if (!d.valid(err)) return false;
+    const uint64_t kv = static_cast<uint64_t>(d.max_ctx) * d.n_kv * d.head_dim * kF;
+    const std::vector<float> f = rope_inv_freq(d.rope_base, d.rope_dim);
+    bool ok = ctx.alloc(kv, &k_, err) && ctx.alloc(kv, &v_, err) &&
+              ctx.upload(f.data(), f.size() * kF, &freq_, err);
+    if (ok && d.indexer()) {
+        const std::vector<float> fi = rope_inv_freq(d.rope_base, d.idx_rope_dim);
+        const uint64_t nb = std::max<uint64_t>(1, d.max_ctx / d.ratio);
+        ok = ctx.alloc(static_cast<uint64_t>(d.max_ctx) * d.idx_dim * kF, &idx_raw_, err) &&
+             ctx.alloc(nb * d.idx_dim * kF, &idx_pool_, err) && ctx.upload(fi.data(), fi.size() * kF, &idx_freq_, err);
+    }
+    if (!ok) {
+        release();
+        return false;
+    }
+    dims_ = d;
+    return true;
+}
+
+void QsaCache::reset() {
+    for (MetalBuffer* b : {&k_, &v_, &idx_raw_, &idx_pool_}) {
+        if (b->valid()) std::memset(b->data(), 0, static_cast<size_t>(b->bytes()));
+    }
+}
+
+void QsaCache::release() {
+    for (MetalBuffer* b : {&k_, &v_, &idx_raw_, &idx_pool_, &freq_, &idx_freq_}) b->release();
+    dims_ = QsaDims();
+}
+
+bool QsaCache::ready_for(const QsaDims& d) const {
+    const QsaDims& c = dims_;
+    return k_.valid() && v_.valid() && freq_.valid() && c.n_kv == d.n_kv && c.head_dim == d.head_dim &&
+           c.max_ctx == d.max_ctx && c.rope_dim == d.rope_dim && c.rope_base == d.rope_base &&
+           c.top_k == d.top_k && (!d.indexer() || (idx_raw_.valid() && idx_pool_.valid() && idx_freq_.valid() &&
+                                                    c.idx_dim == d.idx_dim && c.ratio == d.ratio &&
+                                                    c.idx_rope_dim == d.idx_rope_dim));
+}
+
+bool qsa_forward(MetalContext& ctx, const QsaDims& d, const QsaWeights& w, MetalBinding x, uint32_t T, uint32_t pos0,
+                 QsaCache* cache, MetalBinding out, std::string* err, MetalBinding out_mask) {
+    const char* op = "qsa_forward";
+    std::string verr;
+    if (!d.valid(&verr)) return fail(ctx, err, verr);
+    if (T == 0) return fail(ctx, err, "qsa_forward: T must be > 0");
+    if (!cache || !cache->ready_for(d)) return fail(ctx, err, "qsa_forward: cache not initialized for these dims");
+    if (static_cast<uint64_t>(pos0) + T > d.max_ctx) {
+        return fail(ctx, err, "qsa_forward: context overflow (" + std::to_string(pos0) + " + " + std::to_string(T) +
+                                  " > max_ctx " + std::to_string(d.max_ctx) + ")");
+    }
+    const uint32_t hd = d.head_dim, QF = 2 * d.n_head * hd, KV = d.n_kv * hd, QH = d.n_head * hd;
+    const bool merged = w.qkv.bound();
+    uint64_t x_b = 0, proj_b = 0, qf_b = 0, kv_b = 0, qh_b = 0;
+    if (!f32_bytes(ctx, err, d.n_embd, T, op, &x_b) ||
+        !f32_bytes(ctx, err, static_cast<uint64_t>(QF) + 2ull * KV, T, op, &proj_b) ||
+        !f32_bytes(ctx, err, QF, T, op, &qf_b) || !f32_bytes(ctx, err, KV, T, op, &kv_b) ||
+        !f32_bytes(ctx, err, QH, T, op, &qh_b)) {
+        return false;
+    }
+    if (!need(ctx, err, x, x_b, op, "x") || !need(ctx, err, out, x_b, op, "out") ||
+        !fp32_need(ctx, err, w.q_norm, hd, op, "q_norm") || !fp32_need(ctx, err, w.k_norm, hd, op, "k_norm") ||
+        !mat_need(ctx, err, w.o, QH, d.n_embd, op, "o")) {
+        return false;
+    }
+    if (merged) {
+        if (!mat_need(ctx, err, w.qkv, d.n_embd, QF + 2 * KV, op, "qkv")) return false;
+    } else if (!mat_need(ctx, err, w.q, d.n_embd, QF, op, "q") || !mat_need(ctx, err, w.k, d.n_embd, KV, op, "k") ||
+               !mat_need(ctx, err, w.v, d.n_embd, KV, op, "v")) {
+        return false;
+    }
+    if (d.indexer() && (!mat_need(ctx, err, w.idx_q, d.n_embd, d.idx_n_head * d.idx_dim, op, "idx_q") ||
+                        !mat_need(ctx, err, w.idx_k, d.n_embd, d.idx_dim, op, "idx_k") ||
+                        !fp32_need(ctx, err, w.idx_q_norm, d.idx_dim, op, "idx_q_norm") ||
+                        !fp32_need(ctx, err, w.idx_k_norm, d.idx_dim, op, "idx_k_norm"))) {
+        return false;
+    }
+
+    // Projections.
+    const MetalBuffer *proj = nullptr, *kraw = nullptr, *vraw = nullptr, *q = nullptr, *att = nullptr;
+    MetalBinding qsrc, ksrc, vsrc;
+    uint32_t qstride = QF, kstride = KV, vstride = KV, qoff = 0, koff = 0, voff = 0;
+    if (merged) {
+        if (!scratch(ctx, err, proj_b, &proj)) return false;
+        if (!mul_mat(ctx, w.qkv.type, w.qkv.w, d.n_embd, QF + 2 * KV, x, T, *proj, err)) return false;
+        qsrc = ksrc = vsrc = MetalBinding(*proj);
+        qstride = kstride = vstride = QF + 2 * KV;
+        koff = QF;
+        voff = QF + KV;
+    } else {
+        if (!scratch(ctx, err, qf_b, &proj) || !scratch(ctx, err, kv_b, &kraw) || !scratch(ctx, err, kv_b, &vraw)) {
+            return false;
+        }
+        if (!(mul_mat(ctx, w.q.type, w.q.w, d.n_embd, QF, x, T, *proj, err) &&
+              mul_mat(ctx, w.k.type, w.k.w, d.n_embd, KV, x, T, *kraw, err) &&
+              mul_mat(ctx, w.v.type, w.v.w, d.n_embd, KV, x, T, *vraw, err))) {
+            return false;
+        }
+        qsrc = MetalBinding(*proj);
+        ksrc = MetalBinding(*kraw);
+        vsrc = MetalBinding(*vraw);
+    }
+    if (!scratch(ctx, err, qh_b, &q) || !scratch(ctx, err, qh_b, &att)) return false;
+    const MetalBinding freq(cache->freq());
+    // Q: interleaved [q | gate] per head -> per-head RMSNorm + NeoX RoPE.
+    const HeadJob jq{d.n_head, hd, d.rope_dim, T, pos0, 1, 1, true, qstride, 2 * hd, qoff, QH, hd, d.eps};
+    // K: per-head RMSNorm + RoPE written straight into the cache rows pos0..
+    const HeadJob jk{d.n_kv, hd, d.rope_dim, T, pos0, 1, 1, true, kstride, hd, koff, KV, hd, d.eps};
+    const MetalBinding kdst(cache->k(), static_cast<uint64_t>(pos0) * KV * kF);
+    const MetalBinding vdst(cache->v(), static_cast<uint64_t>(pos0) * KV * kF);
+    if (!(head_norm_rope(ctx, jq, qsrc, w.q_norm, freq, *q, err) &&
+          head_norm_rope(ctx, jk, ksrc, w.k_norm, freq, kdst, err) &&
+          slice_cols(ctx, vsrc, vstride, voff, KV, T, vdst, KV, 0, err))) {
+        return false;
+    }
+
+    // Block-4 indexer.
+    uint32_t nb = 0;
+    MetalBinding mask(*q);  // placeholder binding when no block is complete
+    if (d.indexer()) {
+        const uint32_t I = d.idx_dim, R = d.ratio, IH = d.idx_n_head * I;
+        uint64_t qi_b = 0;
+        if (!f32_bytes(ctx, err, IH, T, op, &qi_b)) return false;
+        const MetalBuffer *qi_raw = nullptr, *qi = nullptr;
+        if (!scratch(ctx, err, qi_b, &qi_raw) || !scratch(ctx, err, qi_b, &qi)) return false;
+        const MetalBinding raw_dst(cache->idx_raw(), static_cast<uint64_t>(pos0) * I * kF);
+        if (!mul_mat(ctx, w.idx_k.type, w.idx_k.w, d.n_embd, I, x, T, raw_dst, err)) return false;
+        // Pool every block completed by this chunk: mean of R raw keys ->
+        // index_k_norm -> RoPE at the block's first position.
+        const uint32_t b_lo = pos0 / R, b_hi = (pos0 + T) / R;
+        if (b_hi > b_lo) {
+            const HeadJob jp{1, I, d.idx_rope_dim, b_hi - b_lo, b_lo * R, R, R, true, I, 0, 0, I, 0, d.eps};
+            const MetalBinding psrc(cache->idx_raw(), static_cast<uint64_t>(b_lo) * R * I * kF);
+            const MetalBinding pdst(cache->idx_pool(), static_cast<uint64_t>(b_lo) * I * kF);
+            if (!head_norm_rope(ctx, jp, psrc, w.idx_k_norm, MetalBinding(cache->idx_freq()), pdst, err)) return false;
+        }
+        const HeadJob jqi{d.idx_n_head, I, d.idx_rope_dim, T, pos0, 1, 1, true, IH, I, 0, IH, I, d.eps};
+        if (!(mul_mat(ctx, w.idx_q.type, w.idx_q.w, d.n_embd, IH, x, T, *qi_raw, err) &&
+              head_norm_rope(ctx, jqi, *qi_raw, w.idx_q_norm, MetalBinding(cache->idx_freq()), *qi, err))) {
+            return false;
+        }
+        nb = b_hi;
+        if (nb > 0) {
+            uint64_t s_b = 0;
+            if (!f32_bytes(ctx, err, nb, T, op, &s_b)) return false;
+            const MetalBuffer *sc = nullptr, *mk = nullptr;
+            if (!scratch(ctx, err, s_b, &sc)) return false;
+            if (out_mask.buf) {
+                if (!need(ctx, err, out_mask, s_b, op, "out_mask")) return false;
+                mask = out_mask;
+            } else {
+                if (!scratch(ctx, err, s_b, &mk)) return false;
+                mask = MetalBinding(*mk);
+            }
+            const MetalScoreParams sp{T, pos0, R, nb, d.idx_n_head, I,
+                                      static_cast<float>(1.0 / std::sqrt(static_cast<double>(I))), 0};
+            const MetalSelectParams selp{T, pos0, R, nb, d.budget(), 0, 0, 0};
+            if (!(ctx.encode("kernel_index_score", {*qi, MetalBinding(cache->idx_pool()), *sc}, &sp, sizeof(sp),
+                             MetalGrid{ceil_div(nb, 64), T, 1}, MetalGrid{64, 1, 1}, err) &&
+                  ctx.encode("kernel_index_select", {*sc, mask}, &selp, sizeof(selp), MetalGrid{T, 1, 1},
+                             MetalGrid{kMetalReduceThreads, 1, 1}, err))) {
+                return false;
+            }
+        }
+    }
+
+    MetalAttnParams ap{};
+    ap.n_head = d.n_head;
+    ap.n_kv = d.n_kv;
+    ap.hd = hd;
+    ap.n_tok = T;
+    ap.pos0 = pos0;
+    ap.ratio = d.indexer() ? d.ratio : 1;
+    ap.nb = std::max<uint32_t>(nb, 1);
+    ap.use_mask = (d.indexer() && nb > 0) ? 1u : 0u;
+    ap.gate_stride = qstride;
+    ap.gate_head_stride = 2 * hd;
+    ap.gate_off = qoff + hd;
+    ap.scale = static_cast<float>(1.0 / std::sqrt(static_cast<double>(hd)));
+    return ctx.encode("kernel_qsa_attn", {*q, MetalBinding(cache->k()), MetalBinding(cache->v()), mask, qsrc, *att},
+                      &ap, sizeof(ap), MetalGrid{d.n_head, T, 1}, MetalGrid{kMetalSimdWidth, 1, 1}, err) &&
+           mul_mat(ctx, w.o.type, w.o.w, QH, d.n_embd, *att, T, out, err);
 }
 
 }  // namespace q4m::mtl

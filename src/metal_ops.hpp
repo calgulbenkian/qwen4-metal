@@ -90,12 +90,18 @@ bool moe_combine_shared(MetalContext& ctx, MetalBinding routed_out, MetalBinding
 // the sigmoid-gated shared expert, combined into out [n_embd, T].
 // Intermediates live in batch scratch. Optional out_ids / out_weights expose
 // the routing decision ([k, T]); pass unbound bindings to skip.
+// Merged experts: when gate_up_exps is bound ([n_embd, 2 * n_ff, n_expert];
+// per expert rows 0..n_ff-1 = gate, rows n_ff..2*n_ff-1 = up) it is used and
+// gate_exps / up_exps are ignored. With n_ff_sh == 0 the shared expert is
+// skipped (routed-only output) and its bindings are ignored.
 struct MoeWeights {
     GGMLType router_type = GGMLType::F32;  // ffn_gate_inp [n_embd, n_expert]
     MetalBinding router;
     GGMLType gate_exps_type = GGMLType::F32, up_exps_type = GGMLType::F32, down_exps_type = GGMLType::F32;
     MetalBinding gate_exps, up_exps;  // [n_embd, n_ff, n_expert]
     MetalBinding down_exps;           // [n_ff, n_embd, n_expert]
+    GGMLType gate_up_exps_type = GGMLType::F32;
+    MetalBinding gate_up_exps;        // [n_embd, 2 * n_ff, n_expert] (merged)
     GGMLType shared_gate_inp_type = GGMLType::F32;  // ffn_gate_inp_shexp [n_embd, 1]
     MetalBinding shared_gate_inp;
     GGMLType gate_sh_type = GGMLType::F32, up_sh_type = GGMLType::F32, down_sh_type = GGMLType::F32;
@@ -147,5 +153,147 @@ private:
 // roll-forward afterwards) so prefill never races on the state.
 bool ple_metal_forward(MetalContext& ctx, const PleDims& dims, const PleMetalWeights& w, MetalBinding hidden,
                        MetalBinding emb, uint32_t T, PleMetalState* state, MetalBinding hidden_out, std::string* err);
+
+// ===========================================================================
+// Slice 3 forward pass (ARCHITECTURE.md §§2.2, 2.4, 2.5; specs/SLICE-3).
+// ===========================================================================
+
+// A weight matrix W [in, out] in any mul_mat format (unbound = absent).
+struct MatW {
+    GGMLType type = GGMLType::F32;
+    MetalBinding w;
+    bool bound() const { return w.buf != nullptr; }
+};
+
+// Token embedding gather from a quantized table W [n_embd, n_vocab]:
+// out[(t * n_rep + r) * n_embd + d] = W[ids[t], d] for r < n_rep (n_rep = hc
+// broadcasts the embedding into the hc identical residual streams). ids are
+// int32 [T]; an id outside [0, n_vocab) yields NaN.
+bool get_rows(MetalContext& ctx, GGMLType wtype, MetalBinding W, uint32_t n_embd, uint32_t n_vocab, MetalBinding ids,
+              uint32_t T, uint32_t n_rep, MetalBinding out, std::string* err);
+
+// dst[t * dst_stride + dst_off + i] = src[t * src_stride + src_off + i], i < n_cols, t < T.
+bool slice_cols(MetalContext& ctx, MetalBinding src, uint32_t src_stride, uint32_t src_off, uint32_t n_cols, uint32_t T,
+                MetalBinding dst, uint32_t dst_stride, uint32_t dst_off, std::string* err);
+
+// y = a * sigmoid(b) over n elements.
+bool sigmoid_mul(MetalContext& ctx, MetalBinding a, MetalBinding b, uint32_t n, MetalBinding y, std::string* err);
+
+// Hyper-Connection pre-mix (ARCHITECTURE.md §2.2 hc_mix) over x [n_embd, hc, T]:
+//   xn = per-stream RMSNorm(x, norm); lo = silu((W_down @ xn) / hc);
+//   gate = W_up @ lo; mixed[d] = (1/hc) sum_s xn[d, s] * sigmoid(gate[d, s]);
+//   inject = (W_inject @ xn) / hc   (only when out_inject is bound).
+// The merged W_down_inject [hc * n_embd, lowrank + hc] (rows: down then
+// inject) is used when bound; otherwise separate W_down + W_inject.
+struct HcMixWeights {
+    MetalBinding norm;  // FP32, hc * n_embd or n_embd
+    uint32_t norm_len = 0;
+    MatW down, inject, down_inject, up;
+};
+struct HcDims {
+    uint32_t n_embd = 0, hc = 0, lowrank = 0;
+    float eps = 1e-6f;
+};
+bool hc_mix(MetalContext& ctx, const HcDims& d, const HcMixWeights& w, MetalBinding x, uint32_t T,
+            MetalBinding out_mixed, MetalBinding out_inject, std::string* err);
+
+// ---------------------------------------------------------------------------
+// Gated DeltaNet (ARCHITECTURE.md §2.4).
+// ---------------------------------------------------------------------------
+struct GdnDims {
+    uint32_t n_embd = 0;
+    uint32_t n_k_heads = 0, n_v_heads = 0;   // ssm.group_count, ssm.time_step_rank
+    uint32_t head_k_dim = 0, head_v_dim = 0; // ssm.state_size, inner_size / time_step_rank
+    uint32_t conv_kernel = 0;                // ssm.conv_kernel
+    float eps = 1e-6f;
+    uint32_t key_dim() const { return n_k_heads * head_k_dim; }
+    uint32_t value_dim() const { return n_v_heads * head_v_dim; }
+    uint32_t conv_dim() const { return 2 * key_dim() + value_dim(); }
+    bool valid(std::string* err) const;
+};
+// conv_dim rows are [q (key_dim) | k (key_dim) | v (value_dim)].
+struct GdnWeights {
+    MatW qkv_gate;          // merged [n_embd, conv_dim + value_dim] (qkv rows then z rows)
+    MatW qkv, gate;         // separate [n_embd, conv_dim], [n_embd, value_dim]
+    MatW beta_alpha;        // merged [n_embd, 2 * n_v_heads] (beta rows then alpha rows)
+    MatW beta, alpha;       // separate [n_embd, n_v_heads]
+    MetalBinding conv;      // FP32 [conv_kernel, conv_dim] -> conv[ch * K + k]
+    MetalBinding dt_bias;   // FP32 [n_v_heads]
+    MetalBinding ssm_a;     // FP32 [n_v_heads] (= -exp(A_log))
+    MetalBinding norm;      // FP32 [head_v_dim] (ssm_norm)
+    MatW out;               // [value_dim, n_embd]
+};
+// Persistent per-layer state: conv history [conv_kernel - 1, conv_dim]
+// (frame `lag` back at (lag - 1) * conv_dim + ch) and the FP32 delta-rule
+// state M [n_v_heads, head_v_dim, head_k_dim] (M[h][j][i] = S[h][i][j]).
+class GdnState {
+public:
+    bool init(MetalContext& ctx, const GdnDims& d, std::string* err);
+    void reset();  // zero (call outside a batch)
+    void release();
+    bool ready_for(const GdnDims& d) const;
+    const MetalBuffer& conv() const { return conv_; }
+    const MetalBuffer& ssm() const { return ssm_; }
+
+private:
+    MetalBuffer conv_, ssm_;
+    uint32_t conv_dim_ = 0, hist_ = 0, ssm_elems_ = 0;
+};
+// x / out: [n_embd, T]. Chunked calls equal token-by-token calls.
+bool gdn_forward(MetalContext& ctx, const GdnDims& d, const GdnWeights& w, MetalBinding x, uint32_t T, GdnState* state,
+                 MetalBinding out, std::string* err);
+
+// ---------------------------------------------------------------------------
+// Qwen Sparse Attention + Block-4 indexer (ARCHITECTURE.md §2.5).
+// ---------------------------------------------------------------------------
+struct QsaDims {
+    uint32_t n_embd = 0, n_head = 0, n_kv = 0, head_dim = 0;
+    uint32_t rope_dim = 0;      // rotated dims (NeoX half split), <= head_dim, even
+    float rope_base = 10000.0f;
+    float eps = 1e-6f;
+    uint32_t max_ctx = 0;
+    // Indexer (active when top_k > 0).
+    uint32_t idx_n_head = 0, idx_dim = 0, idx_rope_dim = 0, ratio = 0, top_k = 0;
+    bool indexer() const { return top_k > 0; }
+    uint32_t budget() const { return ratio ? top_k / ratio : 0; }  // blocks kept per query
+    bool valid(std::string* err) const;
+};
+// attn_q packs [q | gate] per head: head h occupies rows
+// [h * 2 * head_dim, (h + 1) * 2 * head_dim) with q first. The merged
+// attn_qkv [n_embd, 2 * n_head * head_dim + 2 * n_kv * head_dim] (rows:
+// interleaved q|gate, then k, then v) is used when bound.
+struct QsaWeights {
+    MatW qkv;              // merged (optional)
+    MatW q, k, v;          // separate
+    MetalBinding q_norm, k_norm;  // FP32 [head_dim]
+    MatW o;                // [n_head * head_dim, n_embd]
+    MatW idx_q, idx_k;     // [n_embd, idx_n_head * idx_dim], [n_embd, idx_dim]
+    MetalBinding idx_q_norm, idx_k_norm;  // FP32 [idx_dim]
+};
+// KV cache [max_ctx, n_kv, head_dim] (post-norm, post-RoPE K; raw V), indexer
+// raw key cache [max_ctx, idx_dim], pooled block keys [max_ctx / ratio,
+// idx_dim] and the RoPE inverse-frequency tables.
+class QsaCache {
+public:
+    bool init(MetalContext& ctx, const QsaDims& d, std::string* err);
+    void reset();
+    void release();
+    bool ready_for(const QsaDims& d) const;
+    const MetalBuffer& k() const { return k_; }
+    const MetalBuffer& v() const { return v_; }
+    const MetalBuffer& idx_raw() const { return idx_raw_; }
+    const MetalBuffer& idx_pool() const { return idx_pool_; }
+    const MetalBuffer& freq() const { return freq_; }
+    const MetalBuffer& idx_freq() const { return idx_freq_; }
+
+private:
+    MetalBuffer k_, v_, idx_raw_, idx_pool_, freq_, idx_freq_;
+    QsaDims dims_{};
+};
+// x / out: [n_embd, T] for positions pos0 .. pos0 + T - 1 (pos0 = tokens
+// already cached; pos0 + T <= max_ctx). Optional out_mask receives the uint32
+// block-selection mask [T, nb] with nb = (pos0 + T) / ratio (indexer only).
+bool qsa_forward(MetalContext& ctx, const QsaDims& d, const QsaWeights& w, MetalBinding x, uint32_t T, uint32_t pos0,
+                 QsaCache* cache, MetalBinding out, std::string* err, MetalBinding out_mask = MetalBinding());
 
 }  // namespace q4m::mtl

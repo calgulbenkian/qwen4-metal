@@ -283,7 +283,11 @@ bool MetalContext::init(std::string* err, uint64_t max_gpu_bytes, uint64_t min_f
             set_err(err, "metal: shader compilation failed: " + ns_err(e));
             return false;
         }
-        for (const std::string& name : metal_kernel_names()) {
+        // Slice 2 core inventory + Slice 3 forward-pass kernels (the core list
+        // stays pinned at its Slice 2 size by tests/test_slice2.mm).
+        std::vector<std::string> all_names = metal_kernel_names();
+        all_names.insert(all_names.end(), metal_forward_kernel_names().begin(), metal_forward_kernel_names().end());
+        for (const std::string& name : all_names) {
             NSString* nsname = [NSString stringWithUTF8String:name.c_str()];
             id<MTLFunction> fn = [impl->library newFunctionWithName:nsname];
             if (!fn) {

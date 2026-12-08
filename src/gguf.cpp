@@ -20,6 +20,7 @@ namespace {
 constexpr uint32_t kGGUFMagic = 0x46554747u;  // "GGUF" little-endian
 constexpr uint32_t kGGUFVersion = 3;
 constexpr uint64_t kInt64Max = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+constexpr uint32_t kMaxBlockCount = 4096;  // W1 cap on qwen4exp.block_count
 
 void set_err(std::string* err, const std::string& msg) {
     if (err) *err = msg;
@@ -922,6 +923,12 @@ bool load_qwen4_hparams(const GGUFModel& m, Qwen4HParams* hp, std::string* err) 
     };
 
     if (!req_u32("block_count", &hp->n_layer) || !nonzero("block_count", hp->n_layer)) return false;
+    // W1: per-layer arrays are sized by block_count; cap it so hostile
+    // metadata cannot trigger multi-GB allocations.
+    if (hp->n_layer > kMaxBlockCount) {
+        set_err(err, "qwen4exp block_count " + u64s(hp->n_layer) + " exceeds the limit " + u64s(kMaxBlockCount));
+        return false;
+    }
     if (!req_u32("embedding_length", &hp->n_embd) || !nonzero("embedding_length", hp->n_embd)) return false;
     if (!m.get_u32_or_arr(p + "attention.head_count", hp->n_layer, &hp->n_head, true, nullptr, err)) return false;
     if (!m.get_u32_or_arr(p + "attention.head_count_kv", hp->n_layer, &hp->n_head_kv, true, nullptr, err)) return false;
@@ -1125,15 +1132,22 @@ bool load_qwen4_hparams(const GGUFModel& m, Qwen4HParams* hp, std::string* err) 
                          u64s(hp->ple_n_heads) + " entries (or that times n_ple_layers)");
         return false;
     }
-    for (size_t k = 0; k < hp->ple_head_vocab_sizes.size(); ++k) {
+    // W2: validate every (offset, vocab) slot either array can supply. The
+    // two arrays may differ in length (one shared set vs one set per PLE
+    // layer), so walk max(len) entries with each array wrapping at its own
+    // length -- exactly the pairs ple_offsets_for / ple_vocab_for can serve.
+    const size_t n_off = hp->ple_head_offsets.size(), n_voc = hp->ple_head_vocab_sizes.size();
+    for (size_t k = 0; k < std::max(n_off, n_voc); ++k) {
         uint64_t end = 0;
-        if (hp->ple_head_vocab_sizes[k] == 0) {
+        const uint64_t voc = hp->ple_head_vocab_sizes[k % n_voc];
+        const uint64_t off = hp->ple_head_offsets[k % n_off];
+        if (voc == 0) {
             set_err(err, "qwen4exp ple.head_vocab_sizes has a zero entry");
             return false;
         }
-        const uint64_t off = hp->ple_head_offsets[k % hp->ple_head_offsets.size()];
-        if (!checked_add_u64(off, hp->ple_head_vocab_sizes[k], &end) || end > 0xFFFFFFFFull) {
-            set_err(err, "qwen4exp PLE head row range exceeds uint32 row ids");
+        if (!checked_add_u64(off, voc, &end) || end > 0xFFFFFFFFull) {
+            set_err(err, "qwen4exp PLE head row range (offset " + u64s(off) + " + vocab " + u64s(voc) +
+                             ") exceeds uint32 row ids");
             return false;
         }
     }
