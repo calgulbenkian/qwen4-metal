@@ -86,7 +86,13 @@ bool compute_ple_rows(std::span<const int32_t> tokens, std::span<const int32_t> 
             for (uint32_t j = 0; j < n; ++j) mixed ^= static_cast<uint64_t>(ctx[j]) * mult[j];
             for (uint32_t g = 0; g < G; ++g) {
                 const uint32_t h = (n - 2) * G + g;
-                const uint64_t row = mixed % vocab[h] + offs[h];  // vocab[h] > 0, sum < 2^33 (validated)
+                // W2: never let a hostile offset wrap the row id around 2^64.
+                uint64_t row = 0;
+                if (vocab[h] == 0 || !checked_add_u64(mixed % vocab[h], offs[h], &row)) {
+                    set_err(err, "compute_ple_rows: head " + std::to_string(h) + " row id overflows (offset " +
+                                     std::to_string(offs[h]) + ", vocab " + std::to_string(vocab[h]) + ")");
+                    return false;
+                }
                 if (row >= n_rows) {
                     set_err(err, "compute_ple_rows: row " + std::to_string(row) + " for head " + std::to_string(h) +
                                      " is out of range (n_rows " + std::to_string(n_rows) + ")");

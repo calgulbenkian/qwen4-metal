@@ -1,0 +1,703 @@
+// Qwen4Engine: full qwen4exp forward pass (see qwen4_model.hpp for the contract).
+#include "qwen4_model.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <limits>
+
+#include "dequant.hpp"
+#include "engram.hpp"
+#include "metal_ops.hpp"
+#include "metal_shaders.hpp"
+
+namespace q4m {
+
+namespace {
+
+constexpr uint64_t kF = sizeof(float);
+constexpr uint32_t kIndexerDefaultRatio = 4;  // ARCHITECTURE.md §2.1 indexer_kpool
+
+void set_err(std::string* err, const std::string& msg) {
+    if (err) *err = msg;
+}
+
+std::string blk(uint32_t il, const char* suffix) { return "blk." + std::to_string(il) + "." + suffix; }
+
+struct Mat {
+    MetalBuffer buf;
+    GGMLType type = GGMLType::F32;
+    bool present() const { return buf.valid(); }
+    mtl::MatW view() const {
+        mtl::MatW m;
+        if (buf.valid()) {
+            m.type = type;
+            m.w = MetalBinding(buf);
+        }
+        return m;
+    }
+};
+
+struct Vec {
+    MetalBuffer buf;  // FP32
+    uint32_t len = 0;
+    MetalBinding bind() const { return buf.valid() ? MetalBinding(buf) : MetalBinding(); }
+};
+
+struct HcW {
+    Vec norm;
+    Mat down, inject, down_inject, up;
+    mtl::HcMixWeights view() const {
+        mtl::HcMixWeights w;
+        w.norm = norm.bind();
+        w.norm_len = norm.len;
+        w.down = down.view();
+        w.inject = inject.view();
+        w.down_inject = down_inject.view();
+        w.up = up.view();
+        return w;
+    }
+};
+
+struct Layer {
+    bool recurrent = false;
+    int ple_slot = -1;
+    HcW hc_attn, hc_ffn;
+    // Gated DeltaNet.
+    mtl::GdnDims gdn;
+    Mat qkv_gate, qkv, gate, beta_alpha, beta, alpha, ssm_out;
+    Vec conv, dt, ssm_a, ssm_norm;
+    mtl::GdnState gdn_state;
+    // QSA.
+    mtl::QsaDims qsa;
+    Mat attn_qkv, wq, wk, wv, wo, idx_q, idx_k;
+    Vec q_norm, k_norm, idx_q_norm, idx_k_norm;
+    mtl::QsaCache qsa_cache;
+    // FFN.
+    bool moe = false;
+    mtl::MoeDims moe_d;
+    Mat router, gate_exps, up_exps, gate_up_exps, down_exps, sh_gate_inp, gate_sh, up_sh, down_sh;
+    Mat ffn_gate, ffn_up, ffn_down;
+    uint32_t n_ff_dense = 0;
+    // PLE.
+    Mat ple_key, ple_value;
+    Vec ple_nk, ple_nq, ple_nc, ple_conv;
+    mtl::PleMetalState ple_state;
+
+    mtl::GdnWeights gdn_w() const {
+        mtl::GdnWeights w;
+        w.qkv_gate = qkv_gate.view();
+        w.qkv = qkv.view();
+        w.gate = gate.view();
+        w.beta_alpha = beta_alpha.view();
+        w.beta = beta.view();
+        w.alpha = alpha.view();
+        w.conv = conv.bind();
+        w.dt_bias = dt.bind();
+        w.ssm_a = ssm_a.bind();
+        w.norm = ssm_norm.bind();
+        w.out = ssm_out.view();
+        return w;
+    }
+    mtl::QsaWeights qsa_w() const {
+        mtl::QsaWeights w;
+        w.qkv = attn_qkv.view();
+        w.q = wq.view();
+        w.k = wk.view();
+        w.v = wv.view();
+        w.q_norm = q_norm.bind();
+        w.k_norm = k_norm.bind();
+        w.o = wo.view();
+        w.idx_q = idx_q.view();
+        w.idx_k = idx_k.view();
+        w.idx_q_norm = idx_q_norm.bind();
+        w.idx_k_norm = idx_k_norm.bind();
+        return w;
+    }
+    mtl::MoeWeights moe_w() const {
+        mtl::MoeWeights w;
+        w.router_type = router.type;
+        w.router = MetalBinding(router.buf);
+        if (gate_up_exps.present()) {
+            w.gate_up_exps_type = gate_up_exps.type;
+            w.gate_up_exps = MetalBinding(gate_up_exps.buf);
+        } else {
+            w.gate_exps_type = gate_exps.type;
+            w.gate_exps = MetalBinding(gate_exps.buf);
+            w.up_exps_type = up_exps.type;
+            w.up_exps = MetalBinding(up_exps.buf);
+        }
+        w.down_exps_type = down_exps.type;
+        w.down_exps = MetalBinding(down_exps.buf);
+        if (moe_d.n_ff_sh) {
+            w.shared_gate_inp_type = sh_gate_inp.type;
+            w.shared_gate_inp = MetalBinding(sh_gate_inp.buf);
+            w.gate_sh_type = gate_sh.type;
+            w.gate_sh = MetalBinding(gate_sh.buf);
+            w.up_sh_type = up_sh.type;
+            w.up_sh = MetalBinding(up_sh.buf);
+            w.down_sh_type = down_sh.type;
+            w.down_sh = MetalBinding(down_sh.buf);
+        }
+        return w;
+    }
+    mtl::PleMetalWeights ple_w() const {
+        mtl::PleMetalWeights w;
+        w.key_type = ple_key.type;
+        w.key = MetalBinding(ple_key.buf);
+        w.value_type = ple_value.type;
+        w.value = MetalBinding(ple_value.buf);
+        w.norm_key = ple_nk.bind();
+        w.norm_query = ple_nq.bind();
+        w.norm_conv = ple_nc.bind();
+        w.norm_key_len = ple_nk.len;
+        w.norm_query_len = ple_nq.len;
+        w.norm_conv_len = ple_nc.len;
+        w.conv = ple_conv.bind();
+        return w;
+    }
+};
+
+}  // namespace
+
+struct Qwen4Engine::Impl {
+    MetalContext ctx;
+    GGUFModel model;
+    Qwen4HParams hp;
+    EngineOptions opt;
+    EngineLayout layout;
+    bool is_loaded = false;
+    bool state_ok = false;
+
+    uint32_t n_vocab = 0, n_past = 0;
+    Mat tok_embd, output;
+    bool tied = false;
+    HcW head;
+    mtl::HcDims hc_dims;
+    std::vector<Layer> layers;
+    EngramTable engram;
+    PleDims ple_dims;
+    std::vector<int32_t> history;  // last (ngram_size - 1) tokens for the n-gram hash
+
+    // ---- tensor loading ---------------------------------------------------
+    const GGUFTensorInfo* find(const std::string& name) const { return model.find_tensor(name); }
+
+    bool upload(const std::string& name, MetalBuffer* out, std::string* err) {
+        if (!ctx.upload_tensor(model, name, out, err)) return false;
+        layout.weight_bytes += out->bytes();
+        return true;
+    }
+
+    // W [in, out] (optionally [in, out, n_expert]).
+    bool load_mat(const std::string& name, uint64_t in, uint64_t out, Mat* m, std::string* err, uint64_t n_exp = 1) {
+        const GGUFTensorInfo* ti = find(name);
+        if (!ti) {
+            set_err(err, "load: missing tensor '" + name + "'");
+            return false;
+        }
+        if (ti->ne[0] != in || ti->ne[1] != out || ti->ne[2] != n_exp || ti->ne[3] != 1) {
+            set_err(err, "load: tensor '" + name + "' has shape [" + std::to_string(ti->ne[0]) + ", " +
+                             std::to_string(ti->ne[1]) + ", " + std::to_string(ti->ne[2]) + "], expected [" +
+                             std::to_string(in) + ", " + std::to_string(out) + ", " + std::to_string(n_exp) + "]");
+            return false;
+        }
+        if (!mtl::mul_mat_supported(ti->type)) {
+            set_err(err, "load: tensor '" + name + "' has unsupported type " + ggml_type_name(ti->type));
+            return false;
+        }
+        m->type = ti->type;
+        return upload(name, &m->buf, err);
+    }
+
+    // FP32 vector whose element count is one of `lens` (dequantized on the host if needed).
+    bool load_vec(const std::string& name, std::initializer_list<uint64_t> lens, Vec* v, std::string* err) {
+        const GGUFTensorInfo* ti = find(name);
+        if (!ti) {
+            set_err(err, "load: missing tensor '" + name + "'");
+            return false;
+        }
+        if (std::find(lens.begin(), lens.end(), ti->n_elems) == lens.end() || ti->n_elems > (1ull << 31)) {
+            set_err(err, "load: tensor '" + name + "' has " + std::to_string(ti->n_elems) +
+                             " elements (unexpected length)");
+            return false;
+        }
+        if (!dequant_supported(ti->type)) {
+            set_err(err, "load: tensor '" + name + "' has unsupported type " + ggml_type_name(ti->type));
+            return false;
+        }
+        MetalBuffer raw;
+        if (!upload(name, &raw, err)) return false;
+        if (ti->type == GGMLType::F32) {
+            v->buf = std::move(raw);
+        } else {
+            layout.weight_bytes -= raw.bytes();
+            MetalBuffer f;
+            if (!ctx.alloc(ti->n_elems * kF, &f, err)) return false;
+            if (!dequant_row(ti->type, static_cast<const uint8_t*>(raw.data()), static_cast<float*>(f.data()),
+                             static_cast<int64_t>(ti->n_elems), err)) {
+                set_err(err, "load: tensor '" + name + "': " + (err ? *err : std::string("dequant failed")));
+                return false;
+            }
+            layout.weight_bytes += f.bytes();
+            v->buf = std::move(f);
+        }
+        v->len = static_cast<uint32_t>(ti->n_elems);
+        return true;
+    }
+
+    // hc_{attn,ffn} or the final output_hc head (prefix without the trailing '_').
+    bool load_hc(const std::string& prefix, bool with_inject, HcW* w, std::string* err) {
+        const uint64_t n = hp.n_embd, hc = hp.hc_count, lr = hp.hc_lowrank, HD = n * hc;
+        if (!load_vec(prefix + "_norm.weight", {HD, n}, &w->norm, err)) return false;
+        if (!load_mat(prefix + "_up.weight", lr, HD, &w->up, err)) return false;
+        if (with_inject && find(prefix + "_down_inject.weight")) {
+            ++layout.merged_hc;
+            return load_mat(prefix + "_down_inject.weight", HD, lr + hc, &w->down_inject, err);
+        }
+        if (!load_mat(prefix + "_down.weight", HD, lr, &w->down, err)) return false;
+        return !with_inject || load_mat(prefix + "_inject.weight", HD, hc, &w->inject, err);
+    }
+
+    bool load_gdn(uint32_t il, Layer& L, std::string* err) {
+        mtl::GdnDims& d = L.gdn;
+        d.n_embd = hp.n_embd;
+        d.n_k_heads = hp.ssm_n_group;
+        d.n_v_heads = hp.ssm_dt_rank;
+        d.head_k_dim = hp.ssm_d_state;
+        d.conv_kernel = hp.ssm_d_conv;
+        d.eps = hp.rms_eps;
+        if (hp.ssm_d_inner % hp.ssm_dt_rank != 0) {
+            set_err(err, "load: ssm.inner_size is not a multiple of ssm.time_step_rank");
+            return false;
+        }
+        d.head_v_dim = hp.ssm_d_inner / hp.ssm_dt_rank;
+        if (!d.valid(err)) return false;
+        const uint64_t n = hp.n_embd, C = d.conv_dim(), VD = d.value_dim(), H = d.n_v_heads;
+        if (find(blk(il, "attn_qkv_gate.weight"))) {
+            ++layout.merged_qkv_gate;
+            if (!load_mat(blk(il, "attn_qkv_gate.weight"), n, C + VD, &L.qkv_gate, err)) return false;
+        } else if (!load_mat(blk(il, "attn_qkv.weight"), n, C, &L.qkv, err) ||
+                   !load_mat(blk(il, "attn_gate.weight"), n, VD, &L.gate, err)) {
+            return false;
+        }
+        if (find(blk(il, "ssm_beta_alpha.weight"))) {
+            ++layout.merged_beta_alpha;
+            if (!load_mat(blk(il, "ssm_beta_alpha.weight"), n, 2 * H, &L.beta_alpha, err)) return false;
+        } else if (!load_mat(blk(il, "ssm_beta.weight"), n, H, &L.beta, err) ||
+                   !load_mat(blk(il, "ssm_alpha.weight"), n, H, &L.alpha, err)) {
+            return false;
+        }
+        // blk.N.ssm_a is stored without a ".weight" suffix in qwen4exp GGUFs.
+        std::string a_name = blk(il, "ssm_a");
+        if (find(a_name)) {
+            ++layout.ssm_a_plain;
+        } else {
+            a_name = blk(il, "ssm_a.weight");
+        }
+        std::string dt_name = blk(il, "ssm_dt.bias");
+        if (!find(dt_name) && find(blk(il, "ssm_dt.weight"))) dt_name = blk(il, "ssm_dt.weight");
+        return load_vec(blk(il, "ssm_conv1d.weight"), {C * d.conv_kernel}, &L.conv, err) &&
+               load_vec(dt_name, {H}, &L.dt, err) && load_vec(a_name, {H}, &L.ssm_a, err) &&
+               load_vec(blk(il, "ssm_norm.weight"), {d.head_v_dim}, &L.ssm_norm, err) &&
+               load_mat(blk(il, "ssm_out.weight"), VD, n, &L.ssm_out, err) && L.gdn_state.init(ctx, d, err);
+    }
+
+    bool load_qsa(uint32_t il, Layer& L, std::string* err) {
+        mtl::QsaDims& d = L.qsa;
+        d.n_embd = hp.n_embd;
+        d.n_head = hp.n_head[il];
+        d.n_kv = hp.n_head_kv[il];
+        d.head_dim = hp.head_dim_k;
+        d.rope_dim = hp.rope_dim;
+        d.rope_base = hp.rope_freq_base;
+        d.eps = hp.rms_eps;
+        d.max_ctx = opt.max_ctx;
+        if (hp.head_dim_v != hp.head_dim_k) {
+            set_err(err, "load: QSA requires attention.key_length == attention.value_length");
+            return false;
+        }
+        // Indexer configuration.
+        uint32_t ratio = 0;
+        const auto& cr = hp.compress_ratios;
+        if (cr.size() == hp.n_layer) {
+            ratio = cr[il];
+        } else if (cr.size() == 1) {
+            ratio = cr[0];
+        } else if (cr.empty()) {
+            ratio = kIndexerDefaultRatio;
+        } else {
+            set_err(err, "load: attention.compress_ratios must have 1 or block_count entries");
+            return false;
+        }
+        const bool has_tensors = find(blk(il, "indexer.q_proj.weight")) || find(blk(il, "indexer.k_proj.weight")) ||
+                                 find(blk(il, "indexer.q_norm.weight")) || find(blk(il, "indexer.k_norm.weight"));
+        const bool hp_wants = hp.indexer_top_k > 0 && hp.indexer_n_head > 0 && ratio > 0;
+        if (has_tensors) {
+            if (!hp_wants || hp.indexer_head_dim == 0) {
+                set_err(err, "load: layer " + std::to_string(il) +
+                                 " has QSA indexer tensors but the indexer hparams (head_count, key_length, top_k, "
+                                 "compress_ratios) disable it");
+                return false;
+            }
+            d.idx_n_head = hp.indexer_n_head;
+            d.idx_dim = hp.indexer_head_dim;
+            d.idx_rope_dim = std::min(hp.rope_dim, hp.indexer_head_dim);
+            d.ratio = ratio;
+            d.top_k = hp.indexer_top_k;
+        } else if (hp_wants) {
+            set_err(err, "load: layer " + std::to_string(il) +
+                             " configures the QSA indexer but its indexer.* tensors are missing (refusing to drop it)");
+            return false;
+        }
+        if (!d.valid(err)) return false;
+        const uint64_t n = hp.n_embd, hd = d.head_dim, QF = 2ull * d.n_head * hd, KV = static_cast<uint64_t>(d.n_kv) * hd;
+        if (find(blk(il, "attn_qkv.weight"))) {
+            ++layout.merged_attn_qkv;
+            if (!load_mat(blk(il, "attn_qkv.weight"), n, QF + 2 * KV, &L.attn_qkv, err)) return false;
+        } else if (!load_mat(blk(il, "attn_q.weight"), n, QF, &L.wq, err) ||
+                   !load_mat(blk(il, "attn_k.weight"), n, KV, &L.wk, err) ||
+                   !load_mat(blk(il, "attn_v.weight"), n, KV, &L.wv, err)) {
+            return false;
+        }
+        if (!load_vec(blk(il, "attn_q_norm.weight"), {hd}, &L.q_norm, err) ||
+            !load_vec(blk(il, "attn_k_norm.weight"), {hd}, &L.k_norm, err) ||
+            !load_mat(blk(il, "attn_output.weight"), static_cast<uint64_t>(d.n_head) * hd, n, &L.wo, err)) {
+            return false;
+        }
+        if (d.indexer()) {
+            ++layout.n_indexer;
+            if (!load_mat(blk(il, "indexer.q_proj.weight"), n, static_cast<uint64_t>(d.idx_n_head) * d.idx_dim,
+                          &L.idx_q, err) ||
+                !load_mat(blk(il, "indexer.k_proj.weight"), n, d.idx_dim, &L.idx_k, err) ||
+                !load_vec(blk(il, "indexer.q_norm.weight"), {d.idx_dim}, &L.idx_q_norm, err) ||
+                !load_vec(blk(il, "indexer.k_norm.weight"), {d.idx_dim}, &L.idx_k_norm, err)) {
+                return false;
+            }
+        }
+        return L.qsa_cache.init(ctx, d, err);
+    }
+
+    bool load_ffn(uint32_t il, Layer& L, std::string* err) {
+        const uint64_t n = hp.n_embd;
+        if (!find(blk(il, "ffn_gate_inp.weight"))) {
+            // Optional dense SwiGLU FFN.
+            const GGUFTensorInfo* up = find(blk(il, "ffn_up.weight"));
+            if (!up) {
+                set_err(err, "load: layer " + std::to_string(il) + " has neither ffn_gate_inp (MoE) nor ffn_up (dense)");
+                return false;
+            }
+            if (up->ne[1] == 0 || up->ne[1] > (1u << 20)) {
+                set_err(err, "load: invalid dense FFN width");
+                return false;
+            }
+            L.n_ff_dense = static_cast<uint32_t>(up->ne[1]);
+            ++layout.n_dense_ffn;
+            return load_mat(blk(il, "ffn_gate.weight"), n, L.n_ff_dense, &L.ffn_gate, err) &&
+                   load_mat(blk(il, "ffn_up.weight"), n, L.n_ff_dense, &L.ffn_up, err) &&
+                   load_mat(blk(il, "ffn_down.weight"), L.n_ff_dense, n, &L.ffn_down, err);
+        }
+        L.moe = true;
+        ++layout.n_moe;
+        mtl::MoeDims& d = L.moe_d;
+        d.n_embd = hp.n_embd;
+        d.n_expert = hp.n_expert;
+        d.k = hp.n_expert_used;
+        d.n_ff = hp.n_ff_exp[il];
+        if (d.n_expert > kMetalRouterMaxExperts || d.k > kMetalRouterMaxK) {
+            set_err(err, "load: expert_count must be <= 1024 and expert_used_count <= 64");
+            return false;
+        }
+        const uint64_t E = d.n_expert, F = d.n_ff;
+        if (!load_mat(blk(il, "ffn_gate_inp.weight"), n, E, &L.router, err)) return false;
+        if (find(blk(il, "ffn_gate_up_exps.weight"))) {
+            ++layout.merged_gate_up;
+            if (!load_mat(blk(il, "ffn_gate_up_exps.weight"), n, 2 * F, &L.gate_up_exps, err, E)) return false;
+        } else if (!load_mat(blk(il, "ffn_gate_exps.weight"), n, F, &L.gate_exps, err, E) ||
+                   !load_mat(blk(il, "ffn_up_exps.weight"), n, F, &L.up_exps, err, E)) {
+            return false;
+        }
+        if (!load_mat(blk(il, "ffn_down_exps.weight"), F, n, &L.down_exps, err, E)) return false;
+        if (const GGUFTensorInfo* ush = find(blk(il, "ffn_up_shexp.weight"))) {
+            const uint64_t fs = hp.n_ff_shexp ? hp.n_ff_shexp : ush->ne[1];
+            if (fs == 0 || fs > (1u << 20)) {
+                set_err(err, "load: invalid shared expert width");
+                return false;
+            }
+            d.n_ff_sh = static_cast<uint32_t>(fs);
+            return load_mat(blk(il, "ffn_gate_inp_shexp.weight"), n, 1, &L.sh_gate_inp, err) &&
+                   load_mat(blk(il, "ffn_gate_shexp.weight"), n, fs, &L.gate_sh, err) &&
+                   load_mat(blk(il, "ffn_up_shexp.weight"), n, fs, &L.up_sh, err) &&
+                   load_mat(blk(il, "ffn_down_shexp.weight"), fs, n, &L.down_sh, err);
+        }
+        d.n_ff_sh = 0;
+        return true;
+    }
+
+    bool load_ple(uint32_t il, Layer& L, std::string* err) {
+        const uint64_t n = hp.n_embd, C = ple_dims.channels(), E = ple_dims.emb_dim;
+        return load_mat(blk(il, "ple_key.weight"), E, C, &L.ple_key, err) &&
+               load_mat(blk(il, "ple_value.weight"), E, n, &L.ple_value, err) &&
+               load_vec(blk(il, "ple_norm_key.weight"), {C, n}, &L.ple_nk, err) &&
+               load_vec(blk(il, "ple_norm_query.weight"), {C, n}, &L.ple_nq, err) &&
+               load_vec(blk(il, "ple_norm_conv.weight"), {C, n}, &L.ple_nc, err) &&
+               load_vec(blk(il, "ple_conv1d.weight"), {C * ple_dims.conv_kernel}, &L.ple_conv, err) &&
+               L.ple_state.init(ctx, ple_dims, err);
+    }
+
+    bool load(const std::string& path, const EngineOptions& o, std::string* err) {
+        release();
+        opt = o;
+        if (opt.max_ctx == 0 || opt.max_ctx > (1u << 24) || opt.max_ubatch == 0) {
+            set_err(err, "load: max_ctx must be in [1, 2^24] and max_ubatch >= 1");
+            return false;
+        }
+        if (!ctx.initialized() && !ctx.init(err, opt.max_gpu_bytes, opt.min_free_ram_bytes)) return false;
+        if (!model.open(path, err)) return false;
+        if (!load_qwen4_hparams(model, &hp, err)) return false;
+        layout = EngineLayout();
+        layout.n_layer = hp.n_layer;
+        layout.ple_layers = hp.ple_layers;
+        const uint64_t n = hp.n_embd, hc = hp.hc_count;
+        if (n * hc > (1u << 28)) {
+            set_err(err, "load: n_embd * hc_count too large");
+            return false;
+        }
+        hc_dims = mtl::HcDims{hp.n_embd, hp.hc_count, hp.hc_lowrank, hp.rms_eps};
+
+        const GGUFTensorInfo* te = find("token_embd.weight");
+        if (!te || te->ne[0] != n || te->ne[1] == 0 || te->ne[1] > 0x7FFFFFFFull || te->ne[2] != 1) {
+            set_err(err, "load: token_embd.weight missing or not [n_embd, n_vocab]");
+            return false;
+        }
+        n_vocab = static_cast<uint32_t>(te->ne[1]);
+        if (!load_mat("token_embd.weight", n, n_vocab, &tok_embd, err)) return false;
+        if (find("output.weight")) {
+            if (!load_mat("output.weight", n, n_vocab, &output, err)) return false;
+        } else {
+            tied = layout.tied_output = true;
+        }
+        if (!load_hc("output_hc", false, &head, err)) return false;
+
+        // Engram (NVMe, F_NOCACHE) for the PLE layers.
+        if (!engram.open(model, hp, err)) return false;
+        ple_dims = PleDims::from_hparams(hp, engram.row_elems());
+        if (ple_dims.emb_dim == 0) {
+            set_err(err, "load: PLE embedding width overflows");
+            return false;
+        }
+
+        layers.resize(hp.n_layer);
+        for (uint32_t il = 0; il < hp.n_layer; ++il) {
+            Layer& L = layers[il];
+            L.recurrent = hp.is_recurrent(il);
+            for (size_t s = 0; s < hp.ple_layers.size(); ++s) {
+                if (hp.ple_layers[s] == il) L.ple_slot = static_cast<int>(s);
+            }
+            if (L.ple_slot >= 0 && !load_ple(il, L, err)) return false;
+            if (!load_hc(blk(il, "hc_attn"), true, &L.hc_attn, err) || !load_hc(blk(il, "hc_ffn"), true, &L.hc_ffn, err)) {
+                return false;
+            }
+            if (L.recurrent) {
+                ++layout.n_recurrent;
+                if (!load_gdn(il, L, err)) return false;
+            } else {
+                ++layout.n_attention;
+                if (!load_qsa(il, L, err)) return false;
+            }
+            if (!load_ffn(il, L, err)) return false;
+        }
+        is_loaded = true;
+        state_ok = true;
+        n_past = 0;
+        history.clear();
+        return true;
+    }
+
+    void release() {
+        if (ctx.in_batch()) ctx.abort_batch();
+        layers.clear();  // releases every per-layer weight + state buffer
+        tok_embd = Mat();
+        output = Mat();
+        head = HcW();
+        engram.close();
+        is_loaded = state_ok = tied = false;
+        n_vocab = n_past = 0;
+        history.clear();
+        hp = Qwen4HParams();
+        model = GGUFModel();
+    }
+
+    bool reset(std::string* err) {
+        if (!is_loaded) {
+            set_err(err, "engine: not loaded");
+            return false;
+        }
+        for (Layer& L : layers) {
+            L.gdn_state.reset();
+            L.qsa_cache.reset();
+            L.ple_state.reset();
+        }
+        n_past = 0;
+        history.clear();
+        state_ok = true;
+        return true;
+    }
+
+    // One micro-batch (one command buffer).
+    bool forward_chunk(const int32_t* toks, uint32_t T, bool all_logits, float* logits_out, std::string* err) {
+        const uint32_t n = hp.n_embd, hc = hp.hc_count;
+        const uint64_t C = static_cast<uint64_t>(n) * hc;
+        // Host side: PLE n-gram rows + F_NOCACHE gathers for every PLE layer.
+        std::vector<std::vector<float>> ple_emb(hp.ple_layers.size());
+        for (size_t s = 0; s < hp.ple_layers.size(); ++s) {
+            std::vector<uint32_t> rows;
+            if (!compute_ple_rows(std::span<const int32_t>(toks, T), history, hp, engram.n_rows(), &rows, err, s)) {
+                return false;
+            }
+            ple_emb[s].resize(static_cast<size_t>(T) * ple_dims.emb_dim);
+            if (!engram.gather_rows(rows, ple_emb[s].data(), err)) return false;
+        }
+        const uint32_t n_out = all_logits ? T : 1;
+        MetalBuffer lbuf;
+        if (!ctx.alloc(static_cast<uint64_t>(n_out) * n_vocab * kF, &lbuf, err)) return false;
+        if (!ctx.begin_batch(err)) return false;
+        bool ok = [&]() -> bool {
+            const MetalBuffer *ids = nullptr, *res = nullptr, *mixed = nullptr, *inj = nullptr, *blk_out = nullptr;
+            if (!ctx.alloc_scratch(static_cast<uint64_t>(T) * 4, &ids, err) ||
+                !ctx.alloc_scratch(C * T * kF, &res, err) ||
+                !ctx.alloc_scratch(static_cast<uint64_t>(n) * T * kF, &mixed, err) ||
+                !ctx.alloc_scratch(static_cast<uint64_t>(hc) * T * kF, &inj, err) ||
+                !ctx.alloc_scratch(static_cast<uint64_t>(n) * T * kF, &blk_out, err)) {
+                return false;
+            }
+            std::memcpy(ids->data(), toks, static_cast<size_t>(T) * 4);
+            std::vector<const MetalBuffer*> emb(ple_emb.size(), nullptr);
+            for (size_t s = 0; s < ple_emb.size(); ++s) {
+                if (!ctx.alloc_scratch(ple_emb[s].size() * kF, &emb[s], err)) return false;
+                std::memcpy(emb[s]->data(), ple_emb[s].data(), ple_emb[s].size() * kF);
+            }
+            if (!mtl::get_rows(ctx, tok_embd.type, tok_embd.buf, n, n_vocab, *ids, T, hc, *res, err)) return false;
+            for (uint32_t il = 0; il < hp.n_layer; ++il) {
+                Layer& L = layers[il];
+                if (L.ple_slot >= 0 &&
+                    !mtl::ple_metal_forward(ctx, ple_dims, L.ple_w(), *res, *emb[static_cast<size_t>(L.ple_slot)], T,
+                                            &L.ple_state, *res, err)) {
+                    return false;
+                }
+                if (!mtl::hc_mix(ctx, hc_dims, L.hc_attn.view(), *res, T, *mixed, *inj, err)) return false;
+                const bool mix_ok = L.recurrent
+                                        ? mtl::gdn_forward(ctx, L.gdn, L.gdn_w(), *mixed, T, &L.gdn_state, *blk_out, err)
+                                        : mtl::qsa_forward(ctx, L.qsa, L.qsa_w(), *mixed, T, n_past, &L.qsa_cache,
+                                                           *blk_out, err);
+                if (!mix_ok || !mtl::hc_post_combine(ctx, *res, *blk_out, *inj, n, hc, T, *res, err) ||
+                    !mtl::hc_mix(ctx, hc_dims, L.hc_ffn.view(), *res, T, *mixed, *inj, err)) {
+                    return false;
+                }
+                if (L.moe) {
+                    if (!mtl::moe_ffn_forward(ctx, L.moe_d, L.moe_w(), *mixed, T, *blk_out, err)) return false;
+                } else {
+                    const MetalBuffer *g = nullptr, *u = nullptr;
+                    const uint64_t fb = static_cast<uint64_t>(L.n_ff_dense) * T * kF;
+                    if (fb / kF > std::numeric_limits<uint32_t>::max() || !ctx.alloc_scratch(fb, &g, err) ||
+                        !ctx.alloc_scratch(fb, &u, err)) {
+                        return false;
+                    }
+                    const uint32_t nf = static_cast<uint32_t>(fb / kF);
+                    if (!(mtl::mul_mat(ctx, L.ffn_gate.type, L.ffn_gate.buf, n, L.n_ff_dense, *mixed, T, *g, err) &&
+                          mtl::mul_mat(ctx, L.ffn_up.type, L.ffn_up.buf, n, L.n_ff_dense, *mixed, T, *u, err) &&
+                          mtl::swiglu_mul(ctx, *g, *u, nf, *g, err) &&
+                          mtl::mul_mat(ctx, L.ffn_down.type, L.ffn_down.buf, L.n_ff_dense, n, *g, T, *blk_out, err))) {
+                        return false;
+                    }
+                }
+                if (!mtl::hc_post_combine(ctx, *res, *blk_out, *inj, n, hc, T, *res, err)) return false;
+            }
+            // Final head: hc_mix over the trunk streams (no inject), then output.weight.
+            const MetalBinding last(*res, all_logits ? 0 : static_cast<uint64_t>(T - 1) * C * kF);
+            const Mat& out_w = tied ? tok_embd : output;
+            return mtl::hc_mix(ctx, hc_dims, head.view(), last, n_out, *mixed, MetalBinding(), err) &&
+                   mtl::mul_mat(ctx, out_w.type, out_w.buf, n, n_vocab, *mixed, n_out, lbuf, err);
+        }();
+        if (!ok) {
+            // Host-side validation failed: nothing was committed, state intact.
+            if (ctx.in_batch()) ctx.abort_batch();
+            return false;
+        }
+        if (!ctx.end_batch_and_wait(err)) {
+            state_ok = false;  // the GPU may have partially advanced recurrent state
+            return false;
+        }
+        std::memcpy(logits_out, lbuf.data(), static_cast<size_t>(n_out) * n_vocab * kF);
+        n_past += T;
+        const size_t keep = hp.ple_ngram_size > 1 ? hp.ple_ngram_size - 1 : 0;
+        history.insert(history.end(), toks, toks + T);
+        if (history.size() > keep) history.erase(history.begin(), history.end() - static_cast<std::ptrdiff_t>(keep));
+        return true;
+    }
+
+    bool forward(std::span<const int32_t> tokens, std::vector<float>* logits, std::string* err, bool all_logits) {
+        if (!is_loaded) {
+            set_err(err, "engine: not loaded");
+            return false;
+        }
+        if (!state_ok) {
+            set_err(err, "engine: sequence state is invalid after a GPU failure; call reset_state()");
+            return false;
+        }
+        if (tokens.empty() || !logits) {
+            set_err(err, "engine: forward needs at least one token");
+            return false;
+        }
+        if (static_cast<uint64_t>(n_past) + tokens.size() > opt.max_ctx) {
+            set_err(err, "engine: context overflow (" + std::to_string(n_past) + " + " + std::to_string(tokens.size()) +
+                             " > max_ctx " + std::to_string(opt.max_ctx) + ")");
+            return false;
+        }
+        for (size_t i = 0; i < tokens.size(); ++i) {
+            if (tokens[i] < 0 || static_cast<uint32_t>(tokens[i]) >= n_vocab) {
+                set_err(err, "engine: token id " + std::to_string(tokens[i]) + " at index " + std::to_string(i) +
+                                 " is outside the vocabulary (" + std::to_string(n_vocab) + ")");
+                return false;
+            }
+        }
+        const size_t T = tokens.size();
+        logits->assign(all_logits ? T * n_vocab : n_vocab, 0.0f);
+        for (size_t t0 = 0; t0 < T;) {
+            const uint32_t c = static_cast<uint32_t>(std::min<size_t>(opt.max_ubatch, T - t0));
+            float* dst = all_logits ? logits->data() + t0 * n_vocab : logits->data();
+            if (!forward_chunk(tokens.data() + t0, c, all_logits, dst, err)) return false;
+            t0 += c;
+        }
+        return true;
+    }
+};
+
+Qwen4Engine::Qwen4Engine() : impl_(std::make_unique<Impl>()) {}
+Qwen4Engine::~Qwen4Engine() { impl_->release(); }
+
+bool Qwen4Engine::load(const std::string& gguf_path, const EngineOptions& opt, std::string* err) {
+    if (!impl_->load(gguf_path, opt, err)) {
+        impl_->release();
+        return false;
+    }
+    return true;
+}
+void Qwen4Engine::unload() { impl_->release(); }
+bool Qwen4Engine::loaded() const { return impl_->is_loaded; }
+bool Qwen4Engine::reset_state(std::string* err) { return impl_->reset(err); }
+bool Qwen4Engine::forward(std::span<const int32_t> tokens, std::vector<float>* logits, std::string* err,
+                          bool all_logits) {
+    return impl_->forward(tokens, logits, err, all_logits);
+}
+uint32_t Qwen4Engine::n_past() const { return impl_->n_past; }
+uint32_t Qwen4Engine::n_vocab() const { return impl_->n_vocab; }
+uint32_t Qwen4Engine::max_ctx() const { return impl_->opt.max_ctx; }
+const Qwen4HParams& Qwen4Engine::hparams() const { return impl_->hp; }
+const GGUFModel& Qwen4Engine::model() const { return impl_->model; }
+const EngineLayout& Qwen4Engine::layout() const { return impl_->layout; }
+MetalContext& Qwen4Engine::context() { return impl_->ctx; }
+uint64_t Qwen4Engine::allocated_bytes() const { return impl_->ctx.allocated_bytes(); }
+uint64_t Qwen4Engine::engram_rows_read() const { return impl_->engram.rows_read(); }
+uint64_t Qwen4Engine::engram_bytes_read() const { return impl_->engram.bytes_read(); }
+
+}  // namespace q4m

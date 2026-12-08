@@ -24,7 +24,12 @@ const std::string& metal_shader_source();
 
 // Every kernel function name the library must export. MetalContext::init
 // builds one cached pipeline per name and fails closed if any is missing.
+// metal_kernel_names() is the Slice 2 core inventory (pinned by
+// tests/test_slice2.mm); metal_forward_kernel_names() lists the Slice 3
+// forward-pass kernels (token gather, Gated DeltaNet, QSA + indexer, merged
+// MoE helpers). init builds pipelines for both lists.
 const std::vector<std::string>& metal_kernel_names();
+const std::vector<std::string>& metal_forward_kernel_names();
 
 // Kernel-name suffix for a weight format ("f32", "q4_k", ...), or nullptr if
 // the Metal matmul / dequant kernels do not support that format.
@@ -39,6 +44,12 @@ inline constexpr uint32_t kMetalReduceThreads = 256;  // threads for row reducti
 inline constexpr uint32_t kMetalEltThreads = 256;     // threads for element-wise kernels
 inline constexpr uint32_t kMetalRouterMaxExperts = 1024;
 inline constexpr uint32_t kMetalRouterMaxK = 64;
+// Slice 3 forward-pass limits (must match the MSL source).
+inline constexpr uint32_t kMetalGdnRowsPerTG = 4;     // (head, value-row) SIMD-groups per recurrence threadgroup
+inline constexpr uint32_t kMetalGdnMaxKeyDim = 256;   // head_k_dim <= 32 lanes * 8 registers
+inline constexpr uint32_t kMetalAttnMaxHeadDim = 512; // head_dim <= 32 lanes * 16 registers
+inline constexpr uint32_t kMetalHeadMaxDim = 1024;    // head_norm_rope threadgroup row
+inline constexpr uint32_t kMetalHeadThreads = 128;    // head_norm_rope threadgroup size
 
 // Parameter blocks passed with setBytes. Layouts mirror the MSL structs
 // exactly (64-bit fields first, no implicit padding).
@@ -106,5 +117,143 @@ struct MetalPleParams {
     uint32_t pad;
 };
 static_assert(sizeof(MetalPleParams) == 32);
+
+// ---------------------------------------------------------------------------
+// Slice 3 forward-pass parameter blocks.
+// ---------------------------------------------------------------------------
+struct MetalGetRowsParams {
+    uint64_t row_bytes;  // bytes per quantized embedding row
+    uint32_t n_embd;     // row width
+    uint32_t n_tok;
+    uint32_t n_rep;      // copies written per token (hc streams)
+    uint32_t n_chunks;   // ceil(n_embd / 16)
+    uint32_t n_vocab;    // rows in the table (ids >= n_vocab -> NaN)
+    uint32_t pad;
+};
+static_assert(sizeof(MetalGetRowsParams) == 32);
+
+// dst[t * dst_stride + dst_off + i] = src[t * src_stride + src_off + i], i < n_cols
+struct MetalSliceParams {
+    uint32_t n_cols;
+    uint32_t n_tok;
+    uint32_t src_stride;
+    uint32_t src_off;
+    uint32_t dst_stride;
+    uint32_t dst_off;
+    uint32_t pad0, pad1;
+};
+static_assert(sizeof(MetalSliceParams) == 32);
+
+struct MetalGdnGateParams {
+    uint32_t n_heads;
+    uint32_t n_tok;
+    uint32_t beta_stride;
+    uint32_t beta_off;
+    uint32_t alpha_stride;
+    uint32_t alpha_off;
+    uint32_t pad0, pad1;
+};
+static_assert(sizeof(MetalGdnGateParams) == 32);
+
+struct MetalConvParams {
+    uint32_t channels;
+    uint32_t n_tok;
+    uint32_t taps;        // kernel taps; tap k reads lag (taps - 1 - k)
+    uint32_t hist;        // taps - 1 history frames
+    uint32_t src_stride;  // floats between consecutive token rows of src
+    uint32_t src_off;
+    uint32_t pad0, pad1;
+};
+static_assert(sizeof(MetalConvParams) == 32);
+
+struct MetalL2Params {
+    uint32_t dim;
+    uint32_t rows_per_tok;
+    uint32_t n_tok;
+    uint32_t tok_stride;
+    uint32_t row_off;
+    float eps;
+    uint32_t pad0, pad1;
+};
+static_assert(sizeof(MetalL2Params) == 32);
+
+struct MetalGdnParams {
+    uint32_t n_v_heads;
+    uint32_t n_k_heads;
+    uint32_t dk;
+    uint32_t dv;
+    uint32_t n_tok;
+    uint32_t qkv_stride;
+    uint32_t q_off;
+    uint32_t k_off;
+    uint32_t v_off;
+    float scale;
+    uint32_t pad0, pad1;
+};
+static_assert(sizeof(MetalGdnParams) == 48);
+
+struct MetalHeadParams {
+    uint32_t n_heads;
+    uint32_t dim;
+    uint32_t n_rot;
+    uint32_t n_tok;
+    uint32_t pos0;
+    uint32_t pos_step;
+    uint32_t pool;
+    uint32_t has_norm;
+    uint32_t src_tok_stride;
+    uint32_t src_head_stride;
+    uint32_t src_off;
+    uint32_t dst_tok_stride;
+    uint32_t dst_head_stride;
+    float eps;
+    uint32_t pad0, pad1;
+};
+static_assert(sizeof(MetalHeadParams) == 64);
+
+struct MetalScoreParams {
+    uint32_t n_tok;
+    uint32_t pos0;
+    uint32_t ratio;
+    uint32_t nb;
+    uint32_t n_heads;
+    uint32_t dim;
+    float scale;
+    uint32_t pad;
+};
+static_assert(sizeof(MetalScoreParams) == 32);
+
+struct MetalSelectParams {
+    uint32_t n_tok;
+    uint32_t pos0;
+    uint32_t ratio;
+    uint32_t nb;
+    uint32_t budget;
+    uint32_t pad0, pad1, pad2;
+};
+static_assert(sizeof(MetalSelectParams) == 32);
+
+struct MetalAttnParams {
+    uint32_t n_head;
+    uint32_t n_kv;
+    uint32_t hd;
+    uint32_t n_tok;
+    uint32_t pos0;
+    uint32_t ratio;
+    uint32_t nb;
+    uint32_t use_mask;
+    uint32_t gate_stride;
+    uint32_t gate_head_stride;
+    uint32_t gate_off;
+    float scale;
+};
+static_assert(sizeof(MetalAttnParams) == 48);
+
+struct MetalSplitParams {
+    uint32_t n;       // half width (n_ff)
+    uint32_t n_rows;
+    uint32_t pad0, pad1;
+};
+static_assert(sizeof(MetalSplitParams) == 16);
 
 }  // namespace q4m

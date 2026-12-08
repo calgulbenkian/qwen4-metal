@@ -1,0 +1,95 @@
+// Full qwen4exp (Qwen4-35B-A3B) forward pass on Metal.
+//
+// Contract: specs/SLICE-3-FORWARD-PARITY.md §3 and ARCHITECTURE.md §§2.2-2.6.
+//  * load() parses the GGUF (single or split), validates qwen4exp hparams,
+//    uploads every canonical tensor through MetalContext::upload_tensor
+//    (pread, never mmap), accepting both the merged and the separate tensor
+//    layouts (hc_*_down_inject | hc_*_down + hc_*_inject, attn_qkv_gate |
+//    attn_qkv + attn_gate, ssm_beta_alpha | ssm_beta + ssm_alpha,
+//    attn_qkv | attn_q + attn_k + attn_v for QSA, ffn_gate_up_exps |
+//    ffn_gate_exps + ffn_up_exps), blk.N.ssm_a with or without ".weight",
+//    PLE at every layer listed in hp.ple_layers, the output_hc_{norm,down,up}
+//    final head mixer, and output.weight (tied to token_embd when absent).
+//    Every tensor shape is checked against the hparams (fails closed).
+//  * per_layer_token_embd.weight is never uploaded: PLE rows are gathered
+//    per token from NVMe through EngramTable (F_NOCACHE + pread).
+//  * forward() appends tokens to the sequence (prefill when T > 1, decode
+//    when T == 1), splitting into micro-batches of max_ubatch tokens; every
+//    micro-batch is one Metal command buffer. Chunked prefill produces the
+//    same logits as token-by-token decode.
+//  * reset_state() clears every recurrent / conv / KV / PLE state.
+//  * unload() releases every GPU buffer (context().allocated_bytes() == 0)
+//    and closes the Engram file; load() may be called again afterwards.
+//
+// Pure C++ header (no Objective-C).
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <string>
+#include <vector>
+
+#include "gguf.hpp"
+#include "metal_ctx.hpp"
+
+namespace q4m {
+
+struct EngineOptions {
+    uint32_t max_ctx = 4096;     // KV / indexer cache capacity (tokens)
+    uint32_t max_ubatch = 256;   // tokens per Metal command buffer
+    uint64_t max_gpu_bytes = 0;  // MetalContext cap (0 = uncapped); fixed at the first load
+    uint64_t min_free_ram_bytes = 0;  // host RAM floor (0 = off); fixed at the first load
+};
+
+// Which tensor layouts load() found (for diagnostics and tests).
+struct EngineLayout {
+    uint32_t n_layer = 0, n_recurrent = 0, n_attention = 0, n_indexer = 0, n_moe = 0, n_dense_ffn = 0;
+    uint32_t merged_hc = 0, merged_qkv_gate = 0, merged_beta_alpha = 0, merged_attn_qkv = 0, merged_gate_up = 0;
+    uint32_t ssm_a_plain = 0;  // layers whose ssm_a tensor has no ".weight" suffix
+    std::vector<uint32_t> ple_layers;
+    bool tied_output = false;
+    uint64_t weight_bytes = 0;  // uploaded weight bytes
+};
+
+class Qwen4Engine {
+public:
+    Qwen4Engine();
+    ~Qwen4Engine();
+    Qwen4Engine(const Qwen4Engine&) = delete;
+    Qwen4Engine& operator=(const Qwen4Engine&) = delete;
+
+    bool load(const std::string& gguf_path, const EngineOptions& opt, std::string* err);
+    void unload();
+    bool loaded() const;
+
+    // Zeroes all sequence state (n_past = 0).
+    bool reset_state(std::string* err);
+
+    // Runs `tokens` (T >= 1) at positions n_past .. n_past + T - 1.
+    // logits receives n_vocab floats for the last token, or T * n_vocab
+    // (token-major) with all_logits. On failure the engine refuses further
+    // forward() calls until reset_state() when GPU state may be partial.
+    bool forward(std::span<const int32_t> tokens, std::vector<float>* logits, std::string* err,
+                 bool all_logits = false);
+
+    uint32_t n_past() const;
+    uint32_t n_vocab() const;
+    uint32_t max_ctx() const;
+    const Qwen4HParams& hparams() const;
+    const GGUFModel& model() const;
+    const EngineLayout& layout() const;
+
+    MetalContext& context();
+    uint64_t allocated_bytes() const;
+
+    // Engram NVMe accounting (rows / bytes pread since load).
+    uint64_t engram_rows_read() const;
+    uint64_t engram_bytes_read() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace q4m

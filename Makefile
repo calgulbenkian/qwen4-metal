@@ -11,6 +11,7 @@ BIN := $(BUILD_DIR)/qwen4-metal
 TEST_SMOKE := $(BUILD_DIR)/test_smoke
 TEST_SLICE1 := $(BUILD_DIR)/test_slice1
 TEST_SLICE2 := $(BUILD_DIR)/test_slice2
+TEST_SLICE3 := $(BUILD_DIR)/test_slice3
 
 # Plain C++ objects (no Objective-C, no framework references) and the
 # Objective-C++ Metal runtime objects, kept apart so C++-only tests never need
@@ -21,12 +22,13 @@ CORE_OBJS := $(patsubst src/%.cpp,$(BUILD_DIR)/%.o,$(CORE_SRCS))
 METAL_OBJS := $(patsubst src/%.mm,$(BUILD_DIR)/%.o,$(OBJCXX_SRCS))
 ALL_OBJS := $(CORE_OBJS) $(METAL_OBJS)
 
-# Objects that touch the Engram tensor / GGUF files / GPU weight uploads:
-# must never import mmap.
-NO_MMAP_OBJS := $(BUILD_DIR)/engram.o $(BUILD_DIR)/gguf.o $(BUILD_DIR)/metal_ctx.o $(BUILD_DIR)/metal_ops.o
+# Objects that touch the Engram tensor / GGUF files / GPU weight uploads
+# (including the Qwen4Engine, which streams PLE rows): must never import mmap.
+NO_MMAP_OBJS := $(BUILD_DIR)/engram.o $(BUILD_DIR)/gguf.o $(BUILD_DIR)/metal_ctx.o $(BUILD_DIR)/metal_ops.o \
+	$(BUILD_DIR)/qwen4_model.o
 
 # Public Metal headers must stay plain C++ (no Objective-C syntax).
-PURE_CXX_HEADERS := metal_ctx.hpp metal_ops.hpp metal_shaders.hpp
+PURE_CXX_HEADERS := metal_ctx.hpp metal_ops.hpp metal_shaders.hpp qwen4_model.hpp sampler.hpp
 
 .PHONY: all test check-no-mmap check-headers clean
 
@@ -53,6 +55,9 @@ $(TEST_SLICE1): tests/test_slice1.cpp $(CORE_OBJS) | $(BUILD_DIR)
 $(TEST_SLICE2): tests/test_slice2.mm $(ALL_OBJS) | $(BUILD_DIR)
 	$(CXX) $(OBJCXXFLAGS) $(DEPFLAGS) -MF $(BUILD_DIR)/test_slice2.d $< $(ALL_OBJS) $(LDFLAGS) -o $@
 
+$(TEST_SLICE3): tests/test_slice3.mm $(ALL_OBJS) | $(BUILD_DIR)
+	$(CXX) $(OBJCXXFLAGS) $(DEPFLAGS) -MF $(BUILD_DIR)/test_slice3.d $< $(ALL_OBJS) $(LDFLAGS) -o $@
+
 # Static guard for the zero-RAM Engram invariant: the GGUF parser, the Engram
 # gatherer and the Metal runtime / ops (GPU weight uploads) must not reference
 # mmap; the gatherer must use pread + fcntl (F_NOCACHE) and the Metal weight
@@ -72,10 +77,11 @@ check-headers:
 	done
 	@echo "check-headers: PASS"
 
-test: $(TEST_SMOKE) $(TEST_SLICE1) $(TEST_SLICE2) $(BIN) check-no-mmap check-headers
+test: $(TEST_SMOKE) $(TEST_SLICE1) $(TEST_SLICE2) $(TEST_SLICE3) $(BIN) check-no-mmap check-headers
 	./$(TEST_SMOKE)
 	./$(TEST_SLICE1) ./$(BIN)
 	./$(TEST_SLICE2)
+	./$(TEST_SLICE3) ./$(BIN)
 
 clean:
 	rm -rf $(BUILD_DIR)
