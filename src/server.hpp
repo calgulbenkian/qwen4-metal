@@ -1,0 +1,112 @@
+// 127.0.0.1-only local HTTP/1.1 + SSE inference server with idle auto-unload.
+//
+// Contract: specs/SLICE-4-PRIVATE-SURFACE.md §3.
+//  * Binds INADDR_LOOPBACK only (hardcoded; there is no host option).
+//    Port 0 selects an OS ephemeral port, reported by bound_port().
+//  * One request per connection (Connection: close). Every socket has
+//    SO_NOSIGPIPE plus receive/send timeouts, and request reads run against
+//    an overall deadline, so a slow or vanished client cannot hang a thread
+//    or kill the process.
+//  * DNS-rebinding / CSRF defenses fail closed: a Host header (when present)
+//    must be 127.0.0.1[:port] or localhost[:port]; an Origin header (when
+//    present) must be http://127.0.0.1:<port> or http://localhost:<port>;
+//    a POST body must be application/json. No CORS headers are ever sent.
+//  * Prompts, system prompts and replies live only in RAM. The log callback
+//    receives operational lines only (listen, load, unload, rates, counts).
+//  * Single-flight generation: a second /api/chat or /v1/chat/completions
+//    while one runs gets 409. GET /, GET /health and POST /api/stop never
+//    wait for a generation (health reads an atomic snapshot, never the
+//    engine).
+//  * /api/chat SSE: event status {state, prompt_tokens, n_past, max_ctx,
+//    auto_reset, reloaded}; event token {text[, raw_hex]}; event done
+//    {finish: stop|length|cancelled|disconnected, prompt_tokens,
+//    completion_tokens, prefill_tps, decode_tps, n_past, ...}; event error
+//    {error}. `text` is always valid UTF-8 (invalid bytes become U+FFFD);
+//    when that substitution happened, `raw_hex` carries the exact bytes, so
+//    the concatenated stream is byte-identical to in-process generation.
+//  * A watchdog thread (condition_variable; wakes at once on stop()) unloads
+//    the engine after idle_unload_sec without a generation and clears the
+//    in-RAM conversation; the next chat request reloads it (503 when the
+//    guardrails refuse, leaving zero GPU bytes allocated).
+//
+// Pure C++20 header (no Objective-C).
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <string_view>
+
+#include "qwen4_model.hpp"
+#include "sampler.hpp"
+
+namespace q4m {
+
+struct ServerOptions {
+    std::string model_path;
+    std::string profile;            // reported by /health ("" -> "custom")
+    EngineOptions engine;           // max_ctx, max_ubatch, max_gpu_bytes, min_free_ram_bytes
+    uint16_t port = 8484;           // 0 = OS-assigned ephemeral port
+    uint32_t idle_unload_sec = 0;   // 0 = never idle-unload
+    bool lazy_load = false;         // true: start with 0 GPU bytes, load on first chat
+
+    // Request defaults (each request may override).
+    bool think = true;
+    uint32_t max_tokens = 512;
+    SamplerParams sampling;
+    std::string system;             // default system prompt for /api/chat
+
+    // Hardening knobs.
+    size_t max_body_bytes = 1u << 20;   // larger bodies get 413
+    uint32_t io_timeout_ms = 15000;     // per-socket recv/send timeout and request-read deadline
+    uint32_t max_connections = 32;      // more concurrent connections get 503
+
+    // Operational log sink (never receives prompt or reply text). Empty:
+    // lines go to stderr.
+    std::function<void(const std::string&)> log;
+
+    // Diagnostics / test hook: called on the generation thread after each
+    // streamed token, before the cancellation check. Receives only the
+    // 0-based step index, never content.
+    std::function<void(uint32_t step)> on_token_step;
+};
+
+// Request-header validation (exposed for tests).
+// Host: "127.0.0.1", "127.0.0.1:<port>", "localhost", "localhost:<port>"
+// (hostname case-insensitive, port must equal `port`).
+bool http_host_allowed(std::string_view host, uint16_t port);
+// Origin: exactly "http://127.0.0.1:<port>" or "http://localhost:<port>"
+// (scheme / hostname case-insensitive).
+bool http_origin_allowed(std::string_view origin, uint16_t port);
+
+class Server {
+public:
+    explicit Server(ServerOptions opt);
+    ~Server();  // stop()s
+    Server(const Server&) = delete;
+    Server& operator=(const Server&) = delete;
+
+    // Binds 127.0.0.1:port, loads the model unless lazy_load, then starts the
+    // accept and watchdog threads. False (with *err) on bind / load failure.
+    bool start(std::string* err);
+
+    // Idempotent: cancels any generation, closes the listener and every
+    // client connection, joins all threads and unloads the engine.
+    void stop();
+
+    uint16_t bound_port() const;
+    bool running() const;
+
+    // Snapshot values (never block on a generation).
+    bool loaded() const;
+    bool busy() const;
+    uint64_t gpu_resident_bytes() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace q4m
