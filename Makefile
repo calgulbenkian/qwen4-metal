@@ -12,14 +12,18 @@ TEST_SMOKE := $(BUILD_DIR)/test_smoke
 TEST_SLICE1 := $(BUILD_DIR)/test_slice1
 TEST_SLICE2 := $(BUILD_DIR)/test_slice2
 TEST_SLICE3 := $(BUILD_DIR)/test_slice3
+TEST_SLICE4 := $(BUILD_DIR)/test_slice4
 
 # Plain C++ objects (no Objective-C, no framework references) and the
 # Objective-C++ Metal runtime objects, kept apart so C++-only tests never need
-# the Metal frameworks at link time.
-CORE_SRCS := $(wildcard src/*.cpp)
+# the Metal frameworks at link time. The local server is plain C++ but drives
+# the Qwen4Engine, so it links only into binaries that carry the Metal objects.
+SERVER_SRCS := src/server.cpp
+CORE_SRCS := $(filter-out $(SERVER_SRCS),$(wildcard src/*.cpp))
 OBJCXX_SRCS := $(filter-out src/main.mm,$(wildcard src/*.mm))
 CORE_OBJS := $(patsubst src/%.cpp,$(BUILD_DIR)/%.o,$(CORE_SRCS))
 METAL_OBJS := $(patsubst src/%.mm,$(BUILD_DIR)/%.o,$(OBJCXX_SRCS))
+SERVER_OBJS := $(patsubst src/%.cpp,$(BUILD_DIR)/%.o,$(SERVER_SRCS))
 ALL_OBJS := $(CORE_OBJS) $(METAL_OBJS)
 
 # Objects that touch the Engram tensor / GGUF files / GPU weight uploads
@@ -27,8 +31,10 @@ ALL_OBJS := $(CORE_OBJS) $(METAL_OBJS)
 NO_MMAP_OBJS := $(BUILD_DIR)/engram.o $(BUILD_DIR)/gguf.o $(BUILD_DIR)/metal_ctx.o $(BUILD_DIR)/metal_ops.o \
 	$(BUILD_DIR)/qwen4_model.o
 
-# Public Metal headers must stay plain C++ (no Objective-C syntax).
-PURE_CXX_HEADERS := metal_ctx.hpp metal_ops.hpp metal_shaders.hpp qwen4_model.hpp sampler.hpp
+# Public Metal headers and every Slice 4 header must stay plain C++20 (no
+# Objective-C syntax) and compile standalone.
+PURE_CXX_HEADERS := metal_ctx.hpp metal_ops.hpp metal_shaders.hpp qwen4_model.hpp sampler.hpp \
+	profiles.hpp json.hpp ui_html.hpp server.hpp
 
 .PHONY: all test check-no-mmap check-headers clean
 
@@ -43,8 +49,8 @@ $(BUILD_DIR)/%.o: src/%.cpp | $(BUILD_DIR)
 $(BUILD_DIR)/%.o: src/%.mm | $(BUILD_DIR)
 	$(CXX) $(OBJCXXFLAGS) $(DEPFLAGS) -c $< -o $@
 
-$(BIN): src/main.mm $(ALL_OBJS) | $(BUILD_DIR)
-	$(CXX) $(OBJCXXFLAGS) $(DEPFLAGS) -MF $(BUILD_DIR)/main.d $< $(ALL_OBJS) $(LDFLAGS) -o $@
+$(BIN): src/main.mm $(ALL_OBJS) $(SERVER_OBJS) | $(BUILD_DIR)
+	$(CXX) $(OBJCXXFLAGS) $(DEPFLAGS) -MF $(BUILD_DIR)/main.d $< $(ALL_OBJS) $(SERVER_OBJS) $(LDFLAGS) -o $@
 
 $(TEST_SMOKE): tests/test_smoke.mm $(CORE_OBJS) | $(BUILD_DIR)
 	$(CXX) $(OBJCXXFLAGS) $< $(CORE_OBJS) $(LDFLAGS) -o $@
@@ -57,6 +63,9 @@ $(TEST_SLICE2): tests/test_slice2.mm $(ALL_OBJS) | $(BUILD_DIR)
 
 $(TEST_SLICE3): tests/test_slice3.mm $(ALL_OBJS) | $(BUILD_DIR)
 	$(CXX) $(OBJCXXFLAGS) $(DEPFLAGS) -MF $(BUILD_DIR)/test_slice3.d $< $(ALL_OBJS) $(LDFLAGS) -o $@
+
+$(TEST_SLICE4): tests/test_slice4.mm $(ALL_OBJS) $(SERVER_OBJS) | $(BUILD_DIR)
+	$(CXX) $(OBJCXXFLAGS) $(DEPFLAGS) -MF $(BUILD_DIR)/test_slice4.d $< $(ALL_OBJS) $(SERVER_OBJS) $(LDFLAGS) -o $@
 
 # Static guard for the zero-RAM Engram invariant: the GGUF parser, the Engram
 # gatherer and the Metal runtime / ops (GPU weight uploads) must not reference
@@ -77,11 +86,12 @@ check-headers:
 	done
 	@echo "check-headers: PASS"
 
-test: $(TEST_SMOKE) $(TEST_SLICE1) $(TEST_SLICE2) $(TEST_SLICE3) $(BIN) check-no-mmap check-headers
+test: $(TEST_SMOKE) $(TEST_SLICE1) $(TEST_SLICE2) $(TEST_SLICE3) $(TEST_SLICE4) $(BIN) check-no-mmap check-headers
 	./$(TEST_SMOKE)
 	./$(TEST_SLICE1) ./$(BIN)
 	./$(TEST_SLICE2)
 	./$(TEST_SLICE3) ./$(BIN)
+	./$(TEST_SLICE4) ./$(BIN)
 
 clean:
 	rm -rf $(BUILD_DIR)

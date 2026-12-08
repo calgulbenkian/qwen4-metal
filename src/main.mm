@@ -7,19 +7,23 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <csignal>
 #include <cstring>
 #include <iostream>
 #include <map>
 #include <string>
 #include <vector>
 
+#include <pthread.h>
 #include <unistd.h>
 
 #include "dequant.hpp"
 #include "engram.hpp"
 #include "gguf.hpp"
+#include "profiles.hpp"
 #include "qwen4_model.hpp"
 #include "sampler.hpp"
+#include "server.hpp"
 #include "tokenizer.hpp"
 
 namespace {
@@ -129,7 +133,7 @@ int run_inspect(const char* path) {
 }
 
 // ---------------------------------------------------------------------------
-// Generation (--prompt / --chat)
+// Generation (--prompt / --chat) and the private server (--serve)
 // ---------------------------------------------------------------------------
 struct GenOptions {
     std::string model;
@@ -137,11 +141,20 @@ struct GenOptions {
     std::string system;
     bool have_prompt = false;
     bool chat = false;
+    bool serve = false;
     bool think = true;
     bool raw = false;
     uint32_t max_tokens = 512;
     q4m::EngineOptions engine;
     q4m::SamplerParams sampling;
+    // Host profile + explicit guardrail flags, resolved after parsing so an
+    // explicit flag wins regardless of its position relative to --profile.
+    std::string profile;
+    q4m::GuardrailOverrides overrides;
+    uint32_t idle_unload_sec = 0;
+    uint16_t port = 8484;
+    bool have_port = false;
+    bool lazy_load = false;
 };
 
 void usage(FILE* f) {
@@ -149,8 +162,9 @@ void usage(FILE* f) {
                  "usage:\n"
                  "  qwen4-metal --version\n"
                  "  qwen4-metal --inspect <gguf_path>\n"
-                 "  qwen4-metal --model <gguf_path> (--prompt <text> | --chat) [options]\n"
+                 "  qwen4-metal --model <gguf_path> (--prompt <text> | --chat | --serve) [options]\n"
                  "options:\n"
+                 "  --profile NAME      host guardrails: macbook | m1-32gb | studio (explicit flags override)\n"
                  "  --system <text>     system message (chat template)\n"
                  "  --think | --no-think  enable / disable the <think> block (default: --think)\n"
                  "  --raw               feed --prompt verbatim (no chat template)\n"
@@ -161,7 +175,12 @@ void usage(FILE* f) {
                  "                      sampling (defaults 0.7 / 0.95 / 0.08 / 0; --temp 0 = greedy)\n"
                  "  --max-gpu-gb F      cap on GPU memory (0 = uncapped)\n"
                  "  --min-free-gb F     refuse to load unless this much host RAM stays free\n"
-                 "Generated text goes to stdout; telemetry goes to stderr. Nothing is written to disk.\n");
+                 "server (--serve; binds 127.0.0.1 only, never another interface):\n"
+                 "  --port N            TCP port on 127.0.0.1 (default 8484; 0 = ephemeral)\n"
+                 "  --idle-unload-sec N release the GPU after N idle seconds (0 = never)\n"
+                 "  --lazy-load         start with no GPU memory; load on the first chat request\n"
+                 "Generated text goes to stdout; telemetry goes to stderr. Nothing is written to disk.\n"
+                 "In --serve mode prompts and replies stay in RAM and are never logged.\n");
 }
 
 bool parse_u64_arg(const char* s, uint64_t* out) {
@@ -221,10 +240,10 @@ int parse_gen_args(int argc, char** argv, GenOptions* o) {
             o->max_tokens = static_cast<uint32_t>(u);
         } else if (a == "--max-ctx") {
             if (!parse_u64_arg(val(), &u) || u == 0 || u > (1u << 24)) return bad("--max-ctx");
-            o->engine.max_ctx = static_cast<uint32_t>(u);
+            o->overrides.max_ctx = static_cast<uint32_t>(u);
         } else if (a == "--ubatch") {
             if (!parse_u64_arg(val(), &u) || u == 0 || u > 65536) return bad("--ubatch");
-            o->engine.max_ubatch = static_cast<uint32_t>(u);
+            o->overrides.max_ubatch = static_cast<uint32_t>(u);
         } else if (a == "--temp") {
             if (!parse_f64_arg(val(), &f) || f < 0) return bad("--temp");
             o->sampling.temperature = static_cast<float>(f);
@@ -242,12 +261,27 @@ int parse_gen_args(int argc, char** argv, GenOptions* o) {
             o->sampling.seed = u;
         } else if (a == "--max-gpu-gb") {
             if (!parse_f64_arg(val(), &f) || f < 0 || f > 1e6) return bad("--max-gpu-gb");
-            o->engine.max_gpu_bytes =
+            o->overrides.max_gpu_bytes =
                 f == 0.0 ? 0 : std::max<uint64_t>(1, static_cast<uint64_t>(std::ceil(f * 1073741824.0)));
         } else if (a == "--min-free-gb") {
             if (!parse_f64_arg(val(), &f) || f < 0 || f > 1e6) return bad("--min-free-gb");
-            o->engine.min_free_ram_bytes =
+            o->overrides.min_free_ram_bytes =
                 f == 0.0 ? 0 : std::max<uint64_t>(1, static_cast<uint64_t>(std::ceil(f * 1073741824.0)));
+        } else if (a == "--profile") {
+            const char* v = val();
+            if (!v || !*v) return bad("--profile");
+            o->profile = v;
+        } else if (a == "--serve") {
+            o->serve = true;
+        } else if (a == "--port") {
+            if (!parse_u64_arg(val(), &u) || u > 65535) return bad("--port");
+            o->port = static_cast<uint16_t>(u);
+            o->have_port = true;
+        } else if (a == "--idle-unload-sec") {
+            if (!parse_u64_arg(val(), &u) || u > 7u * 24u * 3600u) return bad("--idle-unload-sec");
+            o->overrides.idle_unload_sec = static_cast<uint32_t>(u);
+        } else if (a == "--lazy-load") {
+            o->lazy_load = true;
         } else if (a == "--help" || a == "-h") {
             usage(stdout);
             std::exit(0);
@@ -262,14 +296,29 @@ int parse_gen_args(int argc, char** argv, GenOptions* o) {
         std::fprintf(stderr, "qwen4-metal: --model is required\n");
         return 2;
     }
-    if (o->chat == o->have_prompt) {
-        std::fprintf(stderr, "qwen4-metal: pass exactly one of --prompt or --chat\n");
+    if (static_cast<int>(o->chat) + static_cast<int>(o->have_prompt) + static_cast<int>(o->serve) != 1) {
+        std::fprintf(stderr, "qwen4-metal: pass exactly one of --prompt, --chat or --serve\n");
         return 2;
     }
-    if (o->chat && o->raw) {
+    if ((o->chat || o->serve) && o->raw) {
         std::fprintf(stderr, "qwen4-metal: --raw applies to --prompt only\n");
         return 2;
     }
+    if (!o->serve && (o->have_port || o->lazy_load || o->overrides.idle_unload_sec)) {
+        std::fprintf(stderr, "qwen4-metal: --port, --lazy-load and --idle-unload-sec apply to --serve only\n");
+        return 2;
+    }
+    // Defaults -> profile -> explicit flags (order-independent).
+    q4m::Guardrails g;
+    if (!q4m::resolve_guardrails(o->profile, o->overrides, &g, &err)) {
+        std::fprintf(stderr, "qwen4-metal: --profile: %s\n", err.c_str());
+        return 2;
+    }
+    o->engine.max_gpu_bytes = g.max_gpu_bytes;
+    o->engine.min_free_ram_bytes = g.min_free_ram_bytes;
+    o->engine.max_ctx = g.max_ctx;
+    o->engine.max_ubatch = g.max_ubatch;
+    o->idle_unload_sec = g.idle_unload_sec;
     if (!o->sampling.valid(&err)) {
         std::fprintf(stderr, "qwen4-metal: %s\n", err.c_str());
         return 2;
@@ -352,9 +401,55 @@ int gen_fail(const std::string& msg) {
     return 1;
 }
 
+void print_guardrails(const GenOptions& o) {
+    if (o.profile.empty()) return;
+    std::fprintf(stderr,
+                 "profile: %s (max_gpu %.2f GiB, min_free %.2f GiB, max_ctx %u, ubatch %u, idle_unload %u s)\n",
+                 o.profile.c_str(), static_cast<double>(o.engine.max_gpu_bytes) / 1073741824.0,
+                 static_cast<double>(o.engine.min_free_ram_bytes) / 1073741824.0, o.engine.max_ctx,
+                 o.engine.max_ubatch, o.idle_unload_sec);
+}
+
+// --serve: 127.0.0.1-only HTTP/SSE server until SIGINT / SIGTERM.
+int run_serve(const GenOptions& o) {
+    // Block the shutdown signals before any server thread exists (threads
+    // inherit the mask), then take them synchronously with sigwait().
+    sigset_t sigs;
+    sigemptyset(&sigs);
+    sigaddset(&sigs, SIGINT);
+    sigaddset(&sigs, SIGTERM);
+    pthread_sigmask(SIG_BLOCK, &sigs, nullptr);
+    std::signal(SIGPIPE, SIG_IGN);  // belt and braces: every socket also has SO_NOSIGPIPE
+
+    q4m::ServerOptions so;
+    so.model_path = o.model;
+    so.profile = o.profile;
+    so.engine = o.engine;
+    so.port = o.port;
+    so.idle_unload_sec = o.idle_unload_sec;
+    so.lazy_load = o.lazy_load;
+    so.think = o.think;
+    so.max_tokens = o.max_tokens;
+    so.sampling = o.sampling;
+    so.system = o.system;
+    q4m::Server srv(so);
+    std::string err;
+    if (!srv.start(&err)) return gen_fail("serve: " + err);
+    std::fprintf(stderr, "serve: open http://127.0.0.1:%u/ (127.0.0.1 only, zero logging; Ctrl-C stops)\n",
+                 static_cast<unsigned>(srv.bound_port()));
+    int sig = 0;
+    while (sigwait(&sigs, &sig) != 0) {
+    }
+    std::fprintf(stderr, "serve: %s received; shutting down\n", sig == SIGINT ? "SIGINT" : "SIGTERM");
+    srv.stop();
+    return 0;
+}
+
 int run_generate(int argc, char** argv) {
     GenOptions o;
     if (const int rc = parse_gen_args(argc, argv, &o)) return rc;
+    print_guardrails(o);
+    if (o.serve) return run_serve(o);
     std::string err;
     q4m::Qwen4Engine eng;
     const auto tl = std::chrono::steady_clock::now();
