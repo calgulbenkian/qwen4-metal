@@ -4,8 +4,8 @@
 - **Branch**: `feature/s1-gguf-engram`
 - **Base**: `4eac86c2db1669df67440e80bae5e3bb9ca6335e`
 - **Orchestrator**: `gemini-4-neon` (`google`, Fable role)
-- **Builder**: `gpt-6.1-sol` (`openai`, codex CLI, effort `high`)
-- **Reviewer**: `claude-opus-5-5` (`claude`, claude CLI, effort `high`), adversarial cross-family review
+- **Builder**: `claude-opus-5-5` (`claude`, `claude-longtail`, effort `high`; `gpt-6.1-sol` skipped due to ChatGPT Pro quota cap until 2026-12-10)
+- **Reviewer**: `grok-4.7` (`grok`, effort `xhigh`), adversarial cross-family review
 
 ## Objective
 
