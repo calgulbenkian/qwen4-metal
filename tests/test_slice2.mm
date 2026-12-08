@@ -1348,17 +1348,30 @@ static void test_gpu_budget() {
     MetalBuffer big;
     CHECK_MSG(ctx.upload_tensor(model, "blk.0.ffn_down.weight", &big, &err), err);  // 6912 B fits in one page
     CHECK(big.charged_bytes() >= gm.ffn.size());
-    // Leave fewer free budget bytes than the 256-byte norm tensor needs.
-    const uint64_t rem = 3 * page - ctx.allocated_bytes();
-    MetalBuffer filler;
-    CHECK_MSG(rem > 100 && ctx.alloc(rem - 100, &filler, &err), err);
-    CHECK(3 * page - ctx.allocated_bytes() < gm.norm.size());
+    // Fill any remaining budget so output_norm.weight cannot fit before testing
+    // upload_tensor refusal. On devices whose MTLBuffer.allocatedSize rounds up
+    // to a full page (e.g., Apple Paravirtual GPU), big already fills the third
+    // page so remaining budget is 0.
+    std::vector<MetalBuffer> fillers;
+    while (3 * page - ctx.allocated_bytes() >= gm.norm.size()) {
+        const uint64_t rem = 3 * page - ctx.allocated_bytes();
+        const uint64_t ask = rem > gm.norm.size() ? rem - (gm.norm.size() / 2) : 1;
+        MetalBuffer f;
+        err.clear();
+        if (!ctx.alloc(ask, &f, &err)) {
+            if (ask == 1) break;
+            err.clear();
+            if (!ctx.alloc(1, &f, &err)) break;
+        }
+        fillers.push_back(std::move(f));
+    }
     MetalBuffer more;
     io_fake::reset(0);
+    err.clear();
     CHECK(!ctx.upload_tensor(model, "output_norm.weight", &more, &err, io_fake::io()) && !more.valid() &&
           err.find("max_gpu_bytes") != std::string::npos);
     CHECK(io_fake::opens == 0);  // refused before any read
-    filler.release();
+    fillers.clear();
     big.release();
     CHECK(ctx.allocated_bytes() == b.charged_bytes());
     // The charge is what the device really reserves (page rounding included).
