@@ -10,16 +10,25 @@ BUILD_DIR := build
 BIN := $(BUILD_DIR)/qwen4-metal
 TEST_SMOKE := $(BUILD_DIR)/test_smoke
 TEST_SLICE1 := $(BUILD_DIR)/test_slice1
+TEST_SLICE2 := $(BUILD_DIR)/test_slice2
 
+# Plain C++ objects (no Objective-C, no framework references) and the
+# Objective-C++ Metal runtime objects, kept apart so C++-only tests never need
+# the Metal frameworks at link time.
 CORE_SRCS := $(wildcard src/*.cpp)
 OBJCXX_SRCS := $(filter-out src/main.mm,$(wildcard src/*.mm))
-CORE_OBJS := $(patsubst src/%.cpp,$(BUILD_DIR)/%.o,$(CORE_SRCS)) \
-             $(patsubst src/%.mm,$(BUILD_DIR)/%.o,$(OBJCXX_SRCS))
+CORE_OBJS := $(patsubst src/%.cpp,$(BUILD_DIR)/%.o,$(CORE_SRCS))
+METAL_OBJS := $(patsubst src/%.mm,$(BUILD_DIR)/%.o,$(OBJCXX_SRCS))
+ALL_OBJS := $(CORE_OBJS) $(METAL_OBJS)
 
-# Objects that touch the Engram tensor / GGUF files: must never import mmap.
-NO_MMAP_OBJS := $(BUILD_DIR)/engram.o $(BUILD_DIR)/gguf.o
+# Objects that touch the Engram tensor / GGUF files / GPU weight uploads:
+# must never import mmap.
+NO_MMAP_OBJS := $(BUILD_DIR)/engram.o $(BUILD_DIR)/gguf.o $(BUILD_DIR)/metal_ctx.o $(BUILD_DIR)/metal_ops.o
 
-.PHONY: all test check-no-mmap clean
+# Public Metal headers must stay plain C++ (no Objective-C syntax).
+PURE_CXX_HEADERS := metal_ctx.hpp metal_ops.hpp metal_shaders.hpp
+
+.PHONY: all test check-no-mmap check-headers clean
 
 all: $(BIN)
 
@@ -32,8 +41,8 @@ $(BUILD_DIR)/%.o: src/%.cpp | $(BUILD_DIR)
 $(BUILD_DIR)/%.o: src/%.mm | $(BUILD_DIR)
 	$(CXX) $(OBJCXXFLAGS) $(DEPFLAGS) -c $< -o $@
 
-$(BIN): src/main.mm $(CORE_OBJS) | $(BUILD_DIR)
-	$(CXX) $(OBJCXXFLAGS) $(DEPFLAGS) -MF $(BUILD_DIR)/main.d $< $(CORE_OBJS) $(LDFLAGS) -o $@
+$(BIN): src/main.mm $(ALL_OBJS) | $(BUILD_DIR)
+	$(CXX) $(OBJCXXFLAGS) $(DEPFLAGS) -MF $(BUILD_DIR)/main.d $< $(ALL_OBJS) $(LDFLAGS) -o $@
 
 $(TEST_SMOKE): tests/test_smoke.mm $(CORE_OBJS) | $(BUILD_DIR)
 	$(CXX) $(OBJCXXFLAGS) $< $(CORE_OBJS) $(LDFLAGS) -o $@
@@ -41,19 +50,32 @@ $(TEST_SMOKE): tests/test_smoke.mm $(CORE_OBJS) | $(BUILD_DIR)
 $(TEST_SLICE1): tests/test_slice1.cpp $(CORE_OBJS) | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(DEPFLAGS) -MF $(BUILD_DIR)/test_slice1.d $< $(CORE_OBJS) -o $@
 
-# Static guard for the zero-RAM Engram invariant: the GGUF parser and the
-# Engram gatherer must not reference mmap, and the gatherer must use pread +
-# fcntl (F_NOCACHE).
+$(TEST_SLICE2): tests/test_slice2.mm $(ALL_OBJS) | $(BUILD_DIR)
+	$(CXX) $(OBJCXXFLAGS) $(DEPFLAGS) -MF $(BUILD_DIR)/test_slice2.d $< $(ALL_OBJS) $(LDFLAGS) -o $@
+
+# Static guard for the zero-RAM Engram invariant: the GGUF parser, the Engram
+# gatherer and the Metal runtime / ops (GPU weight uploads) must not reference
+# mmap; the gatherer must use pread + fcntl (F_NOCACHE) and the Metal weight
+# uploader must read through pread_exact.
 check-no-mmap: $(NO_MMAP_OBJS)
 	@if $(NM) -u $(NO_MMAP_OBJS) | grep -E '^_mmap$$|[[:space:]]_mmap$$'; then \
 		echo "check-no-mmap: FAIL (mmap referenced)"; exit 1; fi
 	@$(NM) -u $(BUILD_DIR)/engram.o | grep -qE '_pread$$' || { echo "check-no-mmap: FAIL (engram.o lacks pread)"; exit 1; }
 	@$(NM) -u $(BUILD_DIR)/engram.o | grep -qE '_fcntl$$' || { echo "check-no-mmap: FAIL (engram.o lacks fcntl)"; exit 1; }
+	@$(NM) -u $(BUILD_DIR)/metal_ctx.o | grep -q 'pread_exact' || { echo "check-no-mmap: FAIL (metal_ctx.o lacks pread_exact)"; exit 1; }
 	@echo "check-no-mmap: PASS"
 
-test: $(TEST_SMOKE) $(TEST_SLICE1) $(BIN) check-no-mmap
+check-headers:
+	@for h in $(PURE_CXX_HEADERS); do \
+		printf '#include "%s"\n' $$h | $(CXX) $(CXXFLAGS) -x c++ -fsyntax-only - || \
+			{ echo "check-headers: FAIL ($$h is not plain C++)"; exit 1; }; \
+	done
+	@echo "check-headers: PASS"
+
+test: $(TEST_SMOKE) $(TEST_SLICE1) $(TEST_SLICE2) $(BIN) check-no-mmap check-headers
 	./$(TEST_SMOKE)
 	./$(TEST_SLICE1) ./$(BIN)
+	./$(TEST_SLICE2)
 
 clean:
 	rm -rf $(BUILD_DIR)
