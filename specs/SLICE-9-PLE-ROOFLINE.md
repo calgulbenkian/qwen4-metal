@@ -74,8 +74,8 @@ Slice 9 delivers four synergistic capabilities required for high-throughput Appl
 
 ### 3.4 Bandwidth Roofline & Prefill Compute Optimizations
 
-1. **Full-SIMD Narrow-K GEMV (`mul_mv_k256_f32`, `mul_mv_k256_f16`, `mul_mv_k256_bf16`):**
-   - Dispatched by `mtl::mul_mat` when `T == 1 && in_dim == 256 && (type == F32 || type == F16 || type == BF16)`.
+1. **Full-SIMD Narrow-K GEMV + GEMM Twin (`mul_mv_k256_{f32,f16,bf16}` and `mul_mm_k256_{f32,f16,bf16}`):**
+   - Dispatched by `mtl::mul_mat` when `in_dim == 256 && (type == F32 || type == F16 || type == BF16)` (GEMV for `T == 1`, GEMM twin for `T > 1` with identical per-lane arithmetic so Slice 8's F32 `in_dim == 256` ring parity stays bit-exact between prefill and decode!).
    - `4` SIMD-groups per TG (`128` threads), `4` output rows per SIMD-group (`16` rows/TG).
    - Every lane `l` (`0..31`) owns `8` consecutive elements (`l * 8 .. l * 8 + 7`), loading `x` once into two `float4` registers (`ld4`) and each row's 8 weights via coalesced `packed_float4` / `packed_half4` / `packed_ushort4` (`bf16_bits_to_f32`), accumulating with explicit `fma`, reducing via `simd_sum`. Zero idle lanes, zero threadgroup barrier.
 2. **Split-8 Wide-K GEMV (`mul_mv_s8_<type>` for all 11 matmul formats):**
@@ -85,7 +85,8 @@ Slice 9 delivers four synergistic capabilities required for high-throughput Appl
 3. **Vectorized `Q6_K` `unit_w<FMT_Q6_K>` (`src/metal_shaders.cpp`):**
    - Replace scalar per-byte `ql[k]` / `qh[k]` reads in `unit_w<FMT_Q6_K>` with two `packed_uchar4` loads for `ql` and two `packed_uchar4` loads for `qh` (zero alignment constraint, 4× fewer load instructions) + `fma`, while leaving `deq16<FMT_Q6_K>` untouched.
 4. **Hardware `simdgroup_float8x8` Tiled Prefill GEMM (`mul_mm_sg_<type>` for `f32`, `f16`, `bf16`, `q8_0`, `q4_k`, `q5_k`, `q6_k`, `iq4_xs`):**
-   - Dispatched by `mtl::mul_mat` when `T > 1 && in_dim >= 64 && (in_dim % 32 == 0)` for those 8 types (pure function of `(type, in_dim, T > 1)` — NEVER depends on `T`'s magnitude or `out_dim`!).
+   - Dispatched by `mtl::mul_mat` when `T > 1 && in_dim >= 512 && (in_dim % 32 == 0)` (`kMetalSgMinK = 512`, keeping Slice 8's `in_dim = 128/256` F32 ring parity bit-exact; direct launches still verified from `in_dim = 32`) for those 8 types (pure function of `(type, in_dim, T > 1)` — NEVER depends on `T`'s magnitude or `out_dim`!).
+   - Uses named `simdgroup_float8x8` register tiles (preventing Metal array register spills) and hierarchical FP32 K-summation (`simdgroup_multiply` per 8-wide step, pairwise sums, mid-level flush every 8 K-steps via `thread_elements()`), keeping worst FP64 error `< 1e-6` even at `K = 4096` so Slice 3's `1e-6` GDN chunked-vs-step parity passes unchanged.
    - Tile geometry: `BM = 32` output rows × `BN = 32` tokens per TG, `BK = 32` K-step, `4` SIMD-groups (`128` threads) arranged `2 × 2` (each SG computes a `16 × 16` output sub-tile using `2 × 2` `simdgroup_float8x8` FP32 accumulators).
    - Threadgroup staging (`8 KiB` total): `threadgroup float sm_w[32][32]` and `threadgroup float sm_x[32][32]`.
    - For each `k0 = 0; k0 < in_dim; k0 += 32`:
