@@ -182,11 +182,10 @@ button.apply { margin-top: 8px; font-size: 12px; padding: 4px 10px; }
   }
 
   // Continue: the last completed turn hit the token limit and context room
-  // remains. Handoff: there is a conversation to summarize.
+  // remains (gated on the authoritative done-event counts). Handoff: there
+  // is a conversation to summarize.
   function updateActions() {
-    var nPast = health ? Number(health.n_past || 0) : lastNPast;
-    var maxCtx = health ? Number(health.max_ctx || 0) : lastMaxCtx;
-    contBtn.disabled = !(!busy && lastFinish === 'length' && nPast < maxCtx);
+    contBtn.disabled = !(!busy && lastFinish === 'length' && lastNPast < lastMaxCtx);
     handoffBtn.disabled = !(!busy && health && health.n_past > 0);
   }
 

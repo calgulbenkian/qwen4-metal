@@ -355,7 +355,7 @@ static void test_s7_ui() {
              "el('div', 'cutoff', RESET_BANNER)", "t.asst.insertBefore(t.resetNote, t.meta)", "' • context reset'",
              "h.max_ctx > 0 && h.n_past * 5 >= h.max_ctx * 4", "footer b#t-ctx.warn { color: var(--warn); }",
              "Context >= 80% full — use Handoff or Reset soon", "!busy && !hintErr",
-             "!busy && lastFinish === 'length' && nPast < maxCtx", "!busy && health && health.n_past > 0",
+             "!busy && lastFinish === 'length' && lastNPast < lastMaxCtx", "!busy && health && health.n_past > 0",
              "'Continue directly from where you stopped without repeating.'", "think: false",
              "maxTokens: 1024", "'Apply to System & Reset'", "sysBox.value = handoffAnswer", "sysWrap.open = true",
              "resetConv();", "max_tokens: Number(maxTokSel.value)"}) {

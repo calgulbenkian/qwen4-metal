@@ -125,8 +125,11 @@ bool pread_exact(const EngramIo& io, int fd, void* buf, size_t n, uint64_t off, 
     while (got < n) {
         const ssize_t r = io.pread_fn(fd, p + got, n - got, static_cast<off_t>(off + got));
         if (r < 0) {
-            if (errno == EINTR) continue;
-            set_err(err, std::string("pread failed: ") + std::strerror(errno));
+            const int e = errno;
+            if (e == EINTR) continue;
+            char ebuf[128] = {};
+            const char* emsg = (::strerror_r(e, ebuf, sizeof(ebuf)) == 0) ? ebuf : "unknown error";
+            set_err(err, std::string("pread failed: ") + emsg);
             return false;
         }
         if (r == 0) {
