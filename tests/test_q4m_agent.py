@@ -46,6 +46,13 @@ class TestSandboxAndURL(unittest.TestCase):
                 sb.read_file(".git/config")
             with self.assertRaises(ValueError):
                 sb.list_files(".git")
+            # Case-insensitive APFS protection: .GIT and .Git must also be blocked.
+            with self.assertRaises(ValueError):
+                sb.write_file(".GIT/config", "bad")
+            with self.assertRaises(ValueError):
+                sb.read_file(".Git/config")
+            with self.assertRaises(ValueError):
+                sb.list_files(".GIT")
             with self.assertRaises(ValueError):
                 sb.write_file(".", "bad")
 
@@ -275,6 +282,7 @@ class TestAgentEndToEndMock(unittest.TestCase):
                 self.assertIn("truncated", trunc)
                 self.assertTrue(trunc.startswith("A"))
                 self.assertTrue(trunc.endswith("B"))
+                self.assertEqual(len(qa.truncate_output("X" * 200, max_chars=40)), 40)
 
                 client = qa.LocalLLMClient(f"http://127.0.0.1:{port}")
                 agent = qa.Q4MAgent(client, sb, verbose=False)

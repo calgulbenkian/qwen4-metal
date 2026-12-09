@@ -1755,28 +1755,26 @@ struct Server::Impl {
         }
         // Pre-assistant-boundary checkpoint for multi-turn / tool loops (so
         // tool_call re-serialization and <think> stripping never force full
-        // re-prefill). Bounded in tokens, host bytes, and RAM headroom.
-        if (turn_end >= kPrefixMinTokens && turn_end <= kTurnSnapMaxTokens && turn_end > pf.skip &&
-            turn_end > sys_split && turn_end < ids.size()) {
+        // re-prefill). Pre-checks exact byte size against both the byte cap
+        // and min_free_ram_bytes headroom BEFORE allocating any host memory.
+        if (opt.turn_snap_max_host_bytes > 0 && turn_end >= kPrefixMinTokens && turn_end <= kTurnSnapMaxTokens &&
+            turn_end > pf.skip && turn_end > sys_split && turn_end < ids.size()) {
             pf.splits.emplace_back(turn_end, [this, &ids, turn_end] {
-                turn_snap.clear();  // drop previous turn checkpoint before allocating the new one
+                const uint64_t need_bytes = eng.snapshot_bytes();
+                if (need_bytes == 0 || need_bytes > opt.turn_snap_max_host_bytes) return;
                 if (opt.engine.min_free_ram_bytes > 0) {
                     uint64_t avail = 0;
                     std::string rerr;
                     if (!host_available_ram_bytes(&avail, &rerr) || avail <= opt.engine.min_free_ram_bytes ||
-                        avail - opt.engine.min_free_ram_bytes < kTurnSnapMaxHostBytes) {
+                        avail - opt.engine.min_free_ram_bytes < need_bytes) {
                         return;
                     }
                 }
+                EngineSnapshot next_snap;
                 std::string serr;
-                if (!eng.save_snapshot(&turn_snap.snap, &serr)) {
-                    turn_snap.clear();
-                    return;
-                }
-                if (turn_snap.snap.host_bytes() > kTurnSnapMaxHostBytes) {
-                    turn_snap.clear();
-                    return;
-                }
+                if (!eng.save_snapshot(&next_snap, &serr)) return;
+                if (next_snap.host_bytes() > opt.turn_snap_max_host_bytes) return;
+                turn_snap.snap = std::move(next_snap);
                 turn_snap.tokens.assign(ids.begin(), ids.begin() + static_cast<std::ptrdiff_t>(turn_end));
             });
         }
@@ -1855,6 +1853,7 @@ struct Server::Impl {
         };
         if (!generate(ids, budget, sampler, sink, &res, &err, pf)) {
             invalidate_reuse(false);
+            turn_snap.clear();
             std::string rerr;
             if (!eng.reset_state(&rerr)) unload_locked("engine reset failed after a generation error");
             log("completions: generation failed (" + err + ")");

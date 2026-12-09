@@ -140,8 +140,12 @@ def validate_base_url(base_url: str, allow_remote: bool = False) -> str:
 
 
 def truncate_output(text: str, max_chars: int = 4000) -> str:
+    if max_chars <= 0:
+        return ""
     if len(text) <= max_chars:
         return text
+    if max_chars < 100:
+        return text[:max_chars]
     head = max_chars // 2 - 40
     tail = max_chars - head - 60
     omitted = len(text) - head - tail
@@ -175,7 +179,7 @@ class WorkspaceSandbox:
             raise ValueError(f"path escapes workspace: {rel_path}")
         rel_norm = os.path.relpath(candidate, self.root)
         parts = rel_norm.split(os.sep)
-        if ".git" in parts or (for_write and candidate == self.root):
+        if any(p.lower() == ".git" for p in parts) or (for_write and candidate == self.root):
             raise ValueError(f"refusing access to protected path: {rel_path}")
         return candidate
 
@@ -269,16 +273,27 @@ class WorkspaceSandbox:
             }
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        raise urllib.error.HTTPError(req.full_url, code, f"Refusing HTTP redirect to {newurl}", headers, fp)
+
+
 class LocalLLMClient:
     """Minimal stdlib HTTP client for qwen4-metal /health and /v1/chat/completions."""
 
     def __init__(self, base_url: str, allow_remote: bool = False, timeout: int = 600):
         self.base_url = validate_base_url(base_url, allow_remote=allow_remote)
+        self.allow_remote = allow_remote
         self.timeout = timeout
+        if allow_remote:
+            self._opener = urllib.request.build_opener()
+        else:
+            # Never leak loopback requests through env proxies or follow off-host 30x redirects.
+            self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
 
     def health(self) -> Dict[str, Any]:
         req = urllib.request.Request(self.base_url + "/health", method="GET")
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with self._opener.open(req, timeout=15) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
     def chat_completions(
@@ -308,7 +323,7 @@ class LocalLLMClient:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with self._opener.open(req, timeout=self.timeout) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", "replace")
@@ -685,7 +700,10 @@ class Q4MAgent:
             messages.append(asst_record)
 
             if tool_calls:
-                finished_summary: Optional[str] = None
+                # Execute every tool call in the message first, then evaluate
+                # finish_task's verify_cmd on the final workspace state so a
+                # later write_file/run_cmd in the same message cannot undo it.
+                pending_results: List[Tuple[str, str, str, Optional[str]]] = []
                 for tc in tool_calls:
                     fn = tc.get("function") or {}
                     tname = fn.get("name", "")
@@ -698,8 +716,11 @@ class Q4MAgent:
                             self._log(f"    -> run_cmd exit={rc}")
                         except Exception:
                             pass
+                    pending_results.append((tc_id, tname, result_str, fin_sum))
+
+                finished_summary: Optional[str] = None
+                for tc_id, tname, result_str, fin_sum in pending_results:
                     if fin_sum is not None:
-                        # Independently verify task's verify_cmd before accepting completion!
                         vcmd = task.get("verify_cmd", "").strip()
                         if vcmd:
                             vres = self.sandbox.run_cmd(vcmd)

@@ -641,6 +641,7 @@ static void test_s7_snapshot() {
     CHECK(s_ref.data.size() == 3 * gdn + ple + qsa(21));
     CHECK(snap.history.size() == 2 && snap.history[0] == A[10] && snap.history[1] == A[11]);
     CHECK(snap.host_bytes() >= snap.data.size() * sizeof(float));
+    CHECK(eng.snapshot_bytes() == snap.data.size() * sizeof(float) + snap.history.size() * sizeof(int32_t));
     CHECK_MSG(eng.allocated_bytes() == gpu0, "snapshot must not allocate GPU memory");
     CHECK_MSG(eng.reset_state(&err), err);
     CHECK(eng.n_past() == 0);
@@ -1322,12 +1323,38 @@ static void test_s7_server() {
         CHECK_MSG(ro.status == 200 && s7_cached(ro) == S_sys,
                   "task-switch cached=" + std::to_string(s7_cached(ro)) + " want S_sys=" + std::to_string(S_sys));
 
-        // /api/chat clears turn_snap (keeps static prefix_snap).
+        // /api/chat clears turn_snap (keeps static prefix_snap): re-sending t3
+        // after /api/chat must drop from S_t2 down to S_sys!
+        CHECK(s7_http(p, "POST", "/v1/chat/completions", t2).status == 200);
         CHECK(s7_http(p, "POST", "/api/chat", "{\"message\":\"hi\",\"max_tokens\":2,\"temperature\":0}").status == 200);
-        S7Resp r_after_chat = s7_http(p, "POST", "/v1/chat/completions", t_other);
+        S7Resp r_after_chat = s7_http(p, "POST", "/v1/chat/completions", t3);
         CHECK_MSG(r_after_chat.status == 200 && s7_cached(r_after_chat) == S_sys,
                   "after /api/chat cached=" + std::to_string(s7_cached(r_after_chat)) + " want S_sys=" + std::to_string(S_sys));
+
+        // /api/reset clears both turn_snap and prefix_snap: re-sending t3 gets 0.
+        CHECK(s7_http(p, "POST", "/api/reset", "{}").status == 200);
+        S7Resp r_after_reset = s7_http(p, "POST", "/v1/chat/completions", t3);
+        CHECK_MSG(r_after_reset.status == 200 && s7_cached(r_after_reset) == 0,
+                  "after /api/reset cached=" + std::to_string(s7_cached(r_after_reset)));
+
+        // /api/unload clears both snapshots and frees all GPU bytes.
+        CHECK(s7_http(p, "POST", "/api/unload", "{}").status == 200);
+        S7Resp r_after_unload = s7_http(p, "POST", "/v1/chat/completions", t3);
+        CHECK_MSG(r_after_unload.status == 200 && s7_cached(r_after_unload) == 0,
+                  "after /api/unload cached=" + std::to_string(s7_cached(r_after_unload)));
         s.stop();
+
+        // Byte-cap refusal: when turn_snap_max_host_bytes is below the snapshot
+        // size, turn_snap is skipped before allocation and Turn 2 falls back to S_sys.
+        ServerOptions cap_o = s7_opts(g_unmerged_path);
+        cap_o.turn_snap_max_host_bytes = 1024;  // far smaller than state bytes
+        Server sc(cap_o);
+        CHECK_MSG(sc.start(&err), err);
+        CHECK(s7_http(sc.bound_port(), "POST", "/v1/chat/completions", t1).status == 200);
+        S7Resp r2_capped = s7_http(sc.bound_port(), "POST", "/v1/chat/completions", t2);
+        CHECK_MSG(r2_capped.status == 200 && s7_cached(r2_capped) == S_sys,
+                  "capped cached=" + std::to_string(s7_cached(r2_capped)) + " want S_sys=" + std::to_string(S_sys));
+        sc.stop();
     }
 
     // ---- opt-in Engram cache through the server --------------------------------

@@ -81,6 +81,7 @@ struct ServerOptions {
     size_t max_body_bytes = 1u << 20;   // larger bodies get 413
     uint32_t io_timeout_ms = 15000;     // per-socket recv/send timeout and request-read deadline
     uint32_t max_connections = 32;      // more concurrent connections get 503
+    uint64_t turn_snap_max_host_bytes = 512ULL << 20;  // host-RAM cap on turn_snap (0 disables turn_snap)
 
     // Operational log sink (never receives prompt or reply text). Empty:
     // lines go to stderr.
