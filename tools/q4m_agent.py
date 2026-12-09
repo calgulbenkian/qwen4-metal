@@ -371,14 +371,14 @@ class WorkspaceSandbox:
                     pass
 
     def write_file(self, path: str, content: str) -> Dict[str, Any]:
+        if not isinstance(content, str):
+            return {"error": "content must be a string"}
         target = self.resolve_path(path, for_write=True)
         parent = os.path.dirname(target)
         # Re-check parent realpath so creating through a rogue symlink cannot escape.
         os.makedirs(parent, exist_ok=True)
         if os.path.commonpath([self.root, os.path.realpath(parent)]) != self.root:
             raise ValueError(f"parent escapes workspace: {path}")
-        if not isinstance(content, str):
-            return {"error": "content must be a string"}
         self._atomic_write_text(target, content)
         return {
             "ok": True,
@@ -393,7 +393,16 @@ class WorkspaceSandbox:
             return {"error": "old_text must be a non-empty string"}
         if not isinstance(new_text, str):
             return {"error": "new_text must be a string"}
-        rflags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        # Pre-check via lstat and open with O_NONBLOCK so FIFOs/devices never wedge.
+        try:
+            lst = os.lstat(target)
+        except FileNotFoundError:
+            return {"error": f"file not found: {path}"}
+        if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+            raise ValueError(f"refusing to edit non-regular file: {path}")
+        if lst.st_nlink > 1:
+            raise ValueError(f"refusing to edit hard-linked file: {path}")
+        rflags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
         try:
             rfd = os.open(target, rflags)
         except FileNotFoundError:
@@ -1073,7 +1082,11 @@ class Q4MAgent:
                         else:
                             vcmd = (task.get("verify_cmd") or "").strip()
                             if vcmd:
+                                fp_v0 = self.sandbox.workspace_fingerprint()
                                 vres = self.sandbox.run_cmd(vcmd)
+                                if self.sandbox.workspace_fingerprint() != fp_v0:
+                                    recent_readonly_sigs.clear()
+                                    consecutive_run_cmds = 0
                                 tail = _last_nonempty_line(vres.get("output", ""))
                                 self._log(
                                     f"    -> finish_task verify_cmd exit={vres['exit_code']}"
@@ -1137,19 +1150,34 @@ class Q4MAgent:
                         }
                     )
                 elif vcmd:
+                    fp_p0 = self.sandbox.workspace_fingerprint()
                     vres = self.sandbox.run_cmd(vcmd)
+                    if self.sandbox.workspace_fingerprint() != fp_p0:
+                        recent_readonly_sigs.clear()
+                        consecutive_run_cmds = 0
                     self._log(f"    -> prose-turn verify_cmd exit={vres['exit_code']}")
                     if vres["exit_code"] == 0 and step >= 2:
                         return True, (msg.get("content") or "Verified via verify_cmd.")[:240]
-                    messages.append(
-                        {
-                            "role": "user",
-                            "content": (
-                                f"Verification `{vcmd}` exited {vres['exit_code']}:\n{vres['output']}\n"
-                                "Use edit_file/write_file and run_cmd to fix and verify, then call finish_task."
-                            ),
-                        }
-                    )
+                    if vres["exit_code"] == 0:
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": (
+                                    f"Verification `{vcmd}` exited 0. "
+                                    "Inspect or complete any remaining details and call finish_task."
+                                ),
+                            }
+                        )
+                    else:
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": (
+                                    f"Verification `{vcmd}` exited {vres['exit_code']}:\n{vres['output']}\n"
+                                    "Use edit_file/write_file and run_cmd to fix and verify, then call finish_task."
+                                ),
+                            }
+                        )
                 else:
                     messages.append(
                         {

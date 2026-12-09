@@ -15,10 +15,10 @@ Running `q4m-agent` against a live `qwen4-metal --profile macbook --kv-cache nvf
 ## 2. Design & Invariants
 
 ### 2.1 Lossless Adaptive N-Gram Controller (`src/speculative.hpp`)
-- Add `bool adaptive_ngram = true` to `SpecConfig` via a defaulting constructor `SpecConfig(uint32_t ng = 0, uint32_t m = 0, bool adapt = true)` (zero `-Wmissing-field-initializers` warnings under `-Wall -Wextra -Werror`).
+- Add `bool adaptive_ngram = true` to `SpecConfig` with a non-explicit default constructor `constexpr SpecConfig() noexcept = default` plus `explicit constexpr SpecConfig(uint32_t ng, uint32_t m = 0, bool adapt = true)` (zero `-Wmissing-field-initializers` warnings under `-Wall -Wextra -Werror`, no accidental `int` conversion).
 - Inside `spec_decode()`, when `cfg.adaptive_ngram` is enabled and `cfg.ngram > 0`:
   - Track `ng_k` (starts at `cfg.ngram`, floor `min(cfg.ngram, 2)`), `ng_miss_streak`, and `ng_cooldown`.
-  - When `ng_cooldown > 0`: decrement `ng_cooldown` and skip `ng.draft()` (falling through to MTP if enabled, else single-token `eng.forward()`). Every emitted token is still pushed into `ng` so history stays exact.
+  - When `ng_cooldown > 0`: skip `ng.draft()` (falling through to MTP if enabled, else single-token `eng.forward()`), decrementing `ng_cooldown` by `1 + vr.accepted` on an MTP burst or `1` on a single-token step so cooldown counts emitted tokens consistently. Every emitted token is still pushed into `ng` so history stays exact.
   - When `ng_cooldown == 0`: require `min_match = (ng_miss_streak >= 2 ? 4 : 3)` and draft up to `min(ng_k, kmax)` tokens.
   - After N-gram verification (`!from_mtp`):
     - Hit (`vr.accepted >= 2 || vr.accepted == dr.tokens.size()`): `ng_miss_streak = 0`, `ng_k = min(cfg.ngram, ng_k + 2)` (keeps high-overlap code edits pinned at full `cfg.ngram`).

@@ -309,11 +309,15 @@ class TestAgentEndToEndMock(unittest.TestCase):
                 f.write("core\n")
             with open(os.path.join(ws, "bad_utf8.bin"), "wb") as f:
                 f.write(b"\xff\xfehello\n")
+            fifo_path = os.path.join(ws, "pipe.fifo")
+            os.mkfifo(fifo_path)
 
             sb = qa.WorkspaceSandbox(ws)
             sb.write_file("app.py", "def f():\n    x = 1\n    x = 1\n    return x\n")
 
             # Missing file, empty old_text, non-string new_text, invalid UTF-8, missing match, and non-unique fail closed.
+            self.assertIn("error", sb.write_file("should_not_create_dir/x.py", None))  # type: ignore[arg-type]
+            self.assertFalse(os.path.exists(os.path.join(ws, "should_not_create_dir")))
             self.assertIn("error", sb.edit_file("nope.py", "a", "b"))
             self.assertIn("error", sb.edit_file("app.py", "", "b"))
             self.assertIn("error", sb.edit_file("app.py", "return x", None))  # type: ignore[arg-type]
@@ -323,7 +327,7 @@ class TestAgentEndToEndMock(unittest.TestCase):
             ambig = sb.edit_file("app.py", "x = 1", "x = 2")
             self.assertIn("matched 2 places", ambig["error"])
 
-            # Sandbox rejects traversal, symlink escape, hard-link escape, and case-insensitive .git edits.
+            # Sandbox rejects traversal, symlink escape, hard-link escape, FIFOs, and case-insensitive .git edits.
             with self.assertRaises(ValueError):
                 sb.edit_file("../secret.txt", "secret", "hacked")
             with self.assertRaises(ValueError):
@@ -332,6 +336,8 @@ class TestAgentEndToEndMock(unittest.TestCase):
                 sb.edit_file("hard.txt", "secret", "hacked")
             with self.assertRaises(ValueError):
                 sb.write_file("hard.txt", "hacked")
+            with self.assertRaises(ValueError):
+                sb.edit_file("pipe.fifo", "a", "b")
             with self.assertRaises(ValueError):
                 sb.edit_file(".GIT/config", "core", "bad")
             # Outside file must remain untouched.
