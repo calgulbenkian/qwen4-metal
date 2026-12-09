@@ -302,27 +302,41 @@ class TestAgentEndToEndMock(unittest.TestCase):
             with open(secret, "w", encoding="utf-8") as f:
                 f.write("secret-line\n")
             os.symlink(secret, os.path.join(ws, "link.txt"))
+            hard = os.path.join(ws, "hard.txt")
+            os.link(secret, hard)
             os.makedirs(os.path.join(ws, ".git"), exist_ok=True)
             with open(os.path.join(ws, ".git", "config"), "w", encoding="utf-8") as f:
                 f.write("core\n")
+            with open(os.path.join(ws, "bad_utf8.bin"), "wb") as f:
+                f.write(b"\xff\xfehello\n")
 
             sb = qa.WorkspaceSandbox(ws)
             sb.write_file("app.py", "def f():\n    x = 1\n    x = 1\n    return x\n")
 
-            # Missing file, empty old_text, missing match, and non-unique match fail closed.
+            # Missing file, empty old_text, non-string new_text, invalid UTF-8, missing match, and non-unique fail closed.
             self.assertIn("error", sb.edit_file("nope.py", "a", "b"))
             self.assertIn("error", sb.edit_file("app.py", "", "b"))
+            self.assertIn("error", sb.edit_file("app.py", "return x", None))  # type: ignore[arg-type]
+            self.assertIn("error", sb.edit_file("app.py", "return x", 123))   # type: ignore[arg-type]
+            self.assertIn("error", sb.edit_file("bad_utf8.bin", "hello", "world"))
             self.assertIn("error", sb.edit_file("app.py", "does_not_exist", "b"))
             ambig = sb.edit_file("app.py", "x = 1", "x = 2")
             self.assertIn("matched 2 places", ambig["error"])
 
-            # Sandbox rejects traversal, symlink escape, and case-insensitive .git edits.
+            # Sandbox rejects traversal, symlink escape, hard-link escape, and case-insensitive .git edits.
             with self.assertRaises(ValueError):
                 sb.edit_file("../secret.txt", "secret", "hacked")
             with self.assertRaises(ValueError):
                 sb.edit_file("link.txt", "secret", "hacked")
             with self.assertRaises(ValueError):
+                sb.edit_file("hard.txt", "secret", "hacked")
+            with self.assertRaises(ValueError):
+                sb.write_file("hard.txt", "hacked")
+            with self.assertRaises(ValueError):
                 sb.edit_file(".GIT/config", "core", "bad")
+            # Outside file must remain untouched.
+            with open(secret, "r", encoding="utf-8") as f:
+                self.assertEqual(f.read(), "secret-line\n")
 
             # Unique edit succeeds and preserves rest of file.
             ok = sb.edit_file("app.py", "    return x\n", "    return x + 1\n")
@@ -330,26 +344,43 @@ class TestAgentEndToEndMock(unittest.TestCase):
             with open(os.path.join(ws, "app.py"), encoding="utf-8") as f:
                 self.assertIn("return x + 1", f.read())
 
-    def test_normalize_verify_cmd(self) -> None:
-        self.assertEqual(qa.normalize_verify_cmd("python -c 'import a'"), "python3 -c 'import a'")
-        self.assertEqual(qa.normalize_verify_cmd("python3 -c 'import a'"), "python3 -c 'import a'")
-        self.assertEqual(qa.normalize_verify_cmd("pytest -q test_a.py"), "python3 -m pytest -q test_a.py")
-        self.assertEqual(qa.normalize_verify_cmd("python3 -m pytest -q"), "python3 -m pytest -q")
-        self.assertEqual(
-            qa.normalize_verify_cmd("python a.py && pytest -q; ./pytest -k x"),
-            "python3 a.py && python3 -m pytest -q; ./pytest -k x",
-        )
-        self.assertEqual(qa.normalize_verify_cmd("/usr/local/bin/pytest -q"), "/usr/local/bin/pytest -q")
+    def test_shell_shim_and_string_files_plan(self) -> None:
+        # 1. Planner string `"files": "a.py"` must become ["a.py"], never ["a",".","p","y"].
+        tasks = qa.extract_plan_tasks('{"tasks":[{"id":"T1","title":"t","files":"a.py","verify_cmd":"python -c \'pass\'"}]}', "g")
+        self.assertEqual(tasks[0]["files"], ["a.py"])
+        # Command string must NEVER be mutated (quotes/heredocs stay verbatim).
+        self.assertEqual(tasks[0]["verify_cmd"], "python -c 'pass'")
+
+        # 2. Fallback PATH shim handles bare `python`, `VAR=1 python`, `python&&python`,
+        #    and leaves quoted strings & heredocs verbatim while never shadowing existing PATH.
+        with tempfile.TemporaryDirectory() as ws:
+            sb = qa.WorkspaceSandbox(ws)
+            r1 = sb.run_cmd("python -c 'print(1+1)'")
+            self.assertEqual(r1["exit_code"], 0)
+            self.assertEqual(r1["output"].strip(), "2")
+
+            r2 = sb.run_cmd("FOO=bar python -c 'import os; print(os.environ[\"FOO\"])'")
+            self.assertEqual(r2["exit_code"], 0)
+            self.assertEqual(r2["output"].strip(), "bar")
+
+            r3 = sb.run_cmd('echo "foo && python bar; pytest -q"')
+            self.assertEqual(r3["exit_code"], 0)
+            self.assertEqual(r3["output"].strip(), "foo && python bar; pytest -q")
+
+            r4 = sb.run_cmd("python3 - <<'PY'\nprint('import a; pytest -q')\nPY")
+            self.assertEqual(r4["exit_code"], 0)
+            self.assertEqual(r4["output"].strip(), "import a; pytest -q")
 
     def test_duplicate_loop_breaker_missing_files_and_final_repair(self) -> None:
         # Script:
-        # 1. Plan -> T1 requires a.py (verify_cmd: python3 -c "import a")
+        # 1. Plan -> T1 requires a.py (verify_cmd: python -c "import a")
         # 2. T1 step 1 -> prematurely calls finish_task (rejected: missing a.py!)
         # 3. T1 step 2 -> runs run_cmd("echo hi")
         # 4. T1 step 3 -> repeats exact same run_cmd("echo hi") -> BLOCKED by loop breaker, bumps temp!
-        # 5. T1 step 4 -> writes a.py (with bug: VAL = 1 instead of 2) + finish_task (passes T1 verify_cmd!)
-        # 6. final_verify checks `python3 -c "import a; assert a.VAL == 2"` -> FAILS -> triggers REPAIR!
-        # 7. REPAIR step 1 -> edit_file("a.py", "VAL = 1", "VAL = 2") + finish_task -> passes!
+        # 5. T1 step 4 -> runs shell command modifying workspace (`echo "VAL = 1" > a.py`) -> clears dup block!
+        # 6. T1 step 5 -> re-runs run_cmd("echo hi") -> ALLOWED (not blocked!) + finish_task -> passes T1!
+        # 7. final_verify checks `python -c "import a; assert a.VAL == 2"` -> FAILS -> triggers REPAIR!
+        # 8. REPAIR step 1 -> edit_file("a.py", "VAL = 1", "VAL = 2") + finish_task -> passes!
         script = [
             {
                 "choices": [{
@@ -411,13 +442,11 @@ class TestAgentEndToEndMock(unittest.TestCase):
                         "content": None,
                         "tool_calls": [
                             {"id": "c4", "type": "function",
-                             "function": {"name": "write_file", "arguments": json.dumps({"path": "a.py", "content": "VAL = 1\n"})}},
-                            {"id": "c5", "type": "function",
-                             "function": {"name": "finish_task", "arguments": json.dumps({"summary": "created a.py"})}},
+                             "function": {"name": "run_cmd", "arguments": json.dumps({"cmd": "printf 'VAL = 1\\n' > a.py"})}},
                         ],
                     },
                 }],
-                "usage": {"prompt_tokens": 200, "completion_tokens": 30, "total_tokens": 230},
+                "usage": {"prompt_tokens": 190, "completion_tokens": 20, "total_tokens": 210},
             },
             {
                 "choices": [{
@@ -426,9 +455,25 @@ class TestAgentEndToEndMock(unittest.TestCase):
                         "role": "assistant",
                         "content": None,
                         "tool_calls": [
+                            {"id": "c5", "type": "function",
+                             "function": {"name": "run_cmd", "arguments": json.dumps({"cmd": "echo hi"})}},
                             {"id": "c6", "type": "function",
-                             "function": {"name": "edit_file", "arguments": json.dumps({"path": "a.py", "old_text": "VAL = 1", "new_text": "VAL = 2"})}},
+                             "function": {"name": "finish_task", "arguments": json.dumps({"summary": "created a.py"})}},
+                        ],
+                    },
+                }],
+                "usage": {"prompt_tokens": 210, "completion_tokens": 30, "total_tokens": 240},
+            },
+            {
+                "choices": [{
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
                             {"id": "c7", "type": "function",
+                             "function": {"name": "edit_file", "arguments": json.dumps({"path": "a.py", "old_text": "VAL = 1", "new_text": "VAL = 2"})}},
+                            {"id": "c8", "type": "function",
                              "function": {"name": "finish_task", "arguments": json.dumps({"summary": "fixed VAL"})}},
                         ],
                     },
@@ -440,19 +485,26 @@ class TestAgentEndToEndMock(unittest.TestCase):
         srv, port = _start_mock_server(state)
         try:
             with tempfile.TemporaryDirectory() as ws:
-                client = qa.LocalLLMClient(f"http://127.0.0.1:{port}")
-                sb = qa.WorkspaceSandbox(ws)
-                agent = qa.Q4MAgent(client, sb, temperature=0.1, repair_steps=3, verbose=False)
-                tel = agent.run(
-                    "Create a.py with VAL = 2",
-                    final_verify="python -c 'import a; assert a.VAL == 2'",
-                )
-                self.assertEqual(tel.tasks_completed, 1)
-                self.assertTrue(tel.final_verify_ok)
-                self.assertEqual(tel.loop_breaks, 1)
-                self.assertEqual(tel.edits, 1)
-                self.assertEqual(tel.repair_attempts, 1)
-                # Request index 4 (T1 step 4, immediately after blocked duplicate) must have bumped temp >= 0.3
+                rc = qa.main([
+                    "--workspace", ws,
+                    "--goal", "Create a.py with VAL = 2",
+                    "--base-url", f"http://127.0.0.1:{port}",
+                    "--final-verify", "python -c 'import a; assert a.VAL == 2'",
+                    "--repair-steps", "3",
+                    "--temp", "0.1",
+                    "--report-json", os.path.join(ws, "rep.json"),
+                    "--quiet",
+                ])
+                self.assertEqual(rc, 0)
+                with open(os.path.join(ws, "rep.json"), encoding="utf-8") as f:
+                    rep = json.load(f)
+                self.assertEqual(rep["tasks_total"], 1)
+                self.assertEqual(rep["tasks_completed"], 1)
+                self.assertTrue(rep["final_verify_ok"])
+                self.assertEqual(rep["loop_breaks"], 1)
+                self.assertEqual(rep["edits"], 1)
+                self.assertEqual(rep["repair_attempts"], 1)
+                # Request index 4 (immediately after blocked duplicate c3) bumped temp >= 0.3
                 self.assertGreaterEqual(state.requests[4]["temperature"], 0.3)
                 # Tool message for c3 must report duplicate_call
                 c3_msgs = [m for m in state.requests[4]["messages"] if m.get("tool_call_id") == "c3"]
@@ -461,6 +513,50 @@ class TestAgentEndToEndMock(unittest.TestCase):
                 # Tool message for c1 must report missing required target file a.py
                 c1_msgs = [m for m in state.requests[2]["messages"] if m.get("tool_call_id") == "c1"]
                 self.assertIn("missing required target file(s): a.py", c1_msgs[0]["content"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_repair_steps_zero_skips_repair_and_returns_nonzero(self) -> None:
+        script = [
+            {
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": '{"tasks":[{"id":"T1","title":"Create b.py","files":["b.py"],"verify_cmd":"python -c \'import b\'"}]}'},
+                }],
+                "usage": {"prompt_tokens": 40, "completion_tokens": 20, "total_tokens": 60},
+            },
+            {
+                "choices": [{
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {"id": "c1", "type": "function",
+                             "function": {"name": "write_file", "arguments": json.dumps({"path": "b.py", "content": "X = 1\n"})}},
+                            {"id": "c2", "type": "function",
+                             "function": {"name": "finish_task", "arguments": json.dumps({"summary": "wrote b.py"})}},
+                        ],
+                    },
+                }],
+                "usage": {"prompt_tokens": 80, "completion_tokens": 20, "total_tokens": 100},
+            },
+        ]
+        state = _MockServerState(script, max_ctx=4096)
+        srv, port = _start_mock_server(state)
+        try:
+            with tempfile.TemporaryDirectory() as ws:
+                rc = qa.main([
+                    "--workspace", ws,
+                    "--goal", "Create b.py",
+                    "--base-url", f"http://127.0.0.1:{port}",
+                    "--final-verify", "python -c 'import b; assert b.X == 99'",
+                    "--repair-steps", "0",
+                    "--quiet",
+                ])
+                self.assertEqual(rc, 1)
+                self.assertEqual(len(state.requests), 2)  # no REPAIR request issued
         finally:
             srv.shutdown()
             srv.server_close()

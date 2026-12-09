@@ -17,11 +17,16 @@ Automates the optimal qwen4-metal operating workflow:
 from __future__ import annotations
 
 import argparse
+import atexit
 import json
 import os
 import re
+import shlex
+import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -172,19 +177,35 @@ def truncate_output(text: str, max_chars: int = 4000) -> str:
     return f"{text[:head]}\n... [{omitted} chars truncated] ...\n{text[-tail:]}"
 
 
-def normalize_verify_cmd(cmd: str) -> str:
-    """Rewrites bare command-boundary `python` and `pytest` to `python3` / `python3 -m pytest`.
+_SHIM_DIR_CACHE: Optional[str] = None
 
-    Prevents avoidable exit-127 failures on macOS hosts where bare `python` does
-    not exist or `pytest` lives outside /bin/sh's default PATH. Explicit paths
-    (./pytest, /usr/bin/pytest) and already-qualified invocations (python3,
-    python3 -m pytest) are left untouched.
+
+def _get_fallback_shim_dir() -> str:
+    """Returns a private 0700 directory with fallback `python` and `pytest` shims.
+
+    Appended to the END of PATH inside WorkspaceSandbox.run_cmd so existing
+    system or virtualenv executables always take precedence, while bare `python`
+    or `pytest` calls (including VAR=1 pytest, env python, python&&pytest) work
+    on macOS hosts without mutating command strings, quotes, or heredocs.
     """
-    if not isinstance(cmd, str) or not cmd.strip():
-        return ""
-    out = re.sub(r"(^|&&|\|\||;|\|)(\s*)python(?=\s|$)", r"\1\2python3", cmd.strip())
-    out = re.sub(r"(^|&&|\|\||;|\|)(\s*)pytest(?=\s|$)", r"\1\2python3 -m pytest", out)
-    return out
+    global _SHIM_DIR_CACHE
+    if _SHIM_DIR_CACHE and os.path.isdir(_SHIM_DIR_CACHE):
+        return _SHIM_DIR_CACHE
+    d = tempfile.mkdtemp(prefix="q4m_shims_")
+    os.chmod(d, 0o700)
+    py_q = shlex.quote(sys.executable)
+    shims = {
+        "python": f"#!/bin/sh\nexec {py_q} \"$@\"\n",
+        "pytest": f"#!/bin/sh\nexec {py_q} -m pytest \"$@\"\n",
+    }
+    for name, body in shims.items():
+        p = os.path.join(d, name)
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(body)
+        os.chmod(p, 0o700)
+    _SHIM_DIR_CACHE = d
+    atexit.register(lambda path=d: shutil.rmtree(path, ignore_errors=True))
+    return d
 
 
 def _preview_line(text: str, limit: int = 88) -> str:
@@ -278,6 +299,77 @@ class WorkspaceSandbox:
             "content": chunk,
         }
 
+    def workspace_fingerprint(self) -> Tuple[Tuple[str, int, int], ...]:
+        """Lightweight snapshot of non-skipped workspace files for detecting shell edits."""
+        entries: List[Tuple[str, int, int]] = []
+        for dirpath, dirnames, filenames in os.walk(self.root):
+            dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+            for fn in sorted(filenames):
+                full = os.path.join(dirpath, fn)
+                try:
+                    st = os.lstat(full)
+                except OSError:
+                    continue
+                entries.append((os.path.relpath(full, self.root), st.st_mtime_ns, st.st_size))
+        return tuple(entries)
+
+    def _atomic_write_text(self, target: str, text: str, mode: Optional[int] = None) -> None:
+        """Atomically writes UTF-8 text into `target` without following a last-component symlink."""
+        parent = os.path.dirname(target)
+        if os.path.commonpath([self.root, os.path.realpath(parent)]) != self.root:
+            raise ValueError(f"parent escapes workspace: {target}")
+        if os.path.lexists(target):
+            lst = os.lstat(target)
+            if stat.S_ISLNK(lst.st_mode):
+                raise ValueError(f"refusing to write through symlink: {target}")
+            if not stat.S_ISREG(lst.st_mode):
+                raise ValueError(f"refusing to overwrite non-regular file: {target}")
+            if lst.st_nlink > 1:
+                raise ValueError(f"refusing to write hard-linked file: {target}")
+        data = text.encode("utf-8")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        tmp_path = ""
+        fd = -1
+        try:
+            for attempt in range(32):
+                cand = os.path.join(parent, f".q4m_tmp_{os.getpid()}_{time.time_ns()}_{attempt}")
+                try:
+                    fd = os.open(cand, flags, 0o600)
+                    tmp_path = cand
+                    break
+                except FileExistsError:
+                    continue
+            if fd < 0:
+                raise OSError("could not allocate temporary file in workspace")
+            view = memoryview(data)
+            written = 0
+            while written < len(view):
+                n = os.write(fd, view[written:])
+                if n <= 0:
+                    raise OSError("short write")
+                written += n
+            if mode is not None:
+                os.fchmod(fd, stat.S_IMODE(mode))
+            else:
+                os.fchmod(fd, 0o644)
+            os.close(fd)
+            fd = -1
+            if os.path.commonpath([self.root, os.path.realpath(parent)]) != self.root:
+                raise ValueError(f"parent escapes workspace: {target}")
+            os.replace(tmp_path, target)
+            tmp_path = ""
+        finally:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
     def write_file(self, path: str, content: str) -> Dict[str, Any]:
         target = self.resolve_path(path, for_write=True)
         parent = os.path.dirname(target)
@@ -285,26 +377,49 @@ class WorkspaceSandbox:
         os.makedirs(parent, exist_ok=True)
         if os.path.commonpath([self.root, os.path.realpath(parent)]) != self.root:
             raise ValueError(f"parent escapes workspace: {path}")
-        text = content if isinstance(content, str) else str(content)
-        with open(target, "w", encoding="utf-8") as f:
-            f.write(text)
+        if not isinstance(content, str):
+            return {"error": "content must be a string"}
+        self._atomic_write_text(target, content)
         return {
             "ok": True,
             "path": os.path.relpath(target, self.root),
-            "bytes": len(text.encode("utf-8")),
-            "lines": text.count("\n") + (1 if text and not text.endswith("\n") else 0),
+            "bytes": len(content.encode("utf-8")),
+            "lines": content.count("\n") + (1 if content and not content.endswith("\n") else 0),
         }
 
     def edit_file(self, path: str, old_text: str, new_text: str) -> Dict[str, Any]:
         target = self.resolve_path(path, for_write=True)
-        if not os.path.isfile(target):
-            return {"error": f"file not found: {path}"}
         if not isinstance(old_text, str) or old_text == "":
             return {"error": "old_text must be a non-empty string"}
         if not isinstance(new_text, str):
-            new_text = str(new_text)
-        with open(target, "r", encoding="utf-8", errors="replace") as f:
-            original = f.read()
+            return {"error": "new_text must be a string"}
+        rflags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            rfd = os.open(target, rflags)
+        except FileNotFoundError:
+            return {"error": f"file not found: {path}"}
+        except OSError as exc:
+            raise ValueError(f"cannot open {path} safely: {exc}") from exc
+        try:
+            st = os.fstat(rfd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"refusing to edit non-regular file: {path}")
+            if st.st_nlink > 1:
+                raise ValueError(f"refusing to edit hard-linked file: {path}")
+            chunks: List[bytes] = []
+            while True:
+                buf = os.read(rfd, 65536)
+                if not buf:
+                    break
+                chunks.append(buf)
+            raw = b"".join(chunks)
+            orig_mode = stat.S_IMODE(st.st_mode)
+        finally:
+            os.close(rfd)
+        try:
+            original = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return {"error": f"file is not valid UTF-8: {path}"}
         count = original.count(old_text)
         if count == 0:
             return {"error": f"old_text not found in {path}; call read_file to inspect exact lines"}
@@ -316,11 +431,7 @@ class WorkspaceSandbox:
                 )
             }
         updated = original.replace(old_text, new_text, 1)
-        parent = os.path.dirname(target)
-        if os.path.commonpath([self.root, os.path.realpath(parent)]) != self.root:
-            raise ValueError(f"parent escapes workspace: {path}")
-        with open(target, "w", encoding="utf-8") as f:
-            f.write(updated)
+        self._atomic_write_text(target, updated, mode=orig_mode)
         return {
             "ok": True,
             "path": os.path.relpath(target, self.root),
@@ -334,9 +445,11 @@ class WorkspaceSandbox:
         env = dict(os.environ)
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         path_parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
-        for extra in (os.path.dirname(sys.executable), os.path.expanduser("~/.local/bin")):
+        # Append (never prepend) user bin and fallback shims so system/venv
+        # binaries on PATH always win while bare `python`/`pytest` resolve safely.
+        for extra in (os.path.expanduser("~/.local/bin"), _get_fallback_shim_dir()):
             if extra and os.path.isdir(extra) and extra not in path_parts:
-                path_parts.insert(0, extra)
+                path_parts.append(extra)
         env["PATH"] = os.pathsep.join(path_parts)
         try:
             proc = subprocess.run(
@@ -491,12 +604,19 @@ def extract_plan_tasks(raw_text: str, goal: str) -> List[Dict[str, Any]]:
             for idx, item in enumerate(tasks, 1):
                 if not isinstance(item, dict):
                     continue
+                raw_files = item.get("files")
+                if isinstance(raw_files, str):
+                    files_list = [raw_files.strip()] if raw_files.strip() else []
+                elif isinstance(raw_files, list):
+                    files_list = [str(x).strip() for x in raw_files if isinstance(x, str) and str(x).strip()]
+                else:
+                    files_list = []
                 cleaned.append(
                     {
                         "id": str(item.get("id") or f"T{idx}"),
                         "title": str(item.get("title") or f"Task {idx}"),
-                        "files": [str(x) for x in (item.get("files") or []) if isinstance(x, str)],
-                        "verify_cmd": normalize_verify_cmd(str(item.get("verify_cmd") or "").strip()),
+                        "files": files_list,
+                        "verify_cmd": str(item.get("verify_cmd") or "").strip(),
                         "acceptance": str(item.get("acceptance") or "").strip(),
                     }
                 )
@@ -674,8 +794,7 @@ class Q4MAgent:
                 if res.get("ok"):
                     self.tel.edits += 1
             elif name == "run_cmd":
-                cmd = normalize_verify_cmd(args.get("cmd", ""))
-                res = self.sandbox.run_cmd(cmd)
+                res = self.sandbox.run_cmd(args.get("cmd", ""))
             elif name == "finish_task":
                 summary = str(args.get("summary") or "Task completed.")
                 return json.dumps({"status": "pending_verification", "summary": summary}), summary
@@ -847,14 +966,11 @@ class Q4MAgent:
                     parsed_args, _ = self._parse_tool_args(targs)
                     sig: Optional[Tuple[str, str]] = None
                     if tname in ("run_cmd", "read_file", "list_files") and parsed_args is not None:
-                        sig_args = dict(parsed_args)
-                        if tname == "run_cmd" and isinstance(sig_args.get("cmd"), str):
-                            sig_args["cmd"] = normalize_verify_cmd(sig_args["cmd"])
-                        sig = (tname, json.dumps(sig_args, sort_keys=True))
+                        sig = (tname, json.dumps(parsed_args, sort_keys=True))
 
                     if sig is not None and sig in recent_readonly_sigs:
                         self.tel.loop_breaks += 1
-                        next_temp = max(self.temperature, 0.3)
+                        next_temp = max(next_temp, 0.3)
                         missing = self._missing_target_files(task)
                         if missing:
                             advice = (
@@ -871,6 +987,7 @@ class Q4MAgent:
                         pending_results.append((tc_id, tname, result_str, None))
                         continue
 
+                    fp_before = self.sandbox.workspace_fingerprint() if tname == "run_cmd" else None
                     result_str, fin_sum = self._dispatch_tool(tname, targs)
                     parsed_res: Optional[Dict[str, Any]] = None
                     try:
@@ -890,9 +1007,15 @@ class Q4MAgent:
                             err_msg = parsed_res.get("error") if isinstance(parsed_res, dict) else "failed"
                             self._log(f"    -> {tname} ERROR: {_preview_line(str(err_msg))}")
                     elif tname == "run_cmd":
-                        if sig is not None:
-                            recent_readonly_sigs.add(sig)
-                        consecutive_run_cmds += 1
+                        fp_after = self.sandbox.workspace_fingerprint()
+                        shell_modified = fp_before is not None and fp_after != fp_before
+                        if shell_modified:
+                            recent_readonly_sigs.clear()
+                            consecutive_run_cmds = 0
+                        else:
+                            if sig is not None:
+                                recent_readonly_sigs.add(sig)
+                            consecutive_run_cmds += 1
                         rc = parsed_res.get("exit_code") if isinstance(parsed_res, dict) else None
                         out_txt = parsed_res.get("output", "") if isinstance(parsed_res, dict) else ""
                         cmd_raw = parsed_args.get("cmd", "") if isinstance(parsed_args, dict) else ""
@@ -905,7 +1028,7 @@ class Q4MAgent:
                         hints: List[str] = []
                         if consecutive_run_cmds >= 3:
                             self.tel.loop_breaks += 1
-                            next_temp = max(self.temperature, 0.25)
+                            next_temp = max(next_temp, 0.25)
                             if missing:
                                 hints.append(
                                     f"Missing required file(s): {', '.join(missing)}. "
@@ -914,7 +1037,7 @@ class Q4MAgent:
                             elif rc == 0:
                                 hints.append(
                                     "All target files exist and command exited 0. "
-                                    "Call finish_task now instead of running more commands."
+                                    "If all acceptance criteria are verified, call finish_task now; otherwise edit code."
                                 )
                             else:
                                 hints.append(
@@ -922,9 +1045,8 @@ class Q4MAgent:
                                     "Use edit_file or write_file to fix the root cause shown above."
                                 )
                         elif rc == 0 and not missing:
-                            vcmd_norm = normalize_verify_cmd(task.get("verify_cmd", ""))
-                            cmd_norm = normalize_verify_cmd(str(cmd_raw))
-                            if vcmd_norm and (cmd_norm == vcmd_norm or vcmd_norm in cmd_norm):
+                            vcmd_str = (task.get("verify_cmd") or "").strip()
+                            if vcmd_str and str(cmd_raw).strip() == vcmd_str:
                                 hints.append("All target files exist and verification exited 0. Call finish_task now.")
                         if hints and isinstance(parsed_res, dict):
                             parsed_res["hint"] = " ".join(hints)
@@ -949,7 +1071,7 @@ class Q4MAgent:
                                 }
                             )
                         else:
-                            vcmd = normalize_verify_cmd(task.get("verify_cmd", "").strip())
+                            vcmd = (task.get("verify_cmd") or "").strip()
                             if vcmd:
                                 vres = self.sandbox.run_cmd(vcmd)
                                 tail = _last_nonempty_line(vres.get("output", ""))
@@ -970,12 +1092,15 @@ class Q4MAgent:
                             else:
                                 finished_summary = fin_sum
                                 result_str = json.dumps({"ok": True, "summary": fin_sum})
-                    # Gentle step-budget warning on the last tool response when 2 steps remain.
-                    if finished_summary is None and idx_res == len(pending_results) - 1 and step == max_steps - 2 and max_steps >= 4:
+                    # Gentle step-budget warning when exactly 2 steps remain after this one.
+                    rem_steps = max_steps - step
+                    if finished_summary is None and idx_res == len(pending_results) - 1 and rem_steps == 2 and max_steps >= 3:
                         try:
                             obj = json.loads(result_str)
                             if isinstance(obj, dict):
-                                obj["budget_warning"] = "Only 2 steps left on this task; finish edits and call finish_task."
+                                obj["budget_warning"] = (
+                                    f"Only {rem_steps} steps left on this task; finish edits and call finish_task."
+                                )
                                 result_str = json.dumps(obj)
                         except Exception:
                             pass
@@ -1000,7 +1125,7 @@ class Q4MAgent:
             else:
                 # Model answered without calling a tool — check target files + verify_cmd, else nudge.
                 missing = self._missing_target_files(task)
-                vcmd = normalize_verify_cmd(task.get("verify_cmd", "").strip())
+                vcmd = (task.get("verify_cmd") or "").strip()
                 if missing:
                     messages.append(
                         {
@@ -1079,7 +1204,7 @@ class Q4MAgent:
                 self.sandbox.write_file("PLAN.md", render_plan_md(goal, tasks, completed_ids))
 
         if final_verify:
-            fv_cmd = normalize_verify_cmd(final_verify)
+            fv_cmd = final_verify.strip()
             vres = self.sandbox.run_cmd(fv_cmd)
             self.tel.final_verify_ok = vres["exit_code"] == 0
             tail = _last_nonempty_line(vres.get("output", ""))

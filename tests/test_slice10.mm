@@ -1543,17 +1543,25 @@ static void test_s10_health() {
 
 static void test_s10_adaptive_ngram() {
     // Pure host mock engine driving spec_decode() directly so both GPU Macs
-    // and headless CI verify adaptive N-gram backoff, recovery, and 0-diff parity.
+    // and headless CI verify adaptive N-gram backoff, recovery, hybrid MTP
+    // yield, stochastic exactness, and 0-diff parity.
     struct MockEng {
         std::vector<int32_t> target;
         uint32_t V = 64, mctx = 256, np = 0;
+        bool enable_mtp = false;
+        uint32_t max_verify_batch = 0;
         std::vector<int32_t> fed, pending;
         uint32_t n_vocab() const { return V; }
         uint32_t n_past() const { return np; }
         uint32_t max_ctx() const { return mctx; }
-        bool has_mtp() const { return false; }
-        bool mtp_draft_ready() const { return false; }
-        bool mtp_draft_step(int32_t, uint32_t, bool, std::vector<float>*, std::string*) { return false; }
+        bool has_mtp() const { return enable_mtp; }
+        bool mtp_draft_ready() const { return enable_mtp; }
+        bool mtp_draft_step(int32_t, uint32_t pos_prev, bool, std::vector<float>* out, std::string*) {
+            out->resize(V);
+            // Draft token at pos_prev + 2 (next token after the anchor at pos_prev + 1).
+            logits_at(pos_prev + 2, out->data());
+            return true;
+        }
         void logits_at(uint32_t pos, float* dst) const {
             std::fill(dst, dst + V, -10.0f);
             const int32_t tok = pos < target.size() ? target[pos] : 1;
@@ -1567,6 +1575,7 @@ static void test_s10_adaptive_ngram() {
             return true;
         }
         bool forward_verify(std::span<const int32_t> batch, std::vector<float>* all, std::string*) {
+            max_verify_batch = std::max(max_verify_batch, static_cast<uint32_t>(batch.size()));
             pending.assign(batch.begin(), batch.end());
             all->resize(batch.size() * V);
             for (size_t i = 0; i < batch.size(); ++i) logits_at(np + static_cast<uint32_t>(i + 1), all->data() + i * V);
@@ -1581,11 +1590,14 @@ static void test_s10_adaptive_ngram() {
         }
     };
     auto run_mock = [](const std::vector<int32_t>& prompt, const std::vector<int32_t>& target, SpecConfig cfg,
-                       SpecStats* st_out) {
+                       SpecStats* st_out, bool with_mtp = false, uint32_t* max_batch_out = nullptr,
+                       float temp = 0.0f) {
         MockEng eng;
         eng.target = target;
+        eng.enable_mtp = with_mtp;
         SamplerParams sp;
-        sp.temperature = 0.0f;
+        sp.temperature = temp;
+        sp.seed = 42;
         Sampler smp(sp);
         std::vector<float> logits;
         std::string err;
@@ -1604,6 +1616,7 @@ static void test_s10_adaptive_ngram() {
         CHECK(eng.n_past() == prompt.size() + N - 1);
         CHECK(eng.fed.size() == eng.n_past());
         if (st_out) *st_out = st;
+        if (max_batch_out) *max_batch_out = eng.max_verify_batch;
         return emitted;
     };
     // Case 1: Adversarial 3-gram collisions (miss every draft) -> adaptive cuts
@@ -1624,28 +1637,28 @@ static void test_s10_adaptive_ngram() {
         CHECK(s_fix.drafted >= 64 && s_fix.accepted == 0);
         CHECK(s_adp.drafted < s_fix.drafted / 3 && s_adp.ngram_steps < s_fix.ngram_steps);
     }
-    // Case 2: High-overlap repetition (like code refactoring) -> stays fast & exact,
-    // and recovers cleanly after an initial miss streak.
+    // Case 2: Recovery back to full cfg.ngram == 8 after an initial miss streak
+    // (verified directly via observed max_verify_batch == 1 + 8 == 9).
     {
         std::vector<int32_t> prompt = {1, 2, 3, 50, 51, 52, 53, 54, 55, 56, 57, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31};
         std::vector<int32_t> target = prompt;
-        // 3 misses to trigger backoff, then long exact copy of 20..31 repeated.
         for (int r = 0; r < 3; ++r) {
             target.push_back(1);
             target.push_back(2);
             target.push_back(3);
             target.push_back(40 + r);
         }
-        for (int r = 0; r < 4; ++r) {
+        for (int r = 0; r < 6; ++r) {
             for (int32_t t = 20; t <= 31; ++t) target.push_back(t);
         }
         SpecStats s_fix, s_adp;
+        uint32_t max_b = 0;
         const auto o_fix = run_mock(prompt, target, SpecConfig{8, 0, false}, &s_fix);
-        const auto o_adp = run_mock(prompt, target, SpecConfig{8, 0, true}, &s_adp);
+        const auto o_adp = run_mock(prompt, target, SpecConfig{8, 0, true}, &s_adp, false, &max_b);
         CHECK(o_adp == o_fix);
-        CHECK(s_adp.accepted >= 24);  // recovered and accepted repeated suffix blocks
+        CHECK(s_adp.accepted >= 40 && max_b == 9);  // recovered all the way to full ng_k == 8
     }
-    // Case 3: cfg.ngram == 1 floor safety (never drafts > 1 token).
+    // Case 3: cfg.ngram == 1 floor safety (never drafts > 1 token -> max_verify_batch == 2).
     {
         std::vector<int32_t> prompt = {1, 2, 3, 4, 5, 6, 7, 8};
         std::vector<int32_t> target = prompt;
@@ -1653,9 +1666,38 @@ static void test_s10_adaptive_ngram() {
             for (int32_t t = 1; t <= 8; ++t) target.push_back(t);
         }
         SpecStats s1;
-        const auto o1 = run_mock(prompt, target, SpecConfig{1, 0, true}, &s1);
+        uint32_t max_b = 0;
+        const auto o1 = run_mock(prompt, target, SpecConfig{1, 0, true}, &s1, false, &max_b);
         const auto o0 = run_mock(prompt, target, SpecConfig{0, 0, false}, nullptr);
-        CHECK(o1 == o0 && s1.drafted == s1.ngram_steps && s1.accepted > 0);
+        CHECK(o1 == o0 && s1.drafted == s1.ngram_steps && s1.accepted > 0 && max_b == 2);
+    }
+    // Case 4: Hybrid N-gram + MTP during cooldown yields to MTP, decrements
+    // cooldown by actual emitted tokens (1 + accepted), and keeps 0-diff parity.
+    {
+        std::vector<int32_t> prompt = {1, 2, 3, 50, 51, 52, 53, 54, 55, 56, 57};
+        std::vector<int32_t> target = prompt;
+        for (int r = 0; r < 10; ++r) {
+            target.push_back(1);
+            target.push_back(2);
+            target.push_back(3);
+            target.push_back(10 + (r % 20));
+        }
+        SpecStats s_hyb;
+        const auto o_base = run_mock(prompt, target, SpecConfig{0, 0, false}, nullptr);
+        const auto o_hyb = run_mock(prompt, target, SpecConfig{8, 2, true}, &s_hyb, true);
+        CHECK(o_hyb == o_base);
+        CHECK(s_hyb.ngram_steps > 0 && s_hyb.mtp_steps > 0 && s_hyb.accepted > 0);
+    }
+    // Case 5: Stochastic mode (temp=0.7) completes cleanly and tracks exact engine state.
+    {
+        std::vector<int32_t> prompt = {1, 2, 3, 4, 5, 6, 7, 8};
+        std::vector<int32_t> target = prompt;
+        for (int r = 0; r < 4; ++r) {
+            for (int32_t t = 1; t <= 8; ++t) target.push_back(t);
+        }
+        SpecStats s_st;
+        const auto o_st = run_mock(prompt, target, SpecConfig{4, 0, true}, &s_st, false, nullptr, 0.7f);
+        CHECK(o_st.size() == target.size() - prompt.size() && s_st.drafted > 0);
     }
 }
 
