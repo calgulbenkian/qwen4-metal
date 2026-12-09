@@ -230,7 +230,7 @@ def make_fig2_kv_memory() -> None:
                              textcoords="offset points", xytext=(8, 7), fontsize=6.8, color=C_RED,
                              arrowprops=dict(arrowstyle="->", color=C_RED, lw=0.8))
         if kv == "nvfp4" and xs:
-            ax2.annotate(f"NVFP4 @ 128K:\n{ys[-1]:.2f} GiB (fits!)", (xs[-1], ys[-1]),
+            ax2.annotate(f"NVFP4 @ 128K:\n{ys[-1]:.2f} GiB", (xs[-1], ys[-1]),
                          textcoords="offset points", xytext=(-76, -28), fontsize=7.0, color=C_TEAL, fontweight="bold",
                          arrowprops=dict(arrowstyle="->", color=C_TEAL, lw=0.8))
     ax2.axhline(19.5, color=C_GRAY, linestyle=":", linewidth=1.3, label="m1-32gb Cap (19.5 GiB)")
