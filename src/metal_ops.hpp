@@ -152,8 +152,13 @@ private:
 // hidden. Matches q4m::ple_layer_forward for chunked and step-by-step calls;
 // T tokens are processed in one batch-ordered pass (conv first, state
 // roll-forward afterwards) so prefill never races on the state.
+// Slice 10: with snap bound and T >= 2 (and hist > 0), the T - 1 intermediate
+// conv histories (after tokens 0..t, t < T - 1; hist * channels floats each)
+// are written to snap[t * hist * channels ..] by kernel_ple_conv_state_snap
+// before the state roll-forward. Unbound (the default) = the Slice 9 path.
 bool ple_metal_forward(MetalContext& ctx, const PleDims& dims, const PleMetalWeights& w, MetalBinding hidden,
-                       MetalBinding emb, uint32_t T, PleMetalState* state, MetalBinding hidden_out, std::string* err);
+                       MetalBinding emb, uint32_t T, PleMetalState* state, MetalBinding hidden_out, std::string* err,
+                       MetalBinding snap = MetalBinding());
 
 // ===========================================================================
 // Slice 3 forward pass (ARCHITECTURE.md §§2.2, 2.4, 2.5; specs/SLICE-3).
@@ -240,9 +245,19 @@ private:
     MetalBuffer conv_, ssm_;
     uint32_t conv_dim_ = 0, hist_ = 0, ssm_elems_ = 0;
 };
-// x / out: [n_embd, T]. Chunked calls equal token-by-token calls.
+// Slice 10 per-step snapshots (specs/SLICE-10-SPECULATIVE.md §3.1): for
+// every step t < T - 1, ssm receives the post-step delta-rule state
+// (n_v_heads * head_v_dim * head_k_dim floats at t * that) and conv the conv
+// history after tokens 0..t ((conv_kernel - 1) * conv_dim floats at t * that).
+struct GdnSnap {
+    MetalBinding ssm, conv;
+};
+// x / out: [n_embd, T]. Chunked calls equal token-by-token calls. With snap
+// non-null and T >= 2 the recurrence runs kernel_gdn_recurrence_snap
+// (bit-identical outputs and final state) and the conv histories are
+// snapshotted before the state update; nullptr (the default) = Slice 9 path.
 bool gdn_forward(MetalContext& ctx, const GdnDims& d, const GdnWeights& w, MetalBinding x, uint32_t T, GdnState* state,
-                 MetalBinding out, std::string* err);
+                 MetalBinding out, std::string* err, const GdnSnap* snap = nullptr);
 
 // ---------------------------------------------------------------------------
 // Qwen Sparse Attention + Block-4 indexer (ARCHITECTURE.md §2.5).
@@ -316,8 +331,18 @@ private:
 // x / out: [n_embd, T] for positions pos0 .. pos0 + T - 1 (pos0 = tokens
 // already cached; pos0 + T <= max_ctx). Optional out_mask receives the uint32
 // block-selection mask [T, nb] with nb = (pos0 + T) / ratio (indexer only).
+// Optional snap_idx_chunk (Slice 10, indexer only) receives the FP32
+// idx_chunk [(pos0 % ratio) + T, idx_dim] = [live tail raw keys | the T new
+// raw keys], from which any shorter prefix's tail ring can be rebuilt.
 bool qsa_forward(MetalContext& ctx, const QsaDims& d, const QsaWeights& w, MetalBinding x, uint32_t T, uint32_t pos0,
-                 QsaCache* cache, MetalBinding out, std::string* err, MetalBinding out_mask = MetalBinding());
+                 QsaCache* cache, MetalBinding out, std::string* err, MetalBinding out_mask = MetalBinding(),
+                 MetalBinding snap_idx_chunk = MetalBinding());
+
+// MTP input concatenation (kernel_mtp_eh_concat): e [n_embd, T], h
+// [n_embd, hc, T] -> out [2 * n_embd, hc, T] with
+// out[(t * hc + s) * 2n + d] = d < n ? e[t * n + d] : h[(t * hc + s) * n + d - n].
+bool mtp_eh_concat(MetalContext& ctx, MetalBinding e, MetalBinding h, uint32_t n_embd, uint32_t hc, uint32_t T,
+                   MetalBinding out, std::string* err);
 
 // Writes T FP32 rows (token t at src[t * src_stride + src_off ..], n_kv heads
 // of head_dim floats) into KV cache rows pos0 .. pos0 + T - 1 of `dst` in

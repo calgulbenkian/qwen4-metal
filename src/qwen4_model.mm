@@ -25,6 +25,11 @@ constexpr uint32_t kIndexerDefaultRatio = 4;  // ARCHITECTURE.md §2.1 indexer_k
 // batch-scoped arena for arena_bytes(T) so layers still recycle temporaries
 // instead of accumulating per-layer fallback buffers across all 40 layers.
 constexpr uint32_t kArenaMaxTokens = 16;
+// Slice 10: EngineOptions::spec_max_draft upper bound, and the largest
+// micro-batch whose MTP hidden states are captured at once (prefill chunks
+// are capped at it while the MTP block is loaded).
+constexpr uint32_t kSpecMaxDraft = 16;
+constexpr uint32_t kMtpMaxCapture = 256;
 
 // Sum of arena sub-allocations, each rounded up to the arena alignment
 // (overflow-checked).
@@ -131,6 +136,9 @@ struct Layer {
     Mat ple_key, ple_value;
     Vec ple_nk, ple_nq, ple_nc, ple_conv;
     mtl::PleMetalState ple_state;
+    // Slice 10 VerifyStepCache (allocated only when spec_max_draft > 0):
+    // per-step GDN ssm / conv and PLE conv snapshots, QSA idx_chunk.
+    MetalBuffer snap_ssm, snap_conv, snap_ple, snap_idx;
 
     mtl::GdnWeights gdn_w() const {
         mtl::GdnWeights w;
@@ -231,6 +239,32 @@ struct Qwen4Engine::Impl {
     std::vector<int32_t> history;  // last (ngram_size - 1) tokens for the n-gram hash
     MetalBuffer lbuf;              // persistent last-token logits [n_vocab] (all_logits == false)
     uint32_t arena_tokens = 0;     // micro-batch size the scratch arena covers
+
+    // ---- Slice 10: zero-replay verify rollback -----------------------------
+    MetalBuffer vbuf;              // verify logits [(spec_max_draft + 1) * n_vocab]
+    uint64_t spec_bytes = 0;       // VerifyStepCache + vbuf GPU bytes
+    bool verify_pending = false;
+    uint32_t verify_old_n_past = 0, verify_T = 0;
+    std::vector<int32_t> verify_tokens, verify_old_history;
+    std::vector<float> verify_hidden;  // [T, hc * n_embd] post-last-base-layer state (MTP only)
+
+    // ---- Slice 10: MTP draft module (blk.<base_layers()>) -----------------
+    bool mtp_loaded = false;
+    bool mtp_ok = true;            // false after an MTP failure (until reset_state)
+    std::string mtp_err;
+    uint64_t mtp_gpu_bytes = 0;
+    Layer mtp;                     // HC + QSA (+ indexer) + HC + MoE / dense FFN
+    Vec mtp_enorm, mtp_hnorm;
+    Mat mtp_eh;
+    HcW mtp_head;                  // nextn.hc_head_{norm,down,up}
+    MetalBuffer hid_gpu;           // captured 4-stream hidden states [cap, hc * n_embd]
+    uint32_t hid_cap = 0;          // tokens hid_gpu holds
+    uint32_t mtp_n = 0;            // committed MTP rows: pairs (h_j, t_{j+1}), j < mtp_n
+    uint32_t mtp_cursor = 0;       // rows written (tentative draft rows in [mtp_n, mtp_cursor))
+    // Base hidden states and tokens of positions [mtp_n, n_past).
+    std::vector<float> mtp_pend_h;
+    std::vector<int32_t> mtp_pend_tok;
+    std::vector<float> mtp_prev_hidden;  // post-block state of the last draft step [hc * n_embd]
 
     // ---- tensor loading ---------------------------------------------------
     const GGUFTensorInfo* find(const std::string& name) const { return model.find_tensor(name); }
@@ -529,6 +563,10 @@ struct Qwen4Engine::Impl {
             set_err(err, "load: unknown kv_cache type");
             return false;
         }
+        if (opt.spec_max_draft > kSpecMaxDraft) {
+            set_err(err, "load: spec_max_draft must be in [0, " + std::to_string(kSpecMaxDraft) + "]");
+            return false;
+        }
         if (!ctx.initialized() && !ctx.init(err, opt.max_gpu_bytes, opt.min_free_ram_bytes)) return false;
         if (!model.open(path, err)) return false;
         if (!load_qwen4_hparams(model, &hp, err)) return false;
@@ -610,6 +648,8 @@ struct Qwen4Engine::Impl {
             }
             if (!load_ffn(il, L, err)) return false;
         }
+        if (opt.enable_mtp && !load_mtp(err)) return false;
+        if (opt.spec_max_draft > 0 && !alloc_spec_cache(err)) return false;
         // Persistent decode working set: last-token logits + scratch arena.
         arena_tokens = std::min(opt.max_ubatch, kArenaMaxTokens);
         const uint64_t init_arena = arena_bytes(arena_tokens);
@@ -646,10 +686,26 @@ struct Qwen4Engine::Impl {
         trunk.f32(n);   // mixed
         trunk.f32(hc);  // inj
         trunk.f32(n);   // blk_out
+        std::vector<const Layer*> all;
+        for (const Layer& L : layers) all.push_back(&L);
+        if (mtp_loaded) {
+            // MTP block (Slice 10): embedding, hnorm(h) and the [e | h] concat.
+            trunk.f32(n);
+            trunk.f32(HD);
+            trunk.f32(2 * HD);
+            all.push_back(&mtp);
+        }
         ArenaSize fin{T, 0};
         mix_temps(fin, head);
+        if (mtp_loaded) {
+            ArenaSize mf{T, 0};
+            mix_temps(mf, mtp_head);
+            fin.total = std::max(fin.total, mf.total);
+            fin.overflow = fin.overflow || mf.overflow;
+        }
         uint64_t peak = fin.total;
-        for (const Layer& L : layers) {
+        for (const Layer* LP : all) {
+            const Layer& L = *LP;
             ArenaSize a{T, 0};
             if (L.ple_slot >= 0) {
                 const uint64_t C = ple_dims.channels(), S = ple_dims.n_streams;
@@ -729,6 +785,19 @@ struct Qwen4Engine::Impl {
         ctx.release_scratch_arena();
         arena_tokens = 0;
         layers.clear();  // releases every per-layer weight + state buffer
+        vbuf.release();
+        spec_bytes = 0;
+        clear_verify();
+        mtp = Layer();
+        mtp_enorm = Vec();
+        mtp_hnorm = Vec();
+        mtp_eh = Mat();
+        mtp_head = HcW();
+        hid_gpu.release();
+        hid_cap = 0;
+        mtp_loaded = false;
+        mtp_gpu_bytes = 0;
+        mtp_clear_host();
         tok_embd = Mat();
         output = Mat();
         head = HcW();
@@ -756,7 +825,28 @@ struct Qwen4Engine::Impl {
         n_past = 0;
         history.clear();
         state_ok = true;
+        clear_verify();
+        if (mtp_loaded) mtp.qsa_cache.reset();
+        mtp_clear_host();
         return true;
+    }
+
+    void clear_verify() {
+        verify_pending = false;
+        verify_old_n_past = verify_T = 0;
+        verify_tokens.clear();
+        verify_old_history.clear();
+        verify_hidden.clear();
+    }
+
+    // MTP host bookkeeping back to an empty sequence (n_past == 0).
+    void mtp_clear_host() {
+        mtp_ok = true;
+        mtp_err.clear();
+        mtp_n = mtp_cursor = 0;
+        mtp_pend_h.clear();
+        mtp_pend_tok.clear();
+        mtp_prev_hidden.clear();
     }
 
     // ---- host-RAM sequence snapshots ----------------------------------------
@@ -893,7 +983,7 @@ struct Qwen4Engine::Impl {
     }
 
     uint64_t snapshot_bytes() const {
-        if (!is_loaded || ctx.in_batch() || !state_ok) return 0;
+        if (!is_loaded || ctx.in_batch() || !state_ok || verify_pending) return 0;
         std::vector<StateSeg> segs;
         if (!state_segments(n_past, &segs, nullptr)) return 0;
         const StateTotals t = state_totals(segs);
@@ -921,6 +1011,10 @@ struct Qwen4Engine::Impl {
         }
         if (!state_ok) {
             set_err(err, "engine: sequence state is invalid after a partial or GPU failure; call reset_state()");
+            return false;
+        }
+        if (verify_pending) {
+            set_err(err, "engine: cannot snapshot while a speculative verify is pending; call commit_verify()");
             return false;
         }
         std::vector<StateSeg> segs;
@@ -956,6 +1050,10 @@ struct Qwen4Engine::Impl {
         }
         if (ctx.in_batch()) {
             set_err(err, "engine: cannot restore a snapshot while a batch is open");
+            return false;
+        }
+        if (verify_pending) {
+            set_err(err, "engine: cannot restore a snapshot while a speculative verify is pending");
             return false;
         }
         if (snap.empty()) {
@@ -1035,12 +1133,24 @@ struct Qwen4Engine::Impl {
         n_past = snap.n_past;
         history = snap.history;
         state_ok = true;
+        // The MTP cache is not part of snapshots: restart its rows at the
+        // restored n_past (earlier rows read as zero; drafts stay exact
+        // through verification, they are only less informed).
+        if (mtp_loaded) {
+            mtp.qsa_cache.reset();
+            mtp_clear_host();
+            mtp_n = mtp_cursor = n_past;
+        }
         return true;
     }
 
     // One micro-batch (one command buffer; two when the T == 1 Engram gather
     // overlaps layer 0, specs/SLICE-9-PLE-ROOFLINE.md §3.4.5).
-    bool forward_chunk(const int32_t* toks, uint32_t T, bool all_logits, float* logits_out, std::string* err) {
+    // take_snap (forward_verify, T >= 2): fill the VerifyStepCache.
+    // hidden_out (MTP): receives the post-last-base-layer 4-stream state
+    // [T, hc * n_embd].
+    bool forward_chunk(const int32_t* toks, uint32_t T, bool all_logits, float* logits_out, std::string* err,
+                       bool take_snap = false, std::vector<float>* hidden_out = nullptr) {
         const uint32_t n = hp.n_embd, hc = hp.hc_count;
         const uint64_t C = static_cast<uint64_t>(n) * hc;
         // Host side: PLE n-gram rows for every PLE layer (fail-closed row
@@ -1064,10 +1174,18 @@ struct Qwen4Engine::Impl {
         // a buffer of their own.
         MetalBuffer lbuf_all;
         const MetalBuffer* lout = &lbuf;
-        if (all_logits) {
+        if (all_logits && take_snap && vbuf.valid() &&
+            static_cast<uint64_t>(n_out) * n_vocab * kF <= vbuf.bytes()) {
+            lout = &vbuf;  // persistent verify logits (Slice 10)
+        } else if (all_logits) {
             if (!ctx.alloc(static_cast<uint64_t>(n_out) * n_vocab * kF, &lbuf_all, err)) return false;
             lout = &lbuf_all;
         }
+        if (hidden_out && (!hid_gpu.valid() || T > hid_cap)) {
+            set_err(err, "engine: MTP hidden-state capture buffer is missing or too small");
+            return false;
+        }
+        const bool snap_here = take_snap && T >= 2;
         // Engram worker (overlap only). Declared after ple_rows / ple_emb, so
         // its destructor joins the thread on every exit path before the
         // buffers it writes are freed.
@@ -1089,6 +1207,9 @@ struct Qwen4Engine::Impl {
             }
         };
         bool committed = false;  // a command buffer of this batch already reached the GPU
+        // Small multi-token batches (2 <= T <= 17, e.g. speculative verify bursts)
+        // avoid 32x32 MMA under-occupancy on wide-K HC projections (8192 -> 260).
+        const SmallMmGuard small_mm_guard(ctx, T >= 2 && T <= 17);
         if (!ctx.begin_batch(err)) return false;  // restarts the arena cursor
         bool ok = [&]() -> bool {
             // Host-written inputs (token ids, PLE rows) are staged in per-batch
@@ -1141,8 +1262,11 @@ struct Qwen4Engine::Impl {
                 Layer& L = layers[il];
                 if (overlap && il == 1) {
                     // Layer 0 runs on the GPU while the worker finishes its preads.
-                    if (!ctx.commit_and_continue_batch(err)) return false;
+                    // Mark first: once the layer-0 command buffer may have
+                    // reached the GPU (even if opening the next one fails),
+                    // any error must invalidate the sequence state.
                     committed = true;
+                    if (!ctx.commit_and_continue_batch(err)) return false;
                     pf.join();
                     if (!pf.ok) {
                         set_err(err, pf.err);
@@ -1155,16 +1279,26 @@ struct Qwen4Engine::Impl {
                     }
                     ++prefetch_overlaps;
                 }
+                const MetalBinding ple_snap =
+                    snap_here && L.snap_ple.valid() ? MetalBinding(L.snap_ple) : MetalBinding();
                 if (L.ple_slot >= 0 &&
                     !mtl::ple_metal_forward(ctx, ple_dims, L.ple_w(), res, *emb[static_cast<size_t>(L.ple_slot)], T,
-                                            &L.ple_state, res, err)) {
+                                            &L.ple_state, res, err, ple_snap)) {
                     return false;
                 }
                 if (!mtl::hc_mix(ctx, hc_dims, L.hc_attn.view(), res, T, mixed, inj, err)) return false;
-                const bool mix_ok = L.recurrent
-                                        ? mtl::gdn_forward(ctx, L.gdn, L.gdn_w(), mixed, T, &L.gdn_state, blk_out, err)
-                                        : mtl::qsa_forward(ctx, L.qsa, L.qsa_w(), mixed, T, n_past, &L.qsa_cache,
-                                                           blk_out, err);
+                mtl::GdnSnap gsnap;
+                if (snap_here && L.recurrent) {
+                    gsnap.ssm = MetalBinding(L.snap_ssm);
+                    gsnap.conv = MetalBinding(L.snap_conv);
+                }
+                const MetalBinding idx_snap =
+                    snap_here && L.snap_idx.valid() ? MetalBinding(L.snap_idx) : MetalBinding();
+                const bool mix_ok =
+                    L.recurrent ? mtl::gdn_forward(ctx, L.gdn, L.gdn_w(), mixed, T, &L.gdn_state, blk_out, err,
+                                                   snap_here ? &gsnap : nullptr)
+                                : mtl::qsa_forward(ctx, L.qsa, L.qsa_w(), mixed, T, n_past, &L.qsa_cache, blk_out,
+                                                   err, MetalBinding(), idx_snap);
                 if (!mix_ok || !mtl::hc_post_combine(ctx, res, blk_out, inj, n, hc, T, res, err) ||
                     !mtl::hc_mix(ctx, hc_dims, L.hc_ffn.view(), res, T, mixed, inj, err)) {
                     return false;
@@ -1192,6 +1326,11 @@ struct Qwen4Engine::Impl {
                 // split, the serial queue -- orders every later dispatch after them).
                 ctx.arena_rewind(layer_mark);
             }
+            // MTP (Slice 10): keep the post-last-base-layer streams.
+            if (hidden_out && !mtl::slice_cols(ctx, res, static_cast<uint32_t>(C), 0, static_cast<uint32_t>(C), T,
+                                               MetalBinding(hid_gpu), static_cast<uint32_t>(C), 0, err)) {
+                return false;
+            }
             // Final head: hc_mix over the trunk streams (no inject), then output.weight.
             const MetalBinding last = res.at(all_logits ? 0 : static_cast<uint64_t>(T - 1) * C * kF);
             const Mat& out_w = tied ? tok_embd : output;
@@ -1217,6 +1356,10 @@ struct Qwen4Engine::Impl {
             return false;
         }
         std::memcpy(logits_out, lout->data(), static_cast<size_t>(n_out) * n_vocab * kF);
+        if (hidden_out) {
+            const float* hp_ = static_cast<const float*>(hid_gpu.data());
+            hidden_out->assign(hp_, hp_ + static_cast<size_t>(T) * C);
+        }
         n_past += T;
         const size_t keep = hp.ple_ngram_size > 1 ? hp.ple_ngram_size - 1 : 0;
         history.insert(history.end(), toks, toks + T);
@@ -1231,6 +1374,10 @@ struct Qwen4Engine::Impl {
         }
         if (!state_ok) {
             set_err(err, "engine: sequence state is invalid after a partial or GPU failure; call reset_state()");
+            return false;
+        }
+        if (verify_pending) {
+            set_err(err, "engine: a speculative verify is pending; call commit_verify() or reset_state()");
             return false;
         }
         if (tokens.empty() || !logits) {
@@ -1252,9 +1399,11 @@ struct Qwen4Engine::Impl {
         const size_t T = tokens.size();
         logits->assign(all_logits ? T * n_vocab : n_vocab, 0.0f);
         for (size_t t0 = 0; t0 < T;) {
-            const uint32_t c = static_cast<uint32_t>(std::min<size_t>(opt.max_ubatch, T - t0));
+            const uint32_t ub = mtp_loaded ? std::min(opt.max_ubatch, hid_cap) : opt.max_ubatch;
+            const uint32_t c = static_cast<uint32_t>(std::min<size_t>(ub, T - t0));
             float* dst = all_logits ? logits->data() + t0 * n_vocab : logits->data();
-            if (!forward_chunk(tokens.data() + t0, c, all_logits, dst, err)) {
+            std::vector<float> hid;
+            if (!forward_chunk(tokens.data() + t0, c, all_logits, dst, err, false, mtp_loaded ? &hid : nullptr)) {
                 logits->clear();
                 if (t0 > 0) {
                     state_ok = false;
@@ -1265,8 +1414,524 @@ struct Qwen4Engine::Impl {
                 }
                 return false;
             }
+            if (mtp_loaded) mtp_append(tokens.data() + t0, c, hid);
             t0 += c;
         }
+        return true;
+    }
+
+
+    // =======================================================================
+    // Slice 10: speculative decoding (specs/SLICE-10-SPECULATIVE.md §3.2)
+    // =======================================================================
+
+    // VerifyStepCache: spec_max_draft per-step slots of every GDN ssm / conv
+    // and PLE conv state, a (ratio - 1 + spec_max_draft + 1)-row idx_chunk
+    // per indexer layer, plus the persistent verify logits buffer.
+    bool alloc_spec_cache(std::string* err) {
+        const uint64_t before = ctx.allocated_bytes();
+        const uint64_t K = opt.spec_max_draft;
+        auto alloc_n = [&](uint64_t per_step, uint64_t steps, MetalBuffer* b) {
+            if (per_step == 0 || steps == 0) return true;
+            uint64_t bytes = 0;
+            if (!checked_mul_u64(per_step, steps, &bytes)) {
+                set_err(err, "load: VerifyStepCache size overflow");
+                return false;
+            }
+            return ctx.alloc(bytes, b, err);
+        };
+        for (Layer& L : layers) {
+            if (L.recurrent) {
+                const uint64_t C = L.gdn.conv_dim(), hist = L.gdn.conv_kernel - 1;
+                if (!alloc_n(L.gdn_state.ssm().bytes(), K, &L.snap_ssm) || !alloc_n(hist * C * kF, K, &L.snap_conv)) {
+                    return false;
+                }
+            } else if (L.qsa.indexer()) {
+                const uint64_t rows = static_cast<uint64_t>(L.qsa.ratio) - 1 + K + 1;
+                if (!alloc_n(static_cast<uint64_t>(L.qsa.idx_dim) * kF, rows, &L.snap_idx)) return false;
+            }
+            if (L.ple_slot >= 0) {
+                const uint64_t hist = L.ple_state.hist_len(), C = L.ple_state.channels();
+                if (!alloc_n(hist * C * kF, K, &L.snap_ple)) return false;
+            }
+        }
+        if (!alloc_n(static_cast<uint64_t>(n_vocab) * kF, K + 1, &vbuf)) return false;
+        spec_bytes = ctx.allocated_bytes() - before;
+        return true;
+    }
+
+    // MTP block blk.<base_layers()> + its QSA cache, idx_chunk slot and the
+    // hidden-state capture buffer. The base layout counters are untouched.
+    bool load_mtp(std::string* err) {
+        if (hp.nextn_predict_layers < 1) {
+            set_err(err,
+                    "load: enable_mtp (--spec-mtp) requires an MTP GGUF (qwen4exp.nextn_predict_layers >= 1 with "
+                    "blk.<base>.nextn.* tensors); this model has no MTP layer");
+            return false;
+        }
+        const uint32_t il = hp.base_layers();
+        if (hp.is_recurrent(il)) {
+            set_err(err, "load: MTP layer blk." + std::to_string(il) + " must be a full-attention (QSA) layer");
+            return false;
+        }
+        const uint64_t before = ctx.allocated_bytes();
+        const EngineLayout saved = layout;
+        const uint64_t n = hp.n_embd, HD = n * hp.hc_count;
+        Layer& L = mtp;
+        L.recurrent = false;
+        L.ple_slot = -1;
+        const bool ok = load_hc(blk(il, "hc_attn"), true, &L.hc_attn, err) &&
+                        load_hc(blk(il, "hc_ffn"), true, &L.hc_ffn, err) && load_qsa(il, L, err) &&
+                        load_ffn(il, L, err) && load_vec(blk(il, "nextn.enorm.weight"), {n}, &mtp_enorm, err) &&
+                        load_vec(blk(il, "nextn.hnorm.weight"), {HD, n}, &mtp_hnorm, err) &&
+                        load_mat(blk(il, "nextn.eh_proj.weight"), 2 * n, n, &mtp_eh, err) &&
+                        load_hc(blk(il, "nextn.hc_head"), false, &mtp_head, err);
+        if (!ok) {
+            set_err(err, "load: MTP block (enable_mtp / --spec-mtp): " + (err ? *err : std::string()));
+            return false;
+        }
+        const uint64_t w = layout.weight_bytes - saved.weight_bytes;
+        layout = saved;
+        layout.mtp = true;
+        layout.mtp_weight_bytes = w;
+        if (L.qsa.indexer() &&
+            !ctx.alloc(static_cast<uint64_t>(L.qsa.ratio) * L.qsa.idx_dim * kF, &L.snap_idx, err)) {
+            return false;
+        }
+        hid_cap = std::max(std::min(opt.max_ubatch, kMtpMaxCapture), opt.spec_max_draft + 1);
+        if (!ctx.alloc(static_cast<uint64_t>(hid_cap) * HD * kF, &hid_gpu, err)) return false;
+        mtp_loaded = true;
+        mtp_gpu_bytes = ctx.allocated_bytes() - before;
+        mtp_clear_host();
+        return true;
+    }
+
+    bool forward_verify(std::span<const int32_t> tokens, std::vector<float>* all_logits, std::string* err) {
+        if (!is_loaded) {
+            set_err(err, "engine: not loaded");
+            return false;
+        }
+        if (!state_ok) {
+            set_err(err, "engine: sequence state is invalid after a partial or GPU failure; call reset_state()");
+            return false;
+        }
+        if (verify_pending) {
+            set_err(err, "engine: a speculative verify is already pending; call commit_verify() or reset_state()");
+            return false;
+        }
+        if (opt.spec_max_draft == 0) {
+            set_err(err, "engine: speculative decoding is disabled (EngineOptions::spec_max_draft == 0)");
+            return false;
+        }
+        if (!all_logits) {
+            set_err(err, "engine: forward_verify needs an output logits vector");
+            return false;
+        }
+        const size_t T = tokens.size();
+        if (T < 2 || T > static_cast<size_t>(opt.spec_max_draft) + 1) {
+            set_err(err, "engine: forward_verify needs 2 .. spec_max_draft + 1 (" +
+                             std::to_string(opt.spec_max_draft + 1) + ") tokens, got " + std::to_string(T));
+            return false;
+        }
+        if (static_cast<uint64_t>(n_past) + T > opt.max_ctx) {
+            set_err(err, "engine: context overflow (" + std::to_string(n_past) + " + " + std::to_string(T) +
+                             " > max_ctx " + std::to_string(opt.max_ctx) + ")");
+            return false;
+        }
+        for (size_t i = 0; i < T; ++i) {
+            if (tokens[i] < 0 || static_cast<uint32_t>(tokens[i]) >= n_vocab) {
+                set_err(err, "engine: token id " + std::to_string(tokens[i]) + " at index " + std::to_string(i) +
+                                 " is outside the vocabulary (" + std::to_string(n_vocab) + ")");
+                return false;
+            }
+        }
+        std::vector<int32_t> old_hist = history;
+        const uint32_t old = n_past;
+        all_logits->assign(T * n_vocab, 0.0f);
+        std::vector<float> hid;
+        if (!forward_chunk(tokens.data(), static_cast<uint32_t>(T), true, all_logits->data(), err, true,
+                           mtp_loaded ? &hid : nullptr)) {
+            all_logits->clear();
+            return false;
+        }
+        verify_pending = true;
+        verify_old_n_past = old;
+        verify_T = static_cast<uint32_t>(T);
+        verify_tokens.assign(tokens.begin(), tokens.end());
+        verify_old_history = std::move(old_hist);
+        verify_hidden = std::move(hid);
+        return true;
+    }
+
+    // Byte range [from, to) of b (clamped no-op when empty or out of range).
+    static void zero_range(const MetalBuffer& b, uint64_t from, uint64_t to) {
+        if (b.valid() && to > from && to <= b.bytes()) {
+            std::memset(static_cast<uint8_t*>(b.data()) + from, 0, static_cast<size_t>(to - from));
+        }
+    }
+
+    struct SmallMmGuard {
+        MetalContext& c;
+        bool prev;
+        SmallMmGuard(MetalContext& ctx_, bool on) : c(ctx_), prev(ctx_.prefer_small_mm()) {
+            c.set_prefer_small_mm(on);
+        }
+        ~SmallMmGuard() { c.set_prefer_small_mm(prev); }
+    };
+
+    bool commit_verify(uint32_t a, std::string* err) {
+        if (!is_loaded) {
+            set_err(err, "engine: not loaded");
+            return false;
+        }
+        if (!verify_pending) {
+            set_err(err, "engine: commit_verify without a pending forward_verify");
+            return false;
+        }
+        if (a >= verify_T) {
+            set_err(err, "engine: accept_draft " + std::to_string(a) + " is outside [0, " + std::to_string(verify_T - 1) +
+                             "] (the verify stays pending)");
+            return false;
+        }
+        const uint32_t T = verify_T, old = verify_old_n_past, nn = old + a + 1, end = old + T;
+        if (a + 1 < T) {
+            // Zero replay: every recurrent state from snapshot step a, every
+            // QSA cache truncated to nn tokens.
+            for (Layer& L : layers) {
+                if (L.recurrent) {
+                    const uint64_t sb = L.gdn_state.ssm().bytes();
+                    std::memcpy(L.gdn_state.ssm().data(), static_cast<const uint8_t*>(L.snap_ssm.data()) + a * sb,
+                                static_cast<size_t>(sb));
+                    const uint64_t cb = static_cast<uint64_t>(L.gdn.conv_kernel - 1) * L.gdn.conv_dim() * kF;
+                    if (cb) {
+                        std::memcpy(L.gdn_state.conv().data(),
+                                    static_cast<const uint8_t*>(L.snap_conv.data()) + a * cb, static_cast<size_t>(cb));
+                    }
+                } else {
+                    const bool compact = L.qsa.kv_type != mtl::KvCacheType::F32;
+                    const uint64_t row = mtl::qsa_kv_row_bytes(L.qsa.kv_type, L.qsa.n_kv, L.qsa.head_dim);
+                    zero_range(L.qsa_cache.k(), nn * row, end * row);
+                    zero_range(L.qsa_cache.v(), nn * row, end * row);
+                    if (L.qsa.indexer()) {
+                        const uint64_t I = L.qsa.idx_dim, R = L.qsa.ratio, pe = compact ? 2 : kF;
+                        zero_range(L.qsa_cache.idx_pool(), (nn / R) * I * pe, (end / R) * I * pe);
+                        // idx_chunk row r is position (old / R) * R + r.
+                        const uint64_t keep = nn % R, first = (nn / R) * R - (old / R) * R;
+                        if (keep) {
+                            std::memcpy(L.qsa_cache.idx_tail().data(),
+                                        static_cast<const float*>(L.snap_idx.data()) + first * I,
+                                        static_cast<size_t>(keep * I * kF));
+                        }
+                        zero_range(L.qsa_cache.idx_tail(), keep * I * kF, R * I * kF);
+                    }
+                }
+                if (L.ple_slot >= 0) {
+                    const uint64_t pb = static_cast<uint64_t>(L.ple_state.hist_len()) * L.ple_state.channels() * kF;
+                    if (pb) {
+                        std::memcpy(L.ple_state.buffer().data(), static_cast<const uint8_t*>(L.snap_ple.data()) + a * pb,
+                                    static_cast<size_t>(pb));
+                    }
+                }
+            }
+            n_past = nn;
+            history = verify_old_history;
+            const size_t keep_h = hp.ple_ngram_size > 1 ? hp.ple_ngram_size - 1 : 0;
+            history.insert(history.end(), verify_tokens.begin(), verify_tokens.begin() + a + 1);
+            if (history.size() > keep_h) {
+                history.erase(history.begin(), history.end() - static_cast<std::ptrdiff_t>(keep_h));
+            }
+        }
+        if (mtp_loaded) {
+            const size_t C = static_cast<size_t>(hp.n_embd) * hp.hc_count;
+            std::vector<float> hid(verify_hidden.begin(),
+                                   verify_hidden.begin() + static_cast<std::ptrdiff_t>((a + 1) * C));
+            mtp_append(verify_tokens.data(), a + 1, hid);
+        }
+        clear_verify();
+        return true;
+    }
+
+    // ---- MTP ---------------------------------------------------------------
+    bool mtp_fail(std::string* err) {
+        mtp_ok = false;
+        mtp_err = err && !err->empty() ? *err : std::string("MTP failure");
+        mtp_pend_h.clear();
+        mtp_pend_tok.clear();
+        mtp_prev_hidden.clear();
+        return false;
+    }
+
+    // Base hidden states of `T` newly committed tokens: queue them and sync
+    // eagerly (an MTP failure only disables MTP).
+    void mtp_append(const int32_t* toks, uint32_t T, const std::vector<float>& hid) {
+        if (!mtp_ok) return;
+        mtp_pend_tok.insert(mtp_pend_tok.end(), toks, toks + T);
+        mtp_pend_h.insert(mtp_pend_h.end(), hid.begin(), hid.end());
+        std::string e;
+        mtp_sync(&e);
+    }
+
+    // Tentative draft rows [mtp_n, mtp_cursor) back to the committed state:
+    // K / V rows and pooled blocks zeroed, the tail ring rebuilt from the
+    // idx_chunk the first draft step captured.
+    void mtp_rollback() {
+        if (mtp_cursor <= mtp_n) {
+            mtp_cursor = mtp_n;
+            return;
+        }
+        const Layer& L = mtp;
+        const bool compact = L.qsa.kv_type != mtl::KvCacheType::F32;
+        const uint64_t row = mtl::qsa_kv_row_bytes(L.qsa.kv_type, L.qsa.n_kv, L.qsa.head_dim);
+        zero_range(L.qsa_cache.k(), static_cast<uint64_t>(mtp_n) * row, static_cast<uint64_t>(mtp_cursor) * row);
+        zero_range(L.qsa_cache.v(), static_cast<uint64_t>(mtp_n) * row, static_cast<uint64_t>(mtp_cursor) * row);
+        if (L.qsa.indexer()) {
+            const uint64_t I = L.qsa.idx_dim, R = L.qsa.ratio, pe = compact ? 2 : kF;
+            zero_range(L.qsa_cache.idx_pool(), (mtp_n / R) * I * pe, (mtp_cursor / R) * I * pe);
+            const uint64_t keep = mtp_n % R;
+            if (keep) {
+                std::memcpy(L.qsa_cache.idx_tail().data(), L.snap_idx.data(), static_cast<size_t>(keep * I * kF));
+            }
+            zero_range(L.qsa_cache.idx_tail(), keep * I * kF, R * I * kF);
+        }
+        mtp_cursor = mtp_n;
+    }
+
+    // Rows j in [mtp_n, n_past - 1) from the pairs (h_j, t_{j+1}).
+    bool mtp_sync(std::string* err) {
+        if (!mtp_loaded) {
+            set_err(err, "engine: no MTP block loaded (enable_mtp / --spec-mtp)");
+            return false;
+        }
+        if (!mtp_ok) {
+            set_err(err, "engine: MTP disabled after an earlier failure (" + mtp_err + "); call reset_state()");
+            return false;
+        }
+        mtp_rollback();
+        const size_t C = static_cast<size_t>(hp.n_embd) * hp.hc_count;
+        const size_t pairs = mtp_pend_tok.empty() ? 0 : mtp_pend_tok.size() - 1;
+        size_t done = 0;
+        while (done < pairs) {
+            const uint32_t c = static_cast<uint32_t>(std::min<size_t>(pairs - done, hid_cap));
+            if (!mtp_run(mtp_pend_h.data() + done * C, mtp_pend_tok.data() + done + 1, c, mtp_n, nullptr, nullptr,
+                         false, err)) {
+                return mtp_fail(err);
+            }
+            mtp_n += c;
+            mtp_cursor = mtp_n;
+            done += c;
+        }
+        if (done) {
+            mtp_pend_tok.erase(mtp_pend_tok.begin(), mtp_pend_tok.begin() + static_cast<std::ptrdiff_t>(done));
+            mtp_pend_h.erase(mtp_pend_h.begin(), mtp_pend_h.begin() + static_cast<std::ptrdiff_t>(done * C));
+        }
+        return true;
+    }
+
+    // FFN of the MTP block (MoE or dense SwiGLU), x [n_embd, T] -> out.
+    bool mtp_ffn(const Layer& L, MetalBinding x, uint32_t T, MetalBinding out, std::string* err) {
+        const uint32_t n = hp.n_embd;
+        if (L.moe) return mtl::moe_ffn_forward(ctx, L.moe_d, L.moe_w(), x, T, out, err);
+        MetalBinding g, u;
+        const uint64_t fb = static_cast<uint64_t>(L.n_ff_dense) * T * kF;
+        if (fb / kF > std::numeric_limits<uint32_t>::max() || !ctx.alloc_arena_scratch(fb, &g, err) ||
+            !ctx.alloc_arena_scratch(fb, &u, err)) {
+            return false;
+        }
+        const uint32_t nf = static_cast<uint32_t>(fb / kF);
+        return mtl::mul_mat(ctx, L.ffn_gate.type, L.ffn_gate.buf, n, L.n_ff_dense, x, T, g, err) &&
+               mtl::mul_mat(ctx, L.ffn_up.type, L.ffn_up.buf, n, L.n_ff_dense, x, T, u, err) &&
+               mtl::swiglu_mul(ctx, g, u, nf, g, err) &&
+               mtl::mul_mat(ctx, L.ffn_down.type, L.ffn_down.buf, L.n_ff_dense, n, g, T, out, err);
+    }
+
+    // The MTP block over T pairs at MTP rows pos0 .. pos0 + T - 1:
+    // hid [T, hc * n_embd] base (or chained) hidden states, toks [T] the
+    // token following each. Optional outputs for the last pair: logits
+    // (n_vocab) and its post-block 4-stream state. snap_tail captures the
+    // MTP idx_chunk (first draft step only). One command buffer.
+    bool mtp_run(const float* hid, const int32_t* toks, uint32_t T, uint32_t pos0, std::vector<float>* logits_out,
+                 std::vector<float>* prev_out, bool snap_tail, std::string* err) {
+        const uint32_t n = hp.n_embd, hc = hp.hc_count;
+        const uint64_t C = static_cast<uint64_t>(n) * hc;
+        if (T == 0 || static_cast<uint64_t>(pos0) + T > opt.max_ctx) {
+            set_err(err, "engine: MTP context overflow (" + std::to_string(pos0) + " + " + std::to_string(T) +
+                             " > max_ctx " + std::to_string(opt.max_ctx) + ")");
+            return false;
+        }
+        const SmallMmGuard small_mm_guard(ctx, T >= 2 && T <= 17);
+        if (!ctx.begin_batch(err)) return false;
+        const bool ok = [&]() -> bool {
+            const MetalBuffer *ids = nullptr, *hb = nullptr;
+            if (!ctx.alloc_scratch(static_cast<uint64_t>(T) * 4, &ids, err, false) ||
+                !ctx.alloc_scratch(static_cast<uint64_t>(T) * C * kF, &hb, err, false)) {
+                return false;
+            }
+            std::memcpy(ids->data(), toks, static_cast<size_t>(T) * 4);
+            std::memcpy(hb->data(), hid, static_cast<size_t>(T * C) * kF);
+            if (T > arena_tokens) {
+                const uint64_t need = arena_bytes(T);
+                if (need == 0) {
+                    set_err(err, "engine: MTP scratch arena size overflow");
+                    return false;
+                }
+                if (need > ctx.scratch_arena_bytes() && !ctx.use_batch_arena(need, err)) return false;
+            }
+            MetalBinding res, mixed, inj, blk_out, e, hn, cat;
+            if (!ctx.alloc_arena_scratch(C * T * kF, &res, err) ||
+                !ctx.alloc_arena_scratch(static_cast<uint64_t>(n) * T * kF, &mixed, err) ||
+                !ctx.alloc_arena_scratch(static_cast<uint64_t>(hc) * T * kF, &inj, err) ||
+                !ctx.alloc_arena_scratch(static_cast<uint64_t>(n) * T * kF, &blk_out, err) ||
+                !ctx.alloc_arena_scratch(static_cast<uint64_t>(n) * T * kF, &e, err) ||
+                !ctx.alloc_arena_scratch(C * T * kF, &hn, err) || !ctx.alloc_arena_scratch(2 * C * T * kF, &cat, err)) {
+                return false;
+            }
+            // e = enorm(token_embd[t_{j+1}]); hn = hnorm(h_j) per stream;
+            // res = eh_proj @ [e | hn_s] for every stream s.
+            if (!(mtl::get_rows(ctx, tok_embd.type, tok_embd.buf, n, n_vocab, *ids, T, 1, e, err) &&
+                  mtl::rms_norm(ctx, e, mtp_enorm.bind(), mtp_enorm.len, n, T, hp.rms_eps, e, err) &&
+                  mtl::hc_grouped_rms_norm(ctx, MetalBinding(*hb), mtp_hnorm.bind(), mtp_hnorm.len, n, hc, T,
+                                           hp.rms_eps, hn, err) &&
+                  mtl::mtp_eh_concat(ctx, e, hn, n, hc, T, cat, err) &&
+                  mtl::mul_mat(ctx, mtp_eh.type, mtp_eh.buf, 2 * n, n, cat, T * hc, res, err))) {
+                return false;
+            }
+            const uint64_t mark = ctx.arena_mark();
+            Layer& L = mtp;
+            const MetalBinding idx_snap = snap_tail && L.snap_idx.valid() ? MetalBinding(L.snap_idx) : MetalBinding();
+            if (!(mtl::hc_mix(ctx, hc_dims, L.hc_attn.view(), res, T, mixed, inj, err) &&
+                  mtl::qsa_forward(ctx, L.qsa, L.qsa_w(), mixed, T, pos0, &L.qsa_cache, blk_out, err, MetalBinding(),
+                                   idx_snap) &&
+                  mtl::hc_post_combine(ctx, res, blk_out, inj, n, hc, T, res, err) &&
+                  mtl::hc_mix(ctx, hc_dims, L.hc_ffn.view(), res, T, mixed, inj, err) &&
+                  mtp_ffn(L, mixed, T, blk_out, err) &&
+                  mtl::hc_post_combine(ctx, res, blk_out, inj, n, hc, T, res, err))) {
+                return false;
+            }
+            ctx.arena_rewind(mark);
+            const MetalBinding last = res.at(static_cast<uint64_t>(T - 1) * C * kF);
+            if (prev_out && !mtl::slice_cols(ctx, last, static_cast<uint32_t>(C), 0, static_cast<uint32_t>(C), 1,
+                                             MetalBinding(hid_gpu), static_cast<uint32_t>(C), 0, err)) {
+                return false;
+            }
+            if (logits_out) {
+                const Mat& out_w = tied ? tok_embd : output;
+                if (!(mtl::hc_mix(ctx, hc_dims, mtp_head.view(), last, 1, mixed, MetalBinding(), err) &&
+                      mtl::mul_mat(ctx, out_w.type, out_w.buf, n, n_vocab, mixed, 1, lbuf, err))) {
+                    return false;
+                }
+            }
+            return true;
+        }();
+        if (!ok) {
+            if (ctx.in_batch()) ctx.abort_batch();
+            return false;
+        }
+        if (!ctx.end_batch_and_wait(err)) return false;
+        if (logits_out) {
+            const float* l = static_cast<const float*>(lbuf.data());
+            logits_out->assign(l, l + n_vocab);
+        }
+        if (prev_out) {
+            const float* h = static_cast<const float*>(hid_gpu.data());
+            prev_out->assign(h, h + C);
+        }
+        return true;
+    }
+
+    bool mtp_check(std::string* err) const {
+        if (!is_loaded) {
+            set_err(err, "engine: not loaded");
+            return false;
+        }
+        if (!mtp_loaded) {
+            set_err(err, "engine: no MTP block loaded (enable_mtp / --spec-mtp)");
+            return false;
+        }
+        if (!state_ok) {
+            set_err(err, "engine: sequence state is invalid after a partial or GPU failure; call reset_state()");
+            return false;
+        }
+        if (verify_pending) {
+            set_err(err, "engine: a speculative verify is pending; call commit_verify() or reset_state()");
+            return false;
+        }
+        if (!mtp_ok) {
+            set_err(err, "engine: MTP disabled after an earlier failure (" + mtp_err + "); call reset_state()");
+            return false;
+        }
+        return true;
+    }
+
+    bool mtp_draft_ready() const {
+        return is_loaded && mtp_loaded && mtp_ok && state_ok && !verify_pending && n_past > 0 &&
+               !mtp_pend_tok.empty() && mtp_n + mtp_pend_tok.size() == n_past;
+    }
+
+    bool mtp_draft_step(int32_t next_tok, uint32_t mtp_pos, bool use_base, std::vector<float>* logits,
+                        std::string* err) {
+        if (!mtp_check(err)) return false;
+        if (!logits) {
+            set_err(err, "engine: mtp_draft_step needs an output logits vector");
+            return false;
+        }
+        if (next_tok < 0 || static_cast<uint32_t>(next_tok) >= n_vocab) {
+            set_err(err, "engine: MTP token id " + std::to_string(next_tok) + " is outside the vocabulary (" +
+                             std::to_string(n_vocab) + ")");
+            return false;
+        }
+        const size_t C = static_cast<size_t>(hp.n_embd) * hp.hc_count;
+        std::vector<float> h;
+        if (use_base) {
+            if (!mtp_sync(err)) return false;
+            if (n_past == 0 || mtp_pend_tok.size() != 1 || mtp_n + 1 != n_past) {
+                set_err(err, "engine: MTP has no base hidden state for position n_past - 1 (forward a token first)");
+                return false;
+            }
+            if (mtp_pos != mtp_n) {
+                set_err(err, "engine: mtp_draft_step from the base hidden state needs mtp_pos == n_past - 1 (" +
+                                 std::to_string(mtp_n) + "), got " + std::to_string(mtp_pos));
+                return false;
+            }
+            h = mtp_pend_h;
+        } else {
+            if (mtp_cursor <= mtp_n || mtp_prev_hidden.size() != C) {
+                set_err(err, "engine: chained mtp_draft_step (use_base_hidden == false) without a preceding draft step");
+                return false;
+            }
+            if (mtp_pos != mtp_cursor) {
+                set_err(err, "engine: chained mtp_draft_step needs mtp_pos == previous mtp_pos + 1 (" +
+                                 std::to_string(mtp_cursor) + "), got " + std::to_string(mtp_pos));
+                return false;
+            }
+            h = mtp_prev_hidden;
+        }
+        if (static_cast<uint64_t>(mtp_pos) + 1 > opt.max_ctx) {
+            set_err(err, "engine: MTP context overflow (mtp_pos " + std::to_string(mtp_pos) + " >= max_ctx " +
+                             std::to_string(opt.max_ctx) + ")");
+            return false;
+        }
+        if (!mtp_run(h.data(), &next_tok, 1, mtp_pos, logits, &mtp_prev_hidden, use_base, err)) {
+            logits->clear();
+            return mtp_fail(err);
+        }
+        mtp_cursor = mtp_pos + 1;
+        return true;
+    }
+
+    bool mtp_sync_prefix(uint32_t committed_n_past, std::string* err) {
+        if (!mtp_check(err)) return false;
+        if (committed_n_past != n_past) {
+            set_err(err, "engine: mtp_sync_prefix(" + std::to_string(committed_n_past) + ") must name the committed n_past " +
+                             std::to_string(n_past));
+            return false;
+        }
+        return mtp_sync(err);
+    }
+
+    bool mtp_base_hidden(std::vector<float>* out) const {
+        const size_t C = static_cast<size_t>(hp.n_embd) * hp.hc_count;
+        if (!out || !mtp_loaded || mtp_pend_tok.empty() || mtp_pend_h.size() < C) return false;
+        out->assign(mtp_pend_h.end() - static_cast<std::ptrdiff_t>(C), mtp_pend_h.end());
         return true;
     }
 };
@@ -1312,5 +1977,25 @@ GGMLType Qwen4Engine::engram_type() const {
 }
 bool Qwen4Engine::external_ple() const { return impl_->is_loaded && impl_->external_ple; }
 uint64_t Qwen4Engine::engram_prefetch_overlaps() const { return impl_->prefetch_overlaps; }
+bool Qwen4Engine::forward_verify(std::span<const int32_t> tokens, std::vector<float>* all_logits, std::string* err) {
+    return impl_->forward_verify(tokens, all_logits, err);
+}
+bool Qwen4Engine::commit_verify(uint32_t accept_draft, std::string* err) {
+    return impl_->commit_verify(accept_draft, err);
+}
+bool Qwen4Engine::verify_pending() const { return impl_->verify_pending; }
+uint64_t Qwen4Engine::spec_cache_bytes() const { return impl_->spec_bytes; }
+bool Qwen4Engine::has_mtp() const { return impl_->is_loaded && impl_->mtp_loaded; }
+uint64_t Qwen4Engine::mtp_bytes() const { return impl_->mtp_gpu_bytes; }
+bool Qwen4Engine::mtp_draft_ready() const { return impl_->mtp_draft_ready(); }
+uint32_t Qwen4Engine::mtp_n_past() const { return impl_->mtp_n; }
+bool Qwen4Engine::mtp_draft_step(int32_t next_tok, uint32_t mtp_pos, bool use_base_hidden,
+                                 std::vector<float>* draft_logits, std::string* err) {
+    return impl_->mtp_draft_step(next_tok, mtp_pos, use_base_hidden, draft_logits, err);
+}
+bool Qwen4Engine::mtp_sync_prefix(uint32_t committed_n_past, std::string* err) {
+    return impl_->mtp_sync_prefix(committed_n_past, err);
+}
+bool Qwen4Engine::mtp_base_hidden(std::vector<float>* out) const { return impl_->mtp_base_hidden(out); }
 
 }  // namespace q4m

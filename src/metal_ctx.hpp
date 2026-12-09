@@ -241,6 +241,14 @@ public:
         return end_batch_and_wait(err);
     }
 
+    // Slice 10: small-batch GEMM hint for speculative verify bursts (2 <= T <= 17).
+    // When true, mul_mat routes MmSg (32x32 prefill MMA) to Mm (Slice 5 8-token
+    // Split-K GEMM), avoiding 9-threadgroup under-occupancy on wide-K narrow-out
+    // HC projections (8192 -> 260) and zero-padded 32-column MMA tiles on small T.
+    // Default false keeps Slice 9's metal_mat_kernel() policy unchanged.
+    bool prefer_small_mm() const { return prefer_small_mm_; }
+    void set_prefer_small_mm(bool v) { prefer_small_mm_ = v; }
+
     static constexpr uint64_t kArenaAlign = 256;
 
 private:
@@ -252,6 +260,7 @@ private:
     uint64_t arena_cursor_ = 0;
     uint64_t arena_fallbacks_ = 0;
     uint64_t batch_arena_uses_ = 0;
+    bool prefer_small_mm_ = false;
 };
 
 }  // namespace q4m

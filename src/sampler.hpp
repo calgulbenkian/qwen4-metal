@@ -75,6 +75,22 @@ private:
 // argmax with ties -> lowest index; -1 for empty or non-finite input.
 int32_t greedy_argmax(std::span<const float> logits);
 
+// The filtered candidate list (token id, probability) Sampler::candidates
+// returns, for explicit parameters: the single shared implementation of the
+// temperature / top_k / top_p / min_p chain (Sampler::sample draws from it).
+bool sampler_candidates(std::span<const float> logits, const SamplerParams& sp,
+                        std::vector<std::pair<int32_t, double>>* out, std::string* err = nullptr);
+
+// Slice 10 (specs/SLICE-10-SPECULATIVE.md §3.3): the same filtered,
+// renormalized distribution as a dense vector over the vocabulary
+// (probs->size() == logits.size(); 0 for every filtered-out token). Greedy
+// (temperature <= 0) yields a one-hot vector at the lowest-id argmax.
+// Shared by Sampler::sample (through sampler_candidates) and
+// spec_verify_step, so speculative filtering is exactly the sampler's.
+// Fails closed (probs cleared) on invalid params or non-finite logits.
+bool sampler_filtered_probs(std::span<const float> logits, const SamplerParams& sp, std::vector<float>* probs,
+                            std::string* err = nullptr);
+
 // Streams detokenized bytes to the caller without ever splitting a UTF-8
 // sequence: push() returns the longest complete prefix of everything
 // buffered so far; finish() returns whatever remains (a truncated sequence

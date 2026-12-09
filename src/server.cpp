@@ -47,6 +47,7 @@
 #include <vector>
 
 #include "json.hpp"
+#include "speculative.hpp"
 #include "tokenizer.hpp"
 #include "ui_html.hpp"
 
@@ -651,7 +652,18 @@ bool http_origin_allowed(std::string_view origin, uint16_t port) {
 // Server::Impl
 // ---------------------------------------------------------------------------
 struct Server::Impl {
-    explicit Impl(ServerOptions o) : opt(std::move(o)), model_name(basename_of(opt.model_path)) {}
+    explicit Impl(ServerOptions o) : opt(std::move(o)), model_name(basename_of(opt.model_path)) {
+        // Speculative decoding sizes the engine's VerifyStepCache and loads
+        // the MTP block; both stay off (0 bytes) unless requested.
+        spec.ngram = opt.spec_ngram;
+        spec.mtp = opt.spec_mtp;
+        if (spec.enabled()) {
+            opt.engine.spec_max_draft = std::max(opt.engine.spec_max_draft, std::max(spec.ngram, spec.mtp));
+            if (spec.mtp > 0) opt.engine.enable_mtp = true;
+            ng = std::make_unique<NgramDrafter>();
+            spec_rng = opt.sampling.seed ^ 0xD1B54A32D192ED03ull;
+        }
+    }
 
     ServerOptions opt;
     const std::string model_name;
@@ -707,6 +719,11 @@ struct Server::Impl {
     std::atomic<uint32_t> s_engram_type{0};  // GGMLType; meaningful only while s_loaded
     std::atomic<uint32_t> s_n_past{0};
     std::atomic<double> s_prefill_tps{0.0}, s_decode_tps{0.0};
+    // Speculative decoding (guarded by gen_mu, counters published atomically).
+    SpecConfig spec;
+    std::unique_ptr<NgramDrafter> ng;
+    uint64_t spec_rng = 0;
+    std::atomic<uint64_t> s_spec_drafted{0}, s_spec_accepted{0};
     std::atomic<int64_t> last_activity_ns{0};
     std::mutex info_mu;
     std::string device;
@@ -1260,6 +1277,13 @@ struct Server::Impl {
         v.set("lazy_load", opt.lazy_load);
         v.set("last_prefill_tps", round3(s_prefill_tps.load()));
         v.set("last_decode_tps", round3(s_decode_tps.load()));
+        // Speculative decoding counters since start (0 when disabled).
+        const uint64_t sd = s_spec_drafted.load(), sa = s_spec_accepted.load();
+        v.set("spec_ngram", spec.ngram);
+        v.set("spec_mtp", spec.mtp);
+        v.set("spec_drafted", sd);
+        v.set("spec_accepted", sa);
+        v.set("spec_accept_rate", sd ? round3(100.0 * static_cast<double>(sa) / static_cast<double>(sd)) : 0.0);
         v.set("bind", "127.0.0.1");
         v.set("port", static_cast<unsigned>(port.load()));
         return v;
@@ -1311,7 +1335,48 @@ struct Server::Impl {
         Utf8Stream utf8;
         bool gone = false;
         const auto t1 = Clock::now();
-        for (uint32_t i = 0; i < max_tokens; ++i) {
+        // Speculative path (identical token stream / engine state); the
+        // force_token test hook keeps the plain loop.
+        const bool spec_on = spec.enabled() && !opt.force_token;
+        if (spec_on) {
+            ng->reset();
+            ng->observe(all);
+            auto on_token = [&](int32_t id, uint32_t i, uint32_t np) -> SpecAction {
+                res->last = id;
+                if (is_stop(id)) {
+                    res->finish = "stop";
+                    return SpecAction::Stop;
+                }
+                ++res->completion_tokens;
+                std::string piece;
+                if (!tok->decode_piece(id, &piece, err)) return SpecAction::Error;
+                const std::string out = utf8.push(piece);
+                if (!out.empty() && !sink(out)) {
+                    gone = true;
+                    res->finish = "disconnected";
+                    return SpecAction::Stop;
+                }
+                if (opt.on_token_step) opt.on_token_step(i);
+                if (cancel.load() || stopping.load()) {
+                    res->finish = "cancelled";
+                    return SpecAction::Stop;
+                }
+                if (i + 1 == max_tokens || np >= eng.max_ctx()) {
+                    res->finish = "length";
+                    return SpecAction::Stop;
+                }
+                ++res->fed;
+                res->fed_ids.push_back(id);
+                res->last = -1;
+                return SpecAction::Continue;
+            };
+            SpecStats st;
+            const bool ok = spec_decode(eng, sampler, *ng, spec, &spec_rng, &logits, max_tokens, on_token, &st, err);
+            s_spec_drafted.fetch_add(st.drafted);
+            s_spec_accepted.fetch_add(st.accepted);
+            if (!ok) return false;
+        }
+        for (uint32_t i = 0; !spec_on && i < max_tokens; ++i) {
             int32_t id = sampler.sample(logits, err);
             if (id < 0) return false;
             if (opt.force_token) {

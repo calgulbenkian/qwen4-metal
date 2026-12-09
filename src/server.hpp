@@ -47,6 +47,11 @@
 //    usage.prompt_tokens_details.cached_tokens reports the reused tokens.
 //    /api/chat invalidates live_ids and turn_snap; /api/reset, /api/unload,
 //    and idle unload free all snapshots.
+//  * Speculative decoding (specs/SLICE-10-SPECULATIVE.md §3.4): with
+//    spec_ngram / spec_mtp > 0 every generation runs q4m::spec_decode (the
+//    same tokens as the plain loop; greedy is byte-identical), except when
+//    the force_token test hook is set. /health reports spec_ngram, spec_mtp,
+//    spec_drafted, spec_accepted and spec_accept_rate (counters only).
 //
 // Pure C++20 header (no Objective-C).
 #pragma once
@@ -76,6 +81,11 @@ struct ServerOptions {
     uint32_t max_tokens = 4096;
     SamplerParams sampling;
     std::string system;             // default system prompt for /api/chat
+    // Speculative decoding (0 = off, the default): N-gram draft length
+    // (0..16) and MTP draft length (0..8; needs an MTP GGUF). The engine
+    // options are raised to match (spec_max_draft, enable_mtp).
+    uint32_t spec_ngram = 0;
+    uint32_t spec_mtp = 0;
 
     // Hardening knobs.
     size_t max_body_bytes = 1u << 20;   // larger bodies get 413

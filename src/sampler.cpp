@@ -56,8 +56,8 @@ int32_t greedy_argmax(std::span<const float> logits) {
     return static_cast<int32_t>(best);
 }
 
-bool Sampler::candidates(std::span<const float> logits, std::vector<std::pair<int32_t, double>>* out,
-                         std::string* err) const {
+bool sampler_candidates(std::span<const float> logits, const SamplerParams& p_,
+                        std::vector<std::pair<int32_t, double>>* out, std::string* err) {
     out->clear();
     if (!p_.valid(err)) return false;
     if (logits.empty() || logits.size() > static_cast<size_t>(INT32_MAX)) {
@@ -123,6 +123,25 @@ bool Sampler::candidates(std::span<const float> logits, std::vector<std::pair<in
     for (size_t i = 0; i < keep; ++i) mass += p[i];
     out->reserve(keep);
     for (size_t i = 0; i < keep; ++i) out->emplace_back(ids[i], p[i] / mass);
+    return true;
+}
+
+bool Sampler::candidates(std::span<const float> logits, std::vector<std::pair<int32_t, double>>* out,
+                         std::string* err) const {
+    return sampler_candidates(logits, p_, out, err);
+}
+
+bool sampler_filtered_probs(std::span<const float> logits, const SamplerParams& sp, std::vector<float>* probs,
+                            std::string* err) {
+    if (!probs) {
+        set_err(err, "sampler: sampler_filtered_probs needs an output vector");
+        return false;
+    }
+    probs->clear();
+    std::vector<std::pair<int32_t, double>> c;
+    if (!sampler_candidates(logits, sp, &c, err)) return false;
+    probs->assign(logits.size(), 0.0f);
+    for (const auto& [id, pr] : c) (*probs)[static_cast<size_t>(id)] = static_cast<float>(pr);
     return true;
 }
 

@@ -117,8 +117,11 @@ bool mul_mat(MetalContext& ctx, GGMLType wtype, MetalBinding W, uint32_t in_dim,
     p.k = 1;
     p.split = metal_mat_split(in_dim);
     const MetalGrid tg{kMetalMatSimdGroups * kMetalSimdWidth, 1, 1};
-    // Kernel choice: (type, in_dim, T == 1) only (metal_shaders.hpp).
-    switch (metal_mat_kernel(wtype, in_dim, T == 1)) {
+    // Kernel choice: (type, in_dim, T == 1) only (metal_shaders.hpp), with
+    // Slice 10's opt-in small-batch hint routing MmSg -> Mm for T <= 17 bursts.
+    MetalMatKernel mk = metal_mat_kernel(wtype, in_dim, T == 1);
+    if (mk == MetalMatKernel::MmSg && ctx.prefer_small_mm()) mk = MetalMatKernel::Mm;
+    switch (mk) {
         case MetalMatKernel::MvK256:
             return ctx.encode(std::string("mul_mv_k256_") + sfx, {W, x, y}, &p, sizeof(p),
                               MetalGrid{ceil_div(out_dim, kMetalMatSimdGroups * kMetalK256Rows), 1, 1}, tg, err);
@@ -512,7 +515,8 @@ float PleMetalState::at(uint32_t lag, uint32_t ch) const {
 }
 
 bool ple_metal_forward(MetalContext& ctx, const PleDims& dims, const PleMetalWeights& w, MetalBinding hidden,
-                       MetalBinding emb, uint32_t T, PleMetalState* state, MetalBinding hidden_out, std::string* err) {
+                       MetalBinding emb, uint32_t T, PleMetalState* state, MetalBinding hidden_out, std::string* err,
+                       MetalBinding snap) {
     const uint32_t n = dims.n_embd, S = dims.n_streams, E = dims.emb_dim, K = dims.conv_kernel;
     if (n == 0 || S == 0 || E == 0 || K == 0 || dims.dilation == 0 || !(dims.eps > 0.0f) || T == 0) {
         return fail(ctx, err, "ple_metal_forward: invalid dims");
@@ -540,6 +544,14 @@ bool ple_metal_forward(MetalContext& ctx, const PleDims& dims, const PleMetalWei
         !need(ctx, err, hidden_out, ct_b, "ple_metal_forward", "hidden_out") ||
         !need(ctx, err, w.conv, conv_b, "ple_metal_forward", "conv")) {
         return false;
+    }
+    const bool take_snap = snap.buf != nullptr && T >= 2 && state->hist_len() > 0;
+    if (take_snap) {
+        uint64_t sb = 0;
+        if (C64 * (T - 1) > kU32Max || !mul3(static_cast<uint64_t>(T - 1) * state->hist_len(), C64, kF, &sb)) {
+            return fail(ctx, err, "ple_metal_forward: snapshot size overflow");
+        }
+        if (!need(ctx, err, snap, sb, "ple_metal_forward", "snap")) return false;
     }
     MetalBinding key, value, kn, qn, gate, gated, normed;
     if (!scratch(ctx, err, ct_b, &key) || !scratch(ctx, err, nt_b, &value) || !scratch(ctx, err, ct_b, &kn) ||
@@ -572,6 +584,12 @@ bool ple_metal_forward(MetalContext& ctx, const PleDims& dims, const PleMetalWei
         return false;
     }
     if (p.hist == 0) return true;
+    // Slice 10: intermediate histories, read from the not-yet-rolled state.
+    if (take_snap && !ctx.encode("kernel_ple_conv_state_snap", {normed, st, snap}, &p, sizeof(p),
+                                 MetalGrid{ceil_div(static_cast<uint64_t>(C) * (T - 1), kMetalEltThreads), 1, 1},
+                                 MetalGrid{kMetalEltThreads, 1, 1}, err)) {
+        return false;
+    }
     return ctx.encode("kernel_ple_state_update", {normed, st}, &p, sizeof(p),
                       MetalGrid{ceil_div(C, kMetalEltThreads), 1, 1}, MetalGrid{kMetalEltThreads, 1, 1}, err);
 }
@@ -822,7 +840,7 @@ bool GdnState::ready_for(const GdnDims& d) const {
 }
 
 bool gdn_forward(MetalContext& ctx, const GdnDims& d, const GdnWeights& w, MetalBinding x, uint32_t T, GdnState* state,
-                 MetalBinding out, std::string* err) {
+                 MetalBinding out, std::string* err, const GdnSnap* snap) {
     const char* op = "gdn_forward";
     std::string verr;
     if (!d.valid(&verr)) return fail(ctx, err, verr);
@@ -852,6 +870,21 @@ bool gdn_forward(MetalContext& ctx, const GdnDims& d, const GdnWeights& w, Metal
     } else if (!mat_need(ctx, err, w.beta, d.n_embd, H, op, "beta") ||
                !mat_need(ctx, err, w.alpha, d.n_embd, H, op, "alpha")) {
         return false;
+    }
+    // Slice 10 per-step snapshots (T >= 2 only: a single token has no
+    // intermediate state).
+    const bool take_snap = snap != nullptr && T >= 2;
+    const uint64_t ssm_elems = static_cast<uint64_t>(H) * d.head_v_dim * d.head_k_dim;
+    if (take_snap) {
+        uint64_t ssm_b = 0, conv_b = 0;
+        if (static_cast<uint64_t>(C) * (T - 1) > kU32Max || !mul3(ssm_elems, T - 1, kF, &ssm_b) ||
+            !mul3(static_cast<uint64_t>(K - 1) * C, T - 1, kF, &conv_b)) {
+            return fail(ctx, err, "gdn_forward: snapshot size overflow");
+        }
+        if (!need(ctx, err, snap->ssm, ssm_b, op, "snap.ssm") ||
+            (K > 1 && !need(ctx, err, snap->conv, conv_b, op, "snap.conv"))) {
+            return false;
+        }
     }
     MetalBinding proj, z, ba, ar, beta, g, conv_out, o;
     if (!scratch(ctx, err, merged_qkv ? proj_b : c_b, &proj) || !scratch(ctx, err, vd_b, &z) ||
@@ -904,6 +937,13 @@ bool gdn_forward(MetalContext& ctx, const GdnDims& d, const GdnWeights& w, Metal
                     MetalGrid{ceil_div(c_b / kF, kMetalEltThreads), 1, 1}, MetalGrid{kMetalEltThreads, 1, 1}, err)) {
         return false;
     }
+    // Slice 10: intermediate conv histories, read from the not-yet-rolled state.
+    if (take_snap && cp.hist > 0 &&
+        !ctx.encode("kernel_ssm_conv_state_snap", {proj, cst, snap->conv}, &cp, sizeof(cp),
+                    MetalGrid{ceil_div(static_cast<uint64_t>(C) * (T - 1), kMetalEltThreads), 1, 1},
+                    MetalGrid{kMetalEltThreads, 1, 1}, err)) {
+        return false;
+    }
     if (cp.hist > 0 && !ctx.encode("kernel_ssm_conv_state_update", {proj, cst}, &cp, sizeof(cp),
                                    MetalGrid{ceil_div(C, kMetalEltThreads), 1, 1}, MetalGrid{kMetalEltThreads, 1, 1},
                                    err)) {
@@ -926,9 +966,21 @@ bool gdn_forward(MetalContext& ctx, const GdnDims& d, const GdnWeights& w, Metal
     rp.v_off = 2 * KD;
     rp.scale = static_cast<float>(1.0 / std::sqrt(static_cast<double>(d.head_k_dim)));
     const MetalBinding sst(state->ssm());
-    if (!ctx.encode("kernel_gdn_recurrence", {conv_out, beta, g, sst, o}, &rp, sizeof(rp),
-                    MetalGrid{ceil_div(static_cast<uint64_t>(H) * d.head_v_dim, kMetalGdnRowsPerTG), 1, 1},
-                    MetalGrid{kMetalGdnRowsPerTG * kMetalSimdWidth, 1, 1}, err)) {
+    const MetalGrid rgrid{ceil_div(static_cast<uint64_t>(H) * d.head_v_dim, kMetalGdnRowsPerTG), 1, 1};
+    const MetalGrid rtg{kMetalGdnRowsPerTG * kMetalSimdWidth, 1, 1};
+    if (take_snap) {
+        // kernel_gdn_recurrence_snap binds its parameter block as buffer 5
+        // (snap_ssm is buffer 6): a batch-scoped buffer written now, never
+        // an arena slot (a rewound arena slot would be overwritten by a
+        // later layer's CPU write before this dispatch runs).
+        const MetalBuffer* pb = nullptr;
+        if (!batch_scratch(ctx, err, sizeof(rp), &pb)) return false;
+        std::memcpy(pb->data(), &rp, sizeof(rp));
+        if (!ctx.encode("kernel_gdn_recurrence_snap", {conv_out, beta, g, sst, o, MetalBinding(*pb), snap->ssm},
+                        nullptr, 0, rgrid, rtg, err)) {
+            return false;
+        }
+    } else if (!ctx.encode("kernel_gdn_recurrence", {conv_out, beta, g, sst, o}, &rp, sizeof(rp), rgrid, rtg, err)) {
         return false;
     }
     const uint32_t vdT = static_cast<uint32_t>(vd_b / kF);
@@ -1137,7 +1189,8 @@ bool qsa_attend(MetalContext& ctx, const QsaAttnJob& j, MetalBinding q, MetalBin
 }
 
 bool qsa_forward(MetalContext& ctx, const QsaDims& d, const QsaWeights& w, MetalBinding x, uint32_t T, uint32_t pos0,
-                 QsaCache* cache, MetalBinding out, std::string* err, MetalBinding out_mask) {
+                 QsaCache* cache, MetalBinding out, std::string* err, MetalBinding out_mask,
+                 MetalBinding snap_idx_chunk) {
     const char* op = "qsa_forward";
     std::string verr;
     if (!d.valid(&verr)) return fail(ctx, err, verr);
@@ -1249,6 +1302,12 @@ bool qsa_forward(MetalContext& ctx, const QsaDims& d, const QsaWeights& w, Metal
                      err)) {
             return false;
         }
+        // Slice 10: keep [tail | T new raw keys] for verify rollback.
+        if (snap_idx_chunk.buf &&
+            (!need(ctx, err, snap_idx_chunk, chunk_b, op, "snap_idx_chunk") ||
+             !slice_cols(ctx, idx_chunk, I, 0, I, tail + T, snap_idx_chunk, I, 0, err))) {
+            return false;
+        }
         // Pool every block completed by this chunk: mean of R raw keys ->
         // index_k_norm -> RoPE at the block's first position.
         if (b_hi > b_lo) {
@@ -1318,6 +1377,27 @@ bool qsa_forward(MetalContext& ctx, const QsaDims& d, const QsaWeights& w, Metal
     aj.gate_off = qoff + hd;
     return qsa_attend(ctx, aj, q, MetalBinding(cache->k()), MetalBinding(cache->v()), mask, qsrc, att, err) &&
            mul_mat(ctx, w.o.type, w.o.w, QH, d.n_embd, att, T, out, err);
+}
+
+bool mtp_eh_concat(MetalContext& ctx, MetalBinding e, MetalBinding h, uint32_t n_embd, uint32_t hc, uint32_t T,
+                   MetalBinding out, std::string* err) {
+    const char* op = "mtp_eh_concat";
+    if (n_embd == 0 || hc == 0 || T == 0) return fail(ctx, err, "mtp_eh_concat: invalid dims");
+    uint64_t rows = 0, total = 0, e_b = 0, h_b = 0, o_b = 0;
+    if (!checked_mul_u64(static_cast<uint64_t>(hc), T, &rows) || !checked_mul_u64(rows, 2ull * n_embd, &total) ||
+        total > kU32Max) {
+        return fail(ctx, err, "mtp_eh_concat: dims too large");
+    }
+    if (!f32_bytes(ctx, err, n_embd, T, op, &e_b) || !f32_bytes(ctx, err, n_embd, rows, op, &h_b) ||
+        !f32_bytes(ctx, err, 2ull * n_embd, rows, op, &o_b)) {
+        return false;
+    }
+    if (!need(ctx, err, e, e_b, op, "e") || !need(ctx, err, h, h_b, op, "h") || !need(ctx, err, out, o_b, op, "out")) {
+        return false;
+    }
+    const MetalHcParams p{n_embd, hc, T, 1.0f / static_cast<float>(hc)};
+    return ctx.encode("kernel_mtp_eh_concat", {e, h, out}, &p, sizeof(p),
+                      MetalGrid{ceil_div(total, kMetalEltThreads), 1, 1}, MetalGrid{kMetalEltThreads, 1, 1}, err);
 }
 
 }  // namespace q4m::mtl
