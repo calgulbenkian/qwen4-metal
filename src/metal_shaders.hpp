@@ -59,6 +59,8 @@ inline constexpr uint32_t kMetalRouterMaxK = 64;
 inline constexpr uint32_t kMetalGdnRowsPerTG = 4;     // (head, value-row) SIMD-groups per recurrence threadgroup
 inline constexpr uint32_t kMetalGdnMaxKeyDim = 256;   // head_k_dim <= 32 lanes * 8 registers
 inline constexpr uint32_t kMetalAttnMaxHeadDim = 512; // head_dim <= 32 lanes * 16 registers
+inline constexpr uint32_t kMetalQsaSimdGroups = 8;    // FlashDecoding SIMD-groups per kernel_qsa_attn (head, t) threadgroup
+static_assert(kMetalQsaSimdGroups * kMetalSimdWidth == 256, "kernel_qsa_attn merges one dim per thread over 256-dim tiles");
 inline constexpr uint32_t kMetalHeadMaxDim = 1024;    // head_norm_rope threadgroup row
 inline constexpr uint32_t kMetalHeadThreads = 128;    // head_norm_rope threadgroup size
 

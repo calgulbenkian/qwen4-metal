@@ -1446,7 +1446,45 @@ kernel void kernel_index_select(device const float* scores [[buffer(0)]],
 // sigmoid(gate). Query t (position pos0 + t) visits cells c <= pos; with the
 // indexer active, a cell in a complete block (c < n_pool * ratio) is kept
 // only when its block is selected; the incomplete tail is always kept.
-// One SIMD-group per (head, t).
+//
+// FlashDecoding: QSA_NSG SIMD-groups per (head, t) threadgroup. SIMD-group s
+// visits c = s, s + QSA_NSG, ... <= pos (a partition that depends only on c
+// and pos, never on pos0 or n_tok, so a query gives identical bits in a
+// prefill chunk and a decode step) with its own online softmax (mx, l, acc).
+// The partials merge in threadgroup memory in fixed s = 0..QSA_NSG-1 order.
+// A SIMD-group that visited no cell (pos < QSA_NSG - 1, or all of its cells
+// masked out) keeps l == 0 and is skipped, so -inf - -inf never forms; a NaN
+// l (a NaN score or value) is not skipped, so NaN still propagates.
+// head_dim == 256: each lane owns dims [4 lane, 4 lane + 4) and
+// [128 + 4 lane, 128 + 4 lane + 4) in registers. Otherwise lane owns dims
+// lane + 32 m (m < ATT_PER), merged in passes of QSA_TILE dims.
+#define QSA_NSG 8
+#define QSA_TILE 256
+
+// Merge weights w[s] = exp(mx_s - M) (0 for an empty partial), M = max over
+// non-empty partials; returns L = sum_s w[s] * l_s, all in fixed s order.
+inline float qsa_merge_weights(threadgroup const float* sm_mx, threadgroup const float* sm_l, thread float* w) {
+    float M = -INFINITY;
+    for (uint s = 0; s < QSA_NSG; ++s) {
+        if (sm_l[s] != 0.0f) M = max(M, sm_mx[s]);
+    }
+    float L = 0.0f;
+    for (uint s = 0; s < QSA_NSG; ++s) {
+        w[s] = sm_l[s] != 0.0f ? precise::exp(sm_mx[s] - M) : 0.0f;
+        L = fma(w[s], sm_l[s], L);
+    }
+    return L;
+}
+
+inline float qsa_dot4(float4 a, float4 b, float acc) {
+    acc = fma(a.x, b.x, acc);
+    acc = fma(a.y, b.y, acc);
+    acc = fma(a.z, b.z, acc);
+    return fma(a.w, b.w, acc);
+}
+
+inline float4 qsa_ld4(device const float* p) { return float4(*(device const packed_float4*)p); }
+
 kernel void kernel_qsa_attn(device const float* q [[buffer(0)]],
                             device const float* kc [[buffer(1)]],
                             device const float* vc [[buffer(2)]],
@@ -1455,48 +1493,108 @@ kernel void kernel_qsa_attn(device const float* q [[buffer(0)]],
                             device float* out [[buffer(5)]],
                             constant AttnParams& p [[buffer(6)]],
                             uint2 tg [[threadgroup_position_in_grid]],
+                            ushort tid [[thread_index_in_threadgroup]],
+                            ushort sgid [[simdgroup_index_in_threadgroup]],
                             ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float sm_mx[QSA_NSG], sm_l[QSA_NSG];
+    threadgroup float4 sm_acc4[QSA_NSG * QSA_TILE / 4];
+    threadgroup float* sm_acc = (threadgroup float*)sm_acc4;
     const uint h = tg.x, t = tg.y;
-    if (h >= p.n_head || t >= p.n_tok) return;
+    if (h >= p.n_head || t >= p.n_tok) return;  // uniform per threadgroup
     const uint kvh = h / (p.n_head / p.n_kv);
     const uint pos = p.pos0 + t;
     const uint n_pool = p.use_mask != 0u ? (pos + 1) / p.ratio : 0u;
     const uint tail0 = n_pool * p.ratio;
-    const uint per = (p.hd + SIMD_W - 1) / SIMD_W;
+    device const uint* mrow = mask + ulong(t) * p.nb;
+    const ulong kv_stride = ulong(p.n_kv) * p.hd;
+    device const float* kb = kc + ulong(kvh) * p.hd;
+    device const float* vb = vc + ulong(kvh) * p.hd;
     device const float* qr = q + (ulong(t) * p.n_head + h) * p.hd;
+    device const float* gr = gsrc + (ulong(t) * p.gate_stride + ulong(h) * p.gate_head_stride + p.gate_off);
+    device float* orow = out + (ulong(t) * p.n_head + h) * p.hd;
+    float mx = -INFINITY, l = 0.0f;
+    float w[QSA_NSG];
+
+    if (p.hd == QSA_TILE) {
+        const uint o0 = uint(lane) * 4u, o1 = QSA_TILE / 2 + uint(lane) * 4u;
+        const float4 q0 = qsa_ld4(qr + o0), q1 = qsa_ld4(qr + o1);
+        float4 a0 = float4(0.0f), a1 = float4(0.0f);
+        for (uint c = uint(sgid); c <= pos; c += QSA_NSG) {
+            if (c < tail0 && mrow[c / p.ratio] == 0u) continue;
+            device const float* kr = kb + ulong(c) * kv_stride;
+            const float d = qsa_dot4(q1, qsa_ld4(kr + o1), qsa_dot4(q0, qsa_ld4(kr + o0), 0.0f));
+            const float sc = simd_sum(d) * p.scale;
+            const float nm = max(mx, sc);
+            const float corr = precise::exp(mx - nm);
+            const float pe = precise::exp(sc - nm);
+            l = fma(l, corr, pe);
+            device const float* vr = vb + ulong(c) * kv_stride;
+            a0 = fma(float4(pe), qsa_ld4(vr + o0), a0 * corr);
+            a1 = fma(float4(pe), qsa_ld4(vr + o1), a1 * corr);
+            mx = nm;
+        }
+        if (lane == 0) {
+            sm_mx[sgid] = mx;
+            sm_l[sgid] = l;
+        }
+        sm_acc4[(uint(sgid) * QSA_TILE + o0) / 4] = a0;
+        sm_acc4[(uint(sgid) * QSA_TILE + o1) / 4] = a1;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float L = qsa_merge_weights(sm_mx, sm_l, w);
+        float num = 0.0f;
+        for (uint s = 0; s < QSA_NSG; ++s) num = fma(w[s], sm_acc[s * QSA_TILE + tid], num);
+        orow[tid] = (num / L) * sigmoid_f(gr[tid]);
+        return;
+    }
+
+    const uint per = (p.hd + SIMD_W - 1) / SIMD_W;
     float qv[ATT_PER], acc[ATT_PER];
     for (uint m = 0; m < ATT_PER; ++m) {
         const uint i = lane + SIMD_W * m;
         qv[m] = (m < per && i < p.hd) ? qr[i] : 0.0f;
         acc[m] = 0.0f;
     }
-    float mx = -INFINITY, l = 0.0f;
-    for (uint c = 0; c <= pos; ++c) {
-        if (c < tail0 && mask[ulong(t) * p.nb + c / p.ratio] == 0u) continue;
-        device const float* kr = kc + (ulong(c) * p.n_kv + kvh) * p.hd;
+    for (uint c = uint(sgid); c <= pos; c += QSA_NSG) {
+        if (c < tail0 && mrow[c / p.ratio] == 0u) continue;
+        device const float* kr = kb + ulong(c) * kv_stride;
         float d = 0.0f;
         for (uint m = 0; m < ATT_PER; ++m) {
             const uint i = lane + SIMD_W * m;
-            if (m < per && i < p.hd) d += qv[m] * kr[i];
+            if (m < per && i < p.hd) d = fma(qv[m], kr[i], d);
         }
         const float sc = simd_sum(d) * p.scale;
         const float nm = max(mx, sc);
         const float corr = precise::exp(mx - nm);
         const float pe = precise::exp(sc - nm);
-        l = l * corr + pe;
-        device const float* vr = vc + (ulong(c) * p.n_kv + kvh) * p.hd;
+        l = fma(l, corr, pe);
+        device const float* vr = vb + ulong(c) * kv_stride;
         for (uint m = 0; m < ATT_PER; ++m) {
             const uint i = lane + SIMD_W * m;
-            if (m < per && i < p.hd) acc[m] = acc[m] * corr + pe * vr[i];
+            if (m < per && i < p.hd) acc[m] = fma(pe, vr[i], acc[m] * corr);
         }
         mx = nm;
     }
-    for (uint m = 0; m < ATT_PER; ++m) {
-        const uint i = lane + SIMD_W * m;
-        if (m < per && i < p.hd) {
-            const float gv = gsrc[ulong(t) * p.gate_stride + ulong(h) * p.gate_head_stride + p.gate_off + i];
-            out[(ulong(t) * p.n_head + h) * p.hd + i] = (acc[m] / l) * sigmoid_f(gv);
+    if (lane == 0) {
+        sm_mx[sgid] = mx;
+        sm_l[sgid] = l;
+    }
+    float L = 0.0f;
+    // Pass b merges dims [b * QSA_TILE, (b + 1) * QSA_TILE): register m holds
+    // dim lane + 32 m, so the pass covers m in [8 b, 8 b + 8).
+    for (uint base = 0; base < p.hd; base += QSA_TILE) {  // uniform: <= 2 passes
+        for (uint m = 0; m < ATT_PER; ++m) {
+            const uint i = lane + SIMD_W * m;
+            if (m < per && i >= base && i < base + QSA_TILE && i < p.hd) sm_acc[uint(sgid) * QSA_TILE + (i - base)] = acc[m];
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (base == 0) L = qsa_merge_weights(sm_mx, sm_l, w);
+        const uint i = base + tid;
+        if (i < p.hd) {
+            float num = 0.0f;
+            for (uint s = 0; s < QSA_NSG; ++s) num = fma(w[s], sm_acc[s * QSA_TILE + tid], num);
+            orow[i] = (num / L) * sigmoid_f(gr[i]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);  // before the next pass reuses sm_acc
     }
 }
 )MSL";

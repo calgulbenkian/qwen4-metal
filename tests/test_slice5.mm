@@ -4,7 +4,10 @@
 // weight formats (aligned + unaligned dims, non-zero offsets, partial tail
 // threadgroups, out-of-range expert -> NaN, guard bands against OOB reads /
 // writes), the persistent Metal scratch arena (alignment, mark / rewind,
-// fallback, max_gpu_bytes, release), the full synthetic 4-layer qwen4exp
+// fallback, max_gpu_bytes, release), the 8-SIMD-group FlashDecoding
+// kernel_qsa_attn (edge positions with empty SIMD-groups, sparse block
+// masks, hd 64 / 80 / 256 / 320 / 512, launch-invariant bits, NaN fail-loud)
+// and qsa_forward vs FP64 up to pos 520, the full synthetic 4-layer qwen4exp
 // model on the arena + fast kernels, calibrated host profiles, the host RAM
 // probe, and the max_tokens default / Private Chat UI controls.
 //
@@ -438,6 +441,405 @@ static void test_scratch_arena() {
 }
 
 // ===========================================================================
+// 4b. QSA FlashDecoding kernel_qsa_attn (8 SIMD-groups per (head, t))
+// ===========================================================================
+namespace {
+
+constexpr uint32_t kQsaNsg = kMetalQsaSimdGroups;
+
+// Synthetic kernel_qsa_attn inputs laid out exactly as qsa_forward binds
+// them: q [T][n_head][hd], K/V cache rows [cell][n_kv][hd], the gate read
+// from an interleaved [q | gate] source (non-tight token stride, odd float
+// offset), and the per-token block mask [T][nb].
+struct AttnCase {
+    uint32_t n_head = 0, n_kv = 0, hd = 0, pos0 = 0, T = 0;
+    uint32_t ratio = 0;  // 0: indexer off (dense causal attention)
+    uint32_t nb = 1;
+    uint32_t gate_stride = 0, gate_head_stride = 0, gate_off = 0;
+    std::vector<float> q, k, v, g;
+    std::vector<uint32_t> mask;
+
+    uint32_t cells() const { return pos0 + T; }
+    bool kept(uint32_t t, uint32_t c) const {
+        const uint32_t pos = pos0 + t;
+        if (c > pos) return false;
+        const uint32_t n_pool = ratio ? (pos + 1) / ratio : 0;
+        return !(c < n_pool * ratio && mask[static_cast<size_t>(t) * nb + c / ratio] == 0u);
+    }
+};
+
+enum class MaskMode { Random, EvenBlocks };
+
+// budget = 0: dense (every complete block selected).
+AttnCase make_attn(uint32_t n_head, uint32_t n_kv, uint32_t hd, uint32_t pos0, uint32_t T, uint32_t ratio,
+                   uint32_t budget, MaskMode mode, uint64_t seed) {
+    AttnCase a;
+    a.n_head = n_head;
+    a.n_kv = n_kv;
+    a.hd = hd;
+    a.pos0 = pos0;
+    a.T = T;
+    a.ratio = ratio;
+    Rng r(seed);
+    a.q = rand_f32(r, static_cast<size_t>(T) * n_head * hd, -1.0f, 1.0f);
+    // Larger K spread -> peaky softmax, so the per-SIMD-group maxima differ.
+    a.k = rand_f32(r, static_cast<size_t>(a.cells()) * n_kv * hd, -2.0f, 2.0f);
+    a.v = rand_f32(r, static_cast<size_t>(a.cells()) * n_kv * hd, -1.0f, 1.0f);
+    a.gate_head_stride = 2 * hd;
+    a.gate_stride = n_head * 2 * hd + 5;
+    a.gate_off = 3 + hd;
+    a.g = rand_f32(r, static_cast<size_t>(T) * a.gate_stride + a.gate_off, -2.0f, 2.0f);
+    if (ratio) {
+        a.nb = std::max<uint32_t>(1, a.cells() / ratio);
+        a.mask.assign(static_cast<size_t>(T) * a.nb, 0u);
+        for (uint32_t t = 0; t < T; ++t) {
+            const uint32_t n_pool = (pos0 + t + 1) / ratio;
+            uint32_t* m = a.mask.data() + static_cast<size_t>(t) * a.nb;
+            if (mode == MaskMode::EvenBlocks) {
+                // Ratio 4: only cells c % 8 in [0, 4) survive in complete
+                // blocks, so SIMD-groups 4..7 see only the tail (or nothing).
+                for (uint32_t b = 0; b < n_pool; ++b) m[b] = (b % 2 == 0) ? 1u : 0u;
+            } else if (budget == 0 || n_pool <= budget) {
+                for (uint32_t b = 0; b < n_pool; ++b) m[b] = 1u;
+            } else {
+                for (uint32_t j = 0; j < budget;) {
+                    const uint32_t b = r.u32(n_pool);
+                    if (!m[b]) {
+                        m[b] = 1u;
+                        ++j;
+                    }
+                }
+            }
+        }
+    }
+    return a;
+}
+
+// FP64 reference: softmax over the kept cells, times sigmoid(gate).
+std::vector<double> ref_attn(const AttnCase& a) {
+    const uint32_t hd = a.hd, grp = a.n_head / a.n_kv;
+    std::vector<double> out(static_cast<size_t>(a.T) * a.n_head * hd, 0.0);
+    const double scale = 1.0 / std::sqrt(static_cast<double>(hd));
+    for (uint32_t t = 0; t < a.T; ++t) {
+        for (uint32_t h = 0; h < a.n_head; ++h) {
+            const float* qh = a.q.data() + (static_cast<size_t>(t) * a.n_head + h) * hd;
+            const uint32_t kvh = h / grp;
+            std::vector<double> s;
+            std::vector<uint32_t> cells;
+            for (uint32_t c = 0; c <= a.pos0 + t; ++c) {
+                if (!a.kept(t, c)) continue;
+                const float* kr = a.k.data() + (static_cast<size_t>(c) * a.n_kv + kvh) * hd;
+                double d = 0;
+                for (uint32_t i = 0; i < hd; ++i) d += static_cast<double>(qh[i]) * kr[i];
+                s.push_back(d * scale);
+                cells.push_back(c);
+            }
+            const double mx = *std::max_element(s.begin(), s.end());
+            double l = 0;
+            for (double& e : s) {
+                e = std::exp(e - mx);
+                l += e;
+            }
+            const float* gr = a.g.data() + static_cast<size_t>(t) * a.gate_stride + static_cast<size_t>(h) * a.gate_head_stride +
+                              a.gate_off;
+            for (uint32_t i = 0; i < hd; ++i) {
+                double acc = 0;
+                for (size_t j = 0; j < cells.size(); ++j) {
+                    acc += s[j] * a.v[(static_cast<size_t>(cells[j]) * a.n_kv + kvh) * hd + i];
+                }
+                out[(static_cast<size_t>(t) * a.n_head + h) * hd + i] = acc / l * sigmoid_d(gr[i]);
+            }
+        }
+    }
+    return out;
+}
+
+// (t, s) pairs, pos >= QSA_NSG - 1 or not, where SIMD-group s visits no cell.
+uint32_t empty_simdgroups(const AttnCase& a) {
+    uint32_t n = 0;
+    for (uint32_t t = 0; t < a.T; ++t) {
+        for (uint32_t s = 0; s < kQsaNsg; ++s) {
+            bool any = false;
+            for (uint32_t c = s; c <= a.pos0 + t && !any; c += kQsaNsg) any = a.kept(t, c);
+            n += any ? 0u : 1u;
+        }
+    }
+    return n;
+}
+
+// Runs kernel_qsa_attn as qsa_forward launches it: one launch over all T
+// tokens, or (per_token) T single-token launches at pos0 + t. q / K / V are
+// bound at 4-byte (not 16-byte) aligned offsets; out sits inside sentinel
+// guard bands. Returns false (with err) on an encode failure.
+bool run_attn(const AttnCase& a, bool per_token, std::vector<float>* out, bool* guards_ok, std::string* err) {
+    constexpr size_t kPre = 7, kPost = 13;
+    const size_t n_out = static_cast<size_t>(a.T) * a.n_head * a.hd;
+    std::vector<float> qpad(1, 0.0f), kpad(3, 0.0f), vpad(5, 0.0f);
+    qpad.insert(qpad.end(), a.q.begin(), a.q.end());
+    kpad.insert(kpad.end(), a.k.begin(), a.k.end());
+    vpad.insert(vpad.end(), a.v.begin(), a.v.end());
+    std::vector<uint32_t> mk = a.ratio ? a.mask : std::vector<uint32_t>(1, 0u);
+    MetalBuffer qb = up_f32(qpad), kb = up_f32(kpad), vb = up_f32(vpad), gb = up_f32(a.g),
+                mb = up_bytes(mk.data(), mk.size() * sizeof(uint32_t)),
+                ob = up_guarded(std::vector<float>(n_out, kSentinel), kPre, kPost, kSentinel);
+    const MetalBinding kbind(kb, 3 * 4ull), vbind(vb, 5 * 4ull);
+    const bool ok = g_ctx->run_batch(
+        [&] {
+            const uint32_t n_launch = per_token ? a.T : 1, tok = per_token ? 1 : a.T;
+            for (uint32_t i = 0; i < n_launch; ++i) {
+                MetalAttnParams ap{};
+                ap.n_head = a.n_head;
+                ap.n_kv = a.n_kv;
+                ap.hd = a.hd;
+                ap.n_tok = tok;
+                ap.pos0 = a.pos0 + i;
+                ap.ratio = a.ratio ? a.ratio : 1;
+                ap.nb = a.nb;
+                ap.use_mask = a.ratio ? 1u : 0u;
+                ap.gate_stride = a.gate_stride;
+                ap.gate_head_stride = a.gate_head_stride;
+                ap.gate_off = a.gate_off;
+                ap.scale = static_cast<float>(1.0 / std::sqrt(static_cast<double>(a.hd)));
+                const uint64_t qo = 4ull * (1 + static_cast<uint64_t>(i) * a.n_head * a.hd);
+                const uint64_t mo = a.ratio ? 4ull * i * a.nb : 0;
+                const uint64_t go = 4ull * i * a.gate_stride;
+                const uint64_t oo = 4ull * (kPre + static_cast<uint64_t>(i) * a.n_head * a.hd);
+                if (!g_ctx->encode("kernel_qsa_attn",
+                                   {MetalBinding(qb, qo), kbind, vbind, MetalBinding(mb, mo), MetalBinding(gb, go),
+                                    MetalBinding(ob, oo)},
+                                   &ap, sizeof(ap), MetalGrid{a.n_head, tok, 1},
+                                   MetalGrid{kMetalQsaSimdGroups * kMetalSimdWidth, 1, 1}, err)) {
+                    return false;
+                }
+            }
+            return true;
+        },
+        err);
+    if (!ok) return false;
+    const auto all = rd_f32(ob, kPre + n_out + kPost);
+    *guards_ok = sentinels_intact(all, kPre, n_out);
+    out->assign(all.begin() + kPre, all.begin() + static_cast<ptrdiff_t>(kPre + n_out));
+    return true;
+}
+
+double g_worst_attn = 0.0, g_worst_qsa = 0.0;
+
+// GPU (single launch + per-token launches) vs FP64; per-token == single
+// launch bit-for-bit. Returns the number of empty (t, SIMD-group) pairs.
+uint32_t attn_case(const AttnCase& a, const std::string& label) {
+    std::string err;
+    std::vector<float> one, steps;
+    bool g1 = false, g2 = false;
+    CHECK_MSG(run_attn(a, false, &one, &g1, &err), label + ": " + err);
+    CHECK_MSG(run_attn(a, true, &steps, &g2, &err), label + ": " + err);
+    CHECK_MSG(g1 && g2, label + ": write outside out");
+    const auto want = ref_attn(a);
+    const double e = max_abs_err(one, want);
+    g_worst_attn = std::max(g_worst_attn, e);
+    CHECK_MSG(e <= 1e-4, label + " vs FP64 " + errs(e));
+    CHECK_MSG(one.size() == steps.size() && std::memcmp(one.data(), steps.data(), one.size() * sizeof(float)) == 0,
+              label + ": per-token launches differ from one launch (partition must depend only on c and pos)");
+    return empty_simdgroups(a);
+}
+
+}  // namespace
+
+static void test_qsa_flash_kernel() {
+    // The MSL partition width is the host launch width.
+    CHECK(contains(metal_shader_source(), "#define QSA_NSG " + std::to_string(kMetalQsaSimdGroups) + "\n"));
+    CHECK(kMetalQsaSimdGroups * kMetalSimdWidth == 256);
+    const auto& fw = metal_forward_kernel_names();
+    CHECK(std::count(fw.begin(), fw.end(), std::string("kernel_qsa_attn")) == 1);
+
+    // hd = 64 (generic path), pos 0..63 in one launch: pos 0, 1, 3 < 7
+    // leave SIMD-groups empty, 7 / 8 are the first full rounds, 63 the last.
+    // pos 0..6 alone leave 7 + 6 + ... + 1 = 28 (t, SIMD-group) pairs empty.
+    const uint32_t warmup = attn_case(make_attn(4, 2, 64, 0, 64, 0, 0, MaskMode::Random, 11), "hd64 dense pos 0..63");
+    CHECK_MSG(warmup == 28, "dense pos 0..63 empty SIMD-groups: " + std::to_string(warmup));
+    attn_case(make_attn(4, 2, 64, 0, 64, 4, 2, MaskMode::Random, 12), "hd64 block-4 budget 2 pos 0..63");
+    // Even blocks only: SIMD-groups 4..7 see only the incomplete tail, so
+    // many of them are empty well past pos 7 (all four at pos 63).
+    const uint32_t even = attn_case(make_attn(4, 2, 64, 0, 64, 4, 0, MaskMode::EvenBlocks, 13), "hd64 even blocks");
+    CHECK_MSG(even > 28 + 20, "even-block mask should empty SIMD-groups: " + std::to_string(even));
+    for (uint32_t pos : {0u, 1u, 3u, 7u, 8u, 63u}) {
+        attn_case(make_attn(4, 2, 64, pos, 1, 4, 2, MaskMode::Random, 20 + pos), "hd64 block-4 pos " + std::to_string(pos));
+    }
+
+    // hd = 256 (register fast path), real head layout 16 / 2.
+    attn_case(make_attn(16, 2, 256, 0, 65, 4, 4, MaskMode::Random, 31), "hd256 block-4 budget 4 pos 0..64");
+    attn_case(make_attn(16, 2, 256, 0, 65, 4, 0, MaskMode::EvenBlocks, 32), "hd256 even blocks pos 0..64");
+    attn_case(make_attn(16, 2, 256, 520, 1, 4, 16, MaskMode::Random, 33), "hd256 block-4 budget 16 pos 520");
+    attn_case(make_attn(16, 2, 256, 520, 1, 0, 0, MaskMode::Random, 34), "hd256 dense pos 520");
+    attn_case(make_attn(16, 2, 256, 1021, 4, 0, 0, MaskMode::Random, 35), "hd256 dense pos 1021..1024");
+    attn_case(make_attn(16, 2, 256, 4093, 3, 4, 64, MaskMode::Random, 36), "hd256 block-4 budget 64 pos 4093..4095");
+
+    // Generic path: partial lanes (80), two merge passes (320, 512).
+    attn_case(make_attn(4, 1, 80, 0, 20, 4, 2, MaskMode::Random, 41), "hd80 block-4 pos 0..19");
+    attn_case(make_attn(4, 2, 320, 0, 20, 4, 2, MaskMode::Random, 42), "hd320 block-4 pos 0..19");
+    attn_case(make_attn(2, 1, 512, 0, 16, 0, 0, MaskMode::Random, 43), "hd512 dense pos 0..15");
+    attn_case(make_attn(2, 1, 512, 0, 16, 4, 1, MaskMode::Random, 44), "hd512 block-4 budget 1 pos 0..15");
+    attn_case(make_attn(2, 1, 512, 300, 2, 0, 0, MaskMode::Random, 45), "hd512 dense pos 300..301");
+    std::printf("    attention kernel: max |err| vs FP64 = %.3g\n", g_worst_attn);
+
+    // NaN fail-loud: a NaN K or V at a visited cell reaches the output (an
+    // empty SIMD-group is skipped, a NaN partial is not); a NaN in a cell
+    // the mask drops does not. Cell 3 is SIMD-group 3's first cell.
+    for (uint32_t hd : {64u, 256u}) {
+        for (int which = 0; which < 3; ++which) {  // 0: K, 1: V (dim 5), 2: K in a masked block
+            AttnCase a = make_attn(4, 2, hd, 0, 24, which == 2 ? 4 : 0, 0, MaskMode::Random, 50 + which);
+            if (which == 2) {
+                for (uint32_t t = 0; t < a.T; ++t) {
+                    if ((t + 1) / 4 >= 2) a.mask[static_cast<size_t>(t) * a.nb + 0] = 0u;  // drop block 0
+                }
+            }
+            AttnCase clean = a;
+            const size_t cell3 = static_cast<size_t>(3) * a.n_kv * hd;  // kv head 0
+            if (which == 1) {
+                a.v[cell3 + 5] = NAN;
+            } else {
+                a.k[cell3 + 7] = NAN;
+            }
+            std::vector<float> got;
+            bool guards = false;
+            std::string err;
+            if (!run_attn(a, false, &got, &guards, &err)) {
+                CHECK_MSG(false, err);
+                continue;
+            }
+            const auto want = ref_attn(clean);
+            bool pattern = guards;
+            double e = 0.0;
+            for (uint32_t t = 0; t < a.T; ++t) {
+                for (uint32_t h = 0; h < a.n_head; ++h) {
+                    for (uint32_t i = 0; i < hd; ++i) {
+                        const size_t o = (static_cast<size_t>(t) * a.n_head + h) * hd + i;
+                        const bool hit = h / (a.n_head / a.n_kv) == 0 && a.kept(t, 3) && (which != 1 || i == 5);
+                        if (std::isnan(got[o]) != hit) pattern = false;
+                        if (!hit) e = std::max(e, std::fabs(static_cast<double>(got[o]) - want[o]));
+                    }
+                }
+            }
+            const std::string L = "hd" + std::to_string(hd) + (which == 0 ? " NaN K" : which == 1 ? " NaN V" : " masked NaN K");
+            CHECK_MSG(pattern, L + ": NaN propagation pattern wrong");
+            CHECK_MSG(e <= 1e-4, L + ": finite outputs vs FP64 " + errs(e));
+        }
+    }
+}
+
+// mtl::qsa_forward end to end (projections, norm / RoPE, KV cache, Block-4
+// indexer, FlashDecoding attention, output projection) vs the independent
+// FP64 RefQsa of tests/test_slice3.mm.
+static void flash_forward_case(const mtl::QsaDims& d, uint32_t T, uint64_t seed, int shift, bool steps,
+                               const char* label) {
+    QsaFixture f;
+    f.d = d;
+    f.init(seed, GGMLType::Q4_K, GGMLType::Q8_0, shift);
+    Rng r(seed * 7 + 1);
+    const auto x = rand_f32(r, static_cast<size_t>(d.n_embd) * T, -1.0f, 1.0f);
+    RefQsa ref;
+    ref.bind(f);
+    std::vector<double> want;
+    for (uint32_t t = 0; t < T; ++t) {
+        const auto y = ref.step(to_d(x.data() + static_cast<size_t>(t) * d.n_embd, d.n_embd));
+        want.insert(want.end(), y.begin(), y.end());
+    }
+    const std::string L = std::string(label) + ": ";
+    std::printf("    %s: max |y| %.3g\n", label, max_abs(want));
+    CHECK_MSG(max_abs(want) > 0.05, L + "fixture output too small");
+
+    mtl::QsaCache cache;
+    std::string err;
+    CHECK_MSG(cache.init(*g_ctx, d, &err), err);
+    std::vector<float> y_pre, y_pd, y_chunks, y_step;
+    std::vector<std::vector<uint32_t>> masks;
+    CHECK_MSG(run_qsa(f, false, x, T, {T}, &cache, &y_pre, &err, &masks), L + err);
+    cache.reset();
+    CHECK_MSG(run_qsa(f, false, x, T, {T - 1, 1}, &cache, &y_pd, &err), L + err);
+    // Multi-token chunks only (every projection on the GEMM path), so the
+    // whole layer must reproduce the single prefill bit-for-bit.
+    std::vector<uint32_t> chunks;
+    for (uint32_t left = T, i = 0; left > 0; ++i) {
+        uint32_t c = std::min<uint32_t>(left, (i % 2 == 0) ? 9 : 4);
+        if (left - c == 1) ++c;
+        chunks.push_back(c);
+        left -= c;
+    }
+    cache.reset();
+    CHECK_MSG(run_qsa(f, false, x, T, chunks, &cache, &y_chunks, &err), L + err);
+    if (steps) {
+        cache.reset();
+        CHECK_MSG(run_qsa(f, false, x, T, std::vector<uint32_t>(T, 1), &cache, &y_step, &err), L + err);
+    }
+
+    // The reference attends the same cells the GPU indexer selected.
+    if (d.indexer()) {
+        bool same = masks.size() == T;
+        uint32_t sparse_steps = 0;
+        for (uint32_t t = 0; same && t < T; ++t) {
+            const uint32_t n_pool = (t + 1) / d.ratio;
+            for (uint32_t b = 0; b < masks[t].size(); ++b) {
+                if (masks[t][b] != (b < n_pool ? ref.sel[t][b] : 0u)) same = false;
+            }
+            sparse_steps += n_pool > d.budget() ? 1u : 0u;
+        }
+        CHECK_MSG(same, L + "GPU block-selection mask differs from the reference");
+        CHECK_MSG(sparse_steps > 0, L + "indexer never masked a block");
+    }
+    double e = max_abs_err(y_pre, want);
+    g_worst_qsa = std::max(g_worst_qsa, e);
+    CHECK_MSG(e <= 1e-4, L + "prefill vs FP64 " + errs(e));
+    e = max_abs_err(y_pd, want);
+    g_worst_qsa = std::max(g_worst_qsa, e);
+    CHECK_MSG(e <= 1e-4, L + "prefill+decode vs FP64 " + errs(e));
+    CHECK_MSG(std::memcmp(y_chunks.data(), y_pre.data(), y_pre.size() * sizeof(float)) == 0,
+              L + "chunked prefill differs from one prefill (bits)");
+    if (steps) {
+        e = max_abs_err(y_step, want);
+        g_worst_qsa = std::max(g_worst_qsa, e);
+        CHECK_MSG(e <= 1e-4, L + "decode steps vs FP64 " + errs(e));
+        // GEMM vs GEMV projections round differently (<= 1e-5, test_mv_mm_agree);
+        // the attention itself is launch-invariant (test_qsa_flash_kernel).
+        e = max_abs_err(y_pd, y_step);
+        CHECK_MSG(e <= 1e-6, L + "prefill+decode vs steps " + errs(e));
+        const size_t last = static_cast<size_t>(T - 1) * d.n_embd;
+        e = max_abs_err(std::vector<float>(y_pd.begin() + static_cast<ptrdiff_t>(last), y_pd.end()),
+                        std::vector<float>(y_step.begin() + static_cast<ptrdiff_t>(last), y_step.end()));
+        CHECK_MSG(e <= 1e-6, L + "decode token vs step " + errs(e));
+    }
+}
+
+static mtl::QsaDims flash_dims(uint32_t n_embd, uint32_t n_head, uint32_t n_kv, uint32_t hd, uint32_t rope,
+                               uint32_t max_ctx, uint32_t idx_dim, uint32_t top_k) {
+    mtl::QsaDims d;
+    d.n_embd = n_embd;
+    d.n_head = n_head;
+    d.n_kv = n_kv;
+    d.head_dim = hd;
+    d.rope_dim = rope;
+    d.rope_base = 10000000.0f;
+    d.eps = 1e-6f;
+    d.max_ctx = max_ctx;
+    d.idx_n_head = 4;
+    d.idx_dim = idx_dim;
+    d.idx_rope_dim = idx_dim / 2;
+    d.ratio = 4;
+    d.top_k = top_k;
+    return d;
+}
+
+static void test_qsa_flash_forward() {
+    // hd = 64: positions 0..63 (0, 1, 3, 7, 8, 63 included), budget 2 blocks.
+    flash_forward_case(flash_dims(256, 4, 2, 64, 32, 64, 32, 8), 64, 501, 4, true, "hd64 sparse");
+    // Real head layout (16 / 2, hd 256, rope 64): positions 0..64, budget 4.
+    flash_forward_case(flash_dims(512, 16, 2, 256, 64, 65, 128, 16), 65, 502, 5, true, "hd256 real dims");
+    // Long context: query at pos 520 over 130 complete blocks, 16 kept.
+    flash_forward_case(flash_dims(256, 16, 2, 256, 64, 521, 128, 64), 521, 503, 5, true, "hd256 pos 520");
+    // hd = 512 (generic two-pass merge): positions 0..15, budget 1.
+    flash_forward_case(flash_dims(256, 2, 1, 512, 64, 16, 64, 4), 16, 504, 4, true, "hd512");
+    std::printf("    qsa_forward: max |err| vs FP64 = %.3g\n", g_worst_qsa);
+}
+
+// ===========================================================================
 // 5. Full synthetic 4-layer model on the arena + fast kernels
 // ===========================================================================
 static void test_model_arena_parity() {
@@ -698,6 +1100,8 @@ int main(int argc, char** argv) {
         run_test("matmul: split-K policy, merged == separate bits", test_split_policy);
         run_test("moe: mul_mat_id 11 types, T=1/5, OOB -> NaN", test_mul_mat_id_fast);
         run_test("arena: align, mark/rewind, fallback, cap, release", test_scratch_arena);
+        run_test("qsa: FlashDecoding kernel, edges, masks, hd 64-512", test_qsa_flash_kernel);
+        run_test("qsa: FlashDecoding qsa_forward vs FP64 (pos 520)", test_qsa_flash_forward);
         run_test("model: 4-layer parity on arena + fast kernels", test_model_arena_parity);
         run_test("model: slice 3 mid-prefill budget guard", test_model_unload_and_guards);
         run_test("profiles: calibrated floors + host RAM probe", test_profiles_and_ram);

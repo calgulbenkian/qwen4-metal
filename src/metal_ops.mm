@@ -1125,7 +1125,8 @@ bool qsa_forward(MetalContext& ctx, const QsaDims& d, const QsaWeights& w, Metal
     ap.gate_off = qoff + hd;
     ap.scale = static_cast<float>(1.0 / std::sqrt(static_cast<double>(hd)));
     return ctx.encode("kernel_qsa_attn", {q, MetalBinding(cache->k()), MetalBinding(cache->v()), mask, qsrc, att},
-                      &ap, sizeof(ap), MetalGrid{d.n_head, T, 1}, MetalGrid{kMetalSimdWidth, 1, 1}, err) &&
+                      &ap, sizeof(ap), MetalGrid{d.n_head, T, 1},
+                      MetalGrid{kMetalQsaSimdGroups * kMetalSimdWidth, 1, 1}, err) &&
            mul_mat(ctx, w.o.type, w.o.w, QH, d.n_embd, att, T, out, err);
 }
 
