@@ -12,7 +12,7 @@ All prior invariants hold: zero external C/C++/Metal libraries, stock `/usr/bin/
    - Update default `max_ctx` on `studio` (96 GB M3 Ultra) from `8192` to `32768`.
    - Keep `m1-32gb` at `4096` (it scales up in Slice 8 with FP16/NVFP4 KV cache).
    - Keep all other profile fields (`max_gpu_bytes`, `min_free_ram_bytes`, `max_ubatch`, `idle_unload_sec`) unchanged.
-   - Update ONLY the 3 corresponding `8192 -> 32768` assertions in `tests/test_slice4.mm` (lines 734, 738, 759).
+   - Update ONLY the corresponding `8192 -> 32768` assertions in `tests/test_slice4.mm` (lines 734, 738, 759) and `tests/test_slice5.mm` (lines 991, 995).
 2. **`README.md` & `ARCHITECTURE.md`:**
    - Fix Layer numbering consistency: explicitly note that PLE / Engram attaches at **`blk.1` (`il == 1`, 0-indexed)** (corresponding to Hugging Face's 1-indexed `ple_layer_ids = [2]`), matching `hp.ple_layers` in `src/qwen4_model.mm`.
    - Explicitly document in `README.md` that `qwen4-metal` currently runs **text-only single-token decode** (Vision and MTP are omitted in standard `i1-Q4_K_M`/`i1-IQ4_XS` GGUFs and not yet wired), and clarify that O(1) flat memory applies to the 30 Gated DeltaNet layers while the 10 QSA layers scale linearly with context length.
@@ -176,5 +176,5 @@ Add `tests/test_slice7.mm` (reusing `tests/test_slice3.mm` synthetic fixtures cl
 - `src/metal_shaders.hpp`, `src/metal_shaders.cpp`
 - `src/json.hpp`, `src/json.cpp`
 - `src/sampler.hpp`, `src/sampler.cpp`
-- `tests/test_smoke.mm`, `tests/test_slice1.cpp`, `tests/test_slice2.mm`, `tests/test_slice3.mm`, `tests/test_slice5.mm`
+- `tests/test_smoke.mm`, `tests/test_slice1.cpp`, `tests/test_slice2.mm`, `tests/test_slice3.mm` (and `tests/test_slice5.mm` except lines 991 & 995 profile `max_ctx` assertions)
 - Any model weights or anything outside `/Users/caloustemain/qwen4-metal`

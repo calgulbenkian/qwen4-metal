@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <new>
 
 #include "dequant.hpp"
 #include "engram.hpp"
@@ -529,8 +530,9 @@ struct Qwen4Engine::Impl {
         }
         if (!load_hc("output_hc", false, &head, err)) return false;
 
-        // Engram (NVMe, F_NOCACHE) for the PLE layers.
-        if (!engram.open(model, hp, err)) return false;
+        // Engram (NVMe, F_NOCACHE) for the PLE layers; the raw-row cache
+        // exists only when explicitly requested (engram_cache_bytes > 0).
+        if (!engram.open(model, hp, err, default_engram_io(), opt.engram_cache_bytes)) return false;
         ple_dims = PleDims::from_hparams(hp, engram.row_elems());
         if (ple_dims.emb_dim == 0) {
             set_err(err, "load: PLE embedding width overflows");
@@ -694,6 +696,230 @@ struct Qwen4Engine::Impl {
         }
         n_past = 0;
         history.clear();
+        state_ok = true;
+        return true;
+    }
+
+    // ---- host-RAM sequence snapshots ----------------------------------------
+    // One contiguous run of state floats at the start of a state buffer.
+    struct StateSeg {
+        const MetalBuffer* buf = nullptr;
+        uint64_t floats = 0;
+    };
+
+    // Every state segment a snapshot of `np` tokens holds, in canonical
+    // order: per layer, the PLE rolling conv history (whole buffer), the GDN
+    // conv history + ssm state (whole buffers), or the QSA k / v rows
+    // [0, np), idx_raw rows [0, np) and idx_pool blocks [0, np / ratio).
+    bool state_segments(uint32_t np, std::vector<StateSeg>* segs, std::string* err) const {
+        segs->clear();
+        auto whole = [&](const MetalBuffer& b) {
+            segs->push_back(StateSeg{&b, b.bytes() / kF});
+            return b.valid() && b.bytes() % kF == 0;
+        };
+        auto rows = [&](const MetalBuffer& b, uint64_t n_floats) {
+            segs->push_back(StateSeg{&b, n_floats});
+            return b.valid() && n_floats * kF <= b.bytes();
+        };
+        for (const Layer& L : layers) {
+            bool ok = true;
+            if (L.ple_slot >= 0) ok = whole(L.ple_state.buffer());
+            if (L.recurrent) {
+                ok = ok && whole(L.gdn_state.conv()) && whole(L.gdn_state.ssm());
+            } else {
+                const uint64_t kv = static_cast<uint64_t>(np) * L.qsa.n_kv * L.qsa.head_dim;
+                ok = ok && rows(L.qsa_cache.k(), kv) && rows(L.qsa_cache.v(), kv);
+                if (ok && L.qsa.indexer()) {
+                    ok = rows(L.qsa_cache.idx_raw(), static_cast<uint64_t>(np) * L.qsa.idx_dim) &&
+                         rows(L.qsa_cache.idx_pool(), static_cast<uint64_t>(np / L.qsa.ratio) * L.qsa.idx_dim);
+                }
+            }
+            if (!ok) {
+                set_err(err, "engine: sequence state buffers are missing or too small for a snapshot");
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // FNV-1a over the model identity (shard paths + sizes, uploaded weight
+    // bytes, vocabulary) and every dimension that shapes the state layout.
+    // max_ctx is deliberately excluded: snapshots hold only rows [0, n_past)
+    // and restore checks n_past <= max_ctx explicitly.
+    uint64_t fingerprint() const {
+        if (!is_loaded) return 0;
+        uint64_t h = 0xcbf29ce484222325ull;
+        auto bytes = [&](const void* p, size_t n) {
+            const auto* b = static_cast<const uint8_t*>(p);
+            for (size_t i = 0; i < n; ++i) {
+                h ^= b[i];
+                h *= 0x100000001b3ull;
+            }
+        };
+        auto u64 = [&](uint64_t v) { bytes(&v, sizeof(v)); };
+        auto f32 = [&](float v) {
+            uint32_t u = 0;
+            std::memcpy(&u, &v, sizeof(u));
+            u64(u);
+        };
+        for (const GGUFShard& sh : model.shards()) {
+            u64(sh.path.size());
+            bytes(sh.path.data(), sh.path.size());
+            u64(sh.file_size);
+        }
+        u64(layout.weight_bytes);
+        u64(n_vocab);
+        u64(hp.n_layer);
+        u64(hp.n_embd);
+        u64(hp.hc_count);
+        u64(hp.ple_ngram_size);
+        u64(ple_dims.channels());
+        u64(ple_dims.hist_len());
+        u64(ple_dims.emb_dim);
+        for (const Layer& L : layers) {
+            u64(L.recurrent ? 1 : 0);
+            u64(static_cast<uint64_t>(static_cast<int64_t>(L.ple_slot)));
+            if (L.ple_slot >= 0) u64(L.ple_state.buffer().bytes());
+            if (L.recurrent) {
+                u64(L.gdn.conv_dim());
+                u64(L.gdn.value_dim());
+                u64(L.gdn.n_v_heads);
+                u64(L.gdn.head_k_dim);
+                u64(L.gdn.head_v_dim);
+                u64(L.gdn.conv_kernel);
+                u64(L.gdn_state.conv().bytes());
+                u64(L.gdn_state.ssm().bytes());
+            } else {
+                u64(L.qsa.n_kv);
+                u64(L.qsa.head_dim);
+                u64(L.qsa.rope_dim);
+                f32(L.qsa.rope_base);
+                u64(L.qsa.idx_dim);
+                u64(L.qsa.idx_rope_dim);
+                u64(L.qsa.ratio);
+                u64(L.qsa.top_k);
+            }
+        }
+        return h == 0 ? 1 : h;  // 0 is reserved for "empty snapshot"
+    }
+
+    bool save_snapshot(EngineSnapshot* out, std::string* err) const {
+        if (!is_loaded) {
+            set_err(err, "engine: not loaded");
+            return false;
+        }
+        if (!out) {
+            set_err(err, "engine: save_snapshot needs an output snapshot");
+            return false;
+        }
+        if (ctx.in_batch()) {
+            set_err(err, "engine: cannot snapshot while a batch is open");
+            return false;
+        }
+        if (!state_ok) {
+            set_err(err, "engine: sequence state is invalid after a partial or GPU failure; call reset_state()");
+            return false;
+        }
+        std::vector<StateSeg> segs;
+        if (!state_segments(n_past, &segs, err)) return false;
+        uint64_t total = 0;
+        for (const StateSeg& s : segs) total += s.floats;
+        EngineSnapshot snap;
+        try {
+            snap.data.resize(static_cast<size_t>(total));
+            snap.history = history;
+        } catch (const std::bad_alloc&) {
+            set_err(err, "engine: cannot allocate " + std::to_string(total * kF) + " host bytes for a snapshot");
+            return false;
+        }
+        float* p = snap.data.data();
+        for (const StateSeg& s : segs) {
+            std::memcpy(p, s.buf->data(), static_cast<size_t>(s.floats * kF));
+            p += s.floats;
+        }
+        snap.n_past = n_past;
+        snap.fingerprint = fingerprint();
+        *out = std::move(snap);
+        return true;
+    }
+
+    bool restore_snapshot(const EngineSnapshot& snap, std::string* err) {
+        if (!is_loaded) {
+            set_err(err, "engine: not loaded");
+            return false;
+        }
+        if (ctx.in_batch()) {
+            set_err(err, "engine: cannot restore a snapshot while a batch is open");
+            return false;
+        }
+        if (snap.empty()) {
+            set_err(err, "engine: snapshot is empty");
+            return false;
+        }
+        if (snap.fingerprint != fingerprint()) {
+            set_err(err, "engine: snapshot was taken from a different model or layout");
+            return false;
+        }
+        if (snap.n_past > opt.max_ctx) {
+            set_err(err, "engine: snapshot n_past " + std::to_string(snap.n_past) + " exceeds max_ctx " +
+                             std::to_string(opt.max_ctx));
+            return false;
+        }
+        const size_t keep = hp.ple_ngram_size > 1 ? hp.ple_ngram_size - 1 : 0;
+        if (snap.history.size() != std::min<size_t>(snap.n_past, keep)) {
+            set_err(err, "engine: snapshot history length does not match its n_past");
+            return false;
+        }
+        for (int32_t t : snap.history) {
+            if (t < 0 || static_cast<uint32_t>(t) >= n_vocab) {
+                set_err(err, "engine: snapshot history holds an out-of-vocabulary token");
+                return false;
+            }
+        }
+        std::vector<StateSeg> segs;
+        if (!state_segments(snap.n_past, &segs, err)) return false;
+        uint64_t total = 0;
+        for (const StateSeg& s : segs) total += s.floats;
+        if (total != snap.data.size()) {
+            set_err(err, "engine: snapshot holds " + std::to_string(snap.data.size()) + " state floats, expected " +
+                             std::to_string(total));
+            return false;
+        }
+        // From here on nothing can fail. Cells past snap.n_past must read as
+        // they would after reset_state(): with valid state they are zero
+        // beyond the current n_past, so only [snap.n_past, n_past) needs
+        // clearing; after a failure everything is cleared.
+        if (!state_ok) {
+            for (Layer& L : layers) {
+                L.gdn_state.reset();
+                L.qsa_cache.reset();
+                L.ple_state.reset();
+            }
+        } else if (n_past > snap.n_past) {
+            for (const Layer& L : layers) {
+                if (L.recurrent) continue;
+                auto zero = [](const MetalBuffer& b, uint64_t from, uint64_t to) {
+                    if (b.valid() && to > from) {
+                        std::memset(static_cast<uint8_t*>(b.data()) + from * kF, 0, static_cast<size_t>((to - from) * kF));
+                    }
+                };
+                const uint64_t row = static_cast<uint64_t>(L.qsa.n_kv) * L.qsa.head_dim;
+                zero(L.qsa_cache.k(), snap.n_past * row, static_cast<uint64_t>(n_past) * row);
+                zero(L.qsa_cache.v(), snap.n_past * row, static_cast<uint64_t>(n_past) * row);
+                if (L.qsa.indexer()) {
+                    const uint64_t I = L.qsa.idx_dim, R = L.qsa.ratio;
+                    zero(L.qsa_cache.idx_raw(), snap.n_past * I, static_cast<uint64_t>(n_past) * I);
+                    zero(L.qsa_cache.idx_pool(), (snap.n_past / R) * I, (n_past / R) * I);
+                }
+            }
+        }
+        const float* p = snap.data.data();
+        for (const StateSeg& s : segs) {
+            std::memcpy(s.buf->data(), p, static_cast<size_t>(s.floats * kF));
+            p += s.floats;
+        }
+        n_past = snap.n_past;
+        history = snap.history;
         state_ok = true;
         return true;
     }
@@ -879,6 +1105,11 @@ bool Qwen4Engine::load(const std::string& gguf_path, const EngineOptions& opt, s
 void Qwen4Engine::unload() { impl_->release(); }
 bool Qwen4Engine::loaded() const { return impl_->is_loaded; }
 bool Qwen4Engine::reset_state(std::string* err) { return impl_->reset(err); }
+bool Qwen4Engine::save_snapshot(EngineSnapshot* out, std::string* err) const { return impl_->save_snapshot(out, err); }
+bool Qwen4Engine::restore_snapshot(const EngineSnapshot& snap, std::string* err) {
+    return impl_->restore_snapshot(snap, err);
+}
+uint64_t Qwen4Engine::state_fingerprint() const { return impl_->fingerprint(); }
 bool Qwen4Engine::forward(std::span<const int32_t> tokens, std::vector<float>* logits, std::string* err,
                           bool all_logits) {
     return impl_->forward(tokens, logits, err, all_logits);
@@ -893,5 +1124,8 @@ MetalContext& Qwen4Engine::context() { return impl_->ctx; }
 uint64_t Qwen4Engine::allocated_bytes() const { return impl_->ctx.allocated_bytes(); }
 uint64_t Qwen4Engine::engram_rows_read() const { return impl_->engram.rows_read(); }
 uint64_t Qwen4Engine::engram_bytes_read() const { return impl_->engram.bytes_read(); }
+uint64_t Qwen4Engine::engram_cache_hits() const { return impl_->engram.cache_hits(); }
+uint64_t Qwen4Engine::engram_cache_misses() const { return impl_->engram.cache_misses(); }
+uint64_t Qwen4Engine::engram_cache_bytes() const { return impl_->engram.cache_bytes(); }
 
 }  // namespace q4m

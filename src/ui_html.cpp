@@ -93,6 +93,8 @@ footer {
   background: var(--panel2); font: 11px var(--mono); color: var(--muted);
 }
 footer b { color: var(--text); font-weight: 500; }
+footer b#t-ctx.warn { color: var(--warn); }
+button.apply { margin-top: 8px; font-size: 12px; padding: 4px 10px; }
 </style>
 </head>
 <body>
@@ -128,6 +130,8 @@ footer b { color: var(--text); font-weight: 500; }
       <span class="hint" id="hint"></span>
       <span class="spacer"></span>
       <button id="send" class="primary">Send</button>
+      <button id="cont" disabled title="Continue a reply that hit the token limit (thinking off)">Continue</button>
+      <button id="handoff" disabled title="Ask for a short Handoff Spec you can load as the system prompt">Handoff</button>
       <button id="stop" disabled>Stop</button>
       <button id="reset">Reset</button>
       <button id="unload" class="danger">Unload GPU</button>
@@ -149,8 +153,16 @@ footer b { color: var(--text); font-weight: 500; }
   var log = $('log'), input = $('input'), sendBtn = $('send'), stopBtn = $('stop');
   var resetBtn = $('reset'), unloadBtn = $('unload'), thinkBox = $('think'), sysBox = $('system');
   var maxTokSel = $('max-tokens'), maxTokSynced = false;
+  var contBtn = $('cont'), handoffBtn = $('handoff'), sysWrap = $('sys-wrap');
   var busy = false, current = null, health = null, pollTimer = 0;
   var lastPrefill = null, lastDecode = null;
+  // Most recent completed turn (Continue) and hint ownership (80% warning).
+  var lastFinish = null, lastNPast = 0, lastMaxCtx = 0, hintErr = false, ctxHint = false;
+  var CONTINUE_PROMPT = 'Continue directly from where you stopped without repeating.';
+  var HANDOFF_PROMPT = 'Write a concise <=20-line Handoff Spec listing: 1) completed work and files, ' +
+    '2) exact symbol/function names, 3) next steps remaining. No extra prose.';
+  var RESET_BANNER = 'Context limit reached: previous conversation history was cleared before this reply.';
+  var CTX_HINT = 'Context >= 80% full — use Handoff or Reset soon';
 
   function el(tag, cls, text) {
     var e = document.createElement(tag);
@@ -166,6 +178,16 @@ footer b { color: var(--text); font-weight: 500; }
     busy = b;
     sendBtn.disabled = b; stopBtn.disabled = !b; resetBtn.disabled = b; unloadBtn.disabled = b;
     maxTokSel.disabled = b;
+    updateActions();
+  }
+
+  // Continue: the last completed turn hit the token limit and context room
+  // remains. Handoff: there is a conversation to summarize.
+  function updateActions() {
+    var nPast = health ? Number(health.n_past || 0) : lastNPast;
+    var maxCtx = health ? Number(health.max_ctx || 0) : lastMaxCtx;
+    contBtn.disabled = !(!busy && lastFinish === 'length' && nPast < maxCtx);
+    handoffBtn.disabled = !(!busy && health && health.n_past > 0);
   }
 
   // Selects the server's --max-tokens default once (adding it as an option
@@ -184,7 +206,12 @@ footer b { color: var(--text); font-weight: 500; }
     }
     maxTokSel.value = want;
   }
-  function hint(msg) { setText('hint', msg || ''); }
+  // isErr: an error hint, which the 80% context warning never overwrites.
+  function hint(msg, isErr) {
+    hintErr = Boolean(isErr && msg);
+    ctxHint = false;
+    setText('hint', msg || '');
+  }
   function scrollDown() { log.scrollTop = log.scrollHeight; }
 
   async function postJSON(path, body) {
@@ -215,7 +242,31 @@ footer b { color: var(--text); font-weight: 500; }
     turn.appendChild(asst);
     log.appendChild(turn);
     scrollDown();
-    return { det: det, rbody: rbody, ans: ans, meta: meta, text: '', think: think, collapsed: false };
+    return { asst: asst, det: det, rbody: rbody, ans: ans, meta: meta, text: '', think: think, collapsed: false,
+             autoReset: false, resetNote: null, handoff: false, applyBtn: null };
+  }
+
+  // Persistent banner: the server cleared the history to fit this reply.
+  function showAutoReset(t) {
+    if (t.resetNote) return;
+    t.resetNote = el('div', 'cutoff', RESET_BANNER);
+    t.asst.insertBefore(t.resetNote, t.meta);
+  }
+
+  // Handoff turn finished: one click loads the spec as the system prompt and
+  // starts a clean context (0 / max_ctx).
+  function attachApply(t) {
+    var handoffAnswer = split(t.text, t.think).answer.replace(/^\s+/, '').replace(/\s+$/, '');
+    if (t.applyBtn || handoffAnswer.length === 0) return;
+    var b = el('button', 'apply', 'Apply to System & Reset');
+    b.addEventListener('click', function () {
+      if (busy) return;
+      sysBox.value = handoffAnswer;
+      sysWrap.open = true;
+      resetConv();
+    });
+    t.applyBtn = b;
+    t.asst.appendChild(b);
   }
 
   // Splits raw model text into the <think> reasoning and the final answer.
@@ -259,11 +310,16 @@ footer b { color: var(--text); font-weight: 500; }
       render(t);
       scrollDown();
     } else if (ev === 'status') {
+      t.autoReset = Boolean(j.auto_reset);
+      if (t.autoReset) showAutoReset(t);
       t.meta.textContent = (j.auto_reset ? 'context full: conversation reset; ' : '') +
         'prefill ' + j.prompt_tokens + ' tok' + (j.reloaded ? ' (model reloaded)' : '') + '…';
     } else if (ev === 'done') {
       t.ans.classList.remove('pending');
+      // Never lose a reset reported by the status event.
+      t.autoReset = Boolean(j.auto_reset) || t.autoReset;
       lastPrefill = j.prefill_tps; lastDecode = j.decode_tps;
+      lastFinish = String(j.finish); lastNPast = Number(j.n_past || 0); lastMaxCtx = Number(j.max_ctx || 0);
       var why = j.finish === 'stop' ? '' : ' • ' + j.finish;
       var cut = null;
       if (j.finish === 'length') {
@@ -279,27 +335,36 @@ footer b { color: var(--text); font-weight: 500; }
       }
       t.meta.textContent = j.prompt_tokens + ' prompt + ' + j.completion_tokens + ' generated tok • prefill ' +
         rate(j.prefill_tps) + ' tok/s • decode ' + rate(j.decode_tps) + ' tok/s • ctx ' + j.n_past + '/' +
-        j.max_ctx + why;
+        j.max_ctx + why + (t.autoReset ? ' • context reset' : '');
       render(t);
+      if (t.autoReset) showAutoReset(t);
       if (cut !== null) {
         var note = el('div', 'cutoff', cut);
         t.ans.parentNode.insertBefore(note, t.meta);
       }
+      if (t.handoff) attachApply(t);
     } else if (ev === 'error') {
+      lastFinish = null;
       showError(t, String(j.error || 'generation failed'));
     }
   }
 
-  async function send() {
-    var msg = input.value;
+  // opts (all optional): message (instead of the input box), think,
+  // maxTokens, handoff (attach "Apply to System & Reset" when done).
+  async function send(opts) {
+    opts = opts || {};
+    var fromInput = opts.message === undefined;
+    var msg = fromInput ? input.value : String(opts.message);
     if (busy || msg.trim().length === 0) return;
-    var think = thinkBox.checked;
+    var think = opts.think === undefined ? thinkBox.checked : Boolean(opts.think);
     var body = { message: msg, think: think, max_tokens: Number(maxTokSel.value) };
+    if (opts.maxTokens) body.max_tokens = Number(opts.maxTokens);
     if (sysBox.value.trim().length > 0) body.system = sysBox.value;
     setBusy(true);
     hint('');
-    input.value = '';
+    if (fromInput) input.value = '';
     var t = newTurn(msg, think);
+    t.handoff = Boolean(opts.handoff);
     current = t;
     try {
       var r = await fetch('/api/chat', {
@@ -336,7 +401,7 @@ footer b { color: var(--text); font-weight: 500; }
 
   async function stop() {
     if (!busy) return;
-    try { await postJSON('/api/stop', {}); } catch (e) { hint('stop failed'); }
+    try { await postJSON('/api/stop', {}); } catch (e) { hint('stop failed', true); }
   }
 
   async function resetConv() {
@@ -346,8 +411,10 @@ footer b { color: var(--text); font-weight: 500; }
       while (log.firstChild) log.removeChild(log.firstChild);
       log.appendChild(el('div', 'empty', 'Conversation reset. Nothing was kept.'));
       hint('');
+      lastFinish = null;
+      updateActions();
     } else {
-      hint((r.json && r.json.error) ? String(r.json.error) : 'reset failed');
+      hint((r.json && r.json.error) ? String(r.json.error) : 'reset failed', true);
     }
     poll();
   }
@@ -355,9 +422,20 @@ footer b { color: var(--text); font-weight: 500; }
   async function unload() {
     if (busy) return;
     var r = await postJSON('/api/unload', {});
+    if (r.ok) { lastFinish = null; updateActions(); }
     hint(r.ok ? 'GPU memory released; the next message reloads the model.' :
-      ((r.json && r.json.error) ? String(r.json.error) : 'unload failed'));
+      ((r.json && r.json.error) ? String(r.json.error) : 'unload failed'), !r.ok);
     poll();
+  }
+
+  function continueReply() {
+    if (contBtn.disabled) return;
+    send({ message: CONTINUE_PROMPT, think: false });
+  }
+
+  function handoff() {
+    if (handoffBtn.disabled) return;
+    send({ message: HANDOFF_PROMPT, think: false, maxTokens: 1024, handoff: true });
   }
 
   function renderHealth(h) {
@@ -378,6 +456,19 @@ footer b { color: var(--text); font-weight: 500; }
     setText('t-rows', String(h.engram_rows_read || 0));
     setText('t-emb', mb(h.engram_bytes_read));
     setText('t-ctx', (h.n_past || 0) + ' / ' + (h.max_ctx || 0));
+    // 80% context warning (amber ctx + hint; never over an error hint).
+    var nearFull = h.max_ctx > 0 && h.n_past * 5 >= h.max_ctx * 4;
+    if (nearFull) $('t-ctx').classList.add('warn'); else $('t-ctx').classList.remove('warn');
+    if (nearFull && !busy && !hintErr) {
+      setText('hint', CTX_HINT);
+      ctxHint = true;
+    } else if (ctxHint) {
+      setText('hint', '');
+      ctxHint = false;
+    }
+    // An idle unload dropped the conversation: nothing left to continue.
+    if (!h.loaded && !h.busy) lastFinish = null;
+    updateActions();
     var idle;
     if (!h.idle_unload_sec) idle = 'off';
     else if (!h.loaded) idle = 'unloaded';
@@ -399,7 +490,9 @@ footer b { color: var(--text); font-weight: 500; }
     pollTimer = setTimeout(poll, 1000);
   }
 
-  sendBtn.addEventListener('click', send);
+  sendBtn.addEventListener('click', function () { send(); });
+  contBtn.addEventListener('click', continueReply);
+  handoffBtn.addEventListener('click', handoff);
   stopBtn.addEventListener('click', stop);
   resetBtn.addEventListener('click', resetConv);
   unloadBtn.addEventListener('click', unload);

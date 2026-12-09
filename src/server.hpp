@@ -28,6 +28,22 @@
 //    the engine after idle_unload_sec without a generation and clears the
 //    in-RAM conversation; the next chat request reloads it (503 when the
 //    guardrails refuse, leaving zero GPU bytes allocated).
+//  * GET /v1/models lists the one local model (OpenAI list format).
+//  * POST /v1/chat/completions (specs/SLICE-7-USABILITY-TOOLS-PREFILL.md §3.3)
+//    accepts OpenAI "tools" / "tool_choice", role "tool" messages (each run
+//    must follow an assistant message with tool_calls) and assistant
+//    messages with "content": null plus "tool_calls". With active tools the
+//    reply is parsed: reasoning goes to "reasoning_content", <tool_call>
+//    blocks become message.tool_calls (ids "call_q4m_<seq>_<i>") with
+//    finish_reason "tool_calls"; streaming sends text live until a
+//    <tool_call> starts, then structured delta.tool_calls. Without tools the
+//    reply bytes are exactly the Slice 4 ones.
+//  * Prefix reuse: the engine's exact token sequence (live_ids) is extended
+//    in place when a request appends to it; otherwise a single-slot host-RAM
+//    snapshot of a leading system (+ tools) block (64..4096 tokens) is
+//    restored; usage.prompt_tokens_details.cached_tokens reports the reused
+//    tokens. /api/chat, /api/reset, /api/unload, idle unload and every error
+//    invalidate live_ids; /api/reset and any unload also free the snapshot.
 //
 // Pure C++20 header (no Objective-C).
 #pragma once
@@ -71,7 +87,22 @@ struct ServerOptions {
     // streamed token, before the cancellation check. Receives only the
     // 0-based step index, never content.
     std::function<void(uint32_t step)> on_token_step;
+
+    // Diagnostics / test hook (teacher forcing): called on the generation
+    // thread at every decode step after sampling, with only the 0-based step
+    // index; a return value >= 0 replaces the sampled token id (it is then
+    // decoded, streamed and fed exactly like a sampled token). Lets tests
+    // drive exact assistant text (e.g. <tool_call> blocks) through the real
+    // engine / tokenizer / parser path. Empty (the default) = never forced.
+    std::function<int32_t(uint32_t step)> force_token;
 };
+
+// /v1/chat/completions prefix reuse (specs/SLICE-7 §3.3): a leading system
+// (+ tools) block of kPrefixMinTokens..kPrefixMaxTokens tokens is
+// snapshotted to host RAM on a fresh prefill and restored by later requests
+// that share it.
+inline constexpr size_t kPrefixMinTokens = 64;
+inline constexpr size_t kPrefixMaxTokens = 4096;
 
 // Request-header validation (exposed for tests).
 // Host: "127.0.0.1", "127.0.0.1:<port>", "localhost", "localhost:<port>"

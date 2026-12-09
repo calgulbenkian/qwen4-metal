@@ -2,10 +2,14 @@
 #include "engram.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <new>
+#include <thread>
+#include <unordered_map>
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -108,7 +112,7 @@ bool compute_ple_rows(std::span<const int32_t> tokens, std::span<const int32_t> 
 // ---------------------------------------------------------------------------
 // F_NOCACHE + pread table
 // ---------------------------------------------------------------------------
-EngramIo default_engram_io() { return EngramIo{sys_open_ro, sys_set_nocache, sys_pread, sys_close}; }
+EngramIo default_engram_io() { return EngramIo{sys_open_ro, sys_set_nocache, sys_pread, sys_close, true}; }
 
 bool pread_exact(const EngramIo& io, int fd, void* buf, size_t n, uint64_t off, std::string* err) {
     uint64_t end = 0;
@@ -144,12 +148,33 @@ EngramTable::~EngramTable() { close(); }
 void EngramTable::close() {
     if (fd_ >= 0 && io_.close_fn) io_.close_fn(fd_);
     fd_ = -1;
+    cache_free();
 }
 
-bool EngramTable::open(const GGUFModel& model, const Qwen4HParams& hp, std::string* err, const EngramIo& io) {
+void EngramTable::cache_free() {
+    // swap() releases the storage (clear() alone keeps the capacity).
+    std::vector<uint8_t>().swap(cache_data_);
+    std::vector<uint32_t>().swap(cache_tag_);
+    std::vector<uint8_t>().swap(cache_meta_);
+    cache_sets_ = 0;
+    cache_hits_ = cache_misses_ = 0;
+}
+
+uint64_t EngramTable::cache_bytes() const {
+    return static_cast<uint64_t>(cache_data_.capacity()) + static_cast<uint64_t>(cache_tag_.capacity()) * sizeof(uint32_t) +
+           static_cast<uint64_t>(cache_meta_.capacity());
+}
+
+bool EngramTable::open(const GGUFModel& model, const Qwen4HParams& hp, std::string* err, const EngramIo& io,
+                       uint64_t cache_budget) {
     close();
     scale_.clear();
     rows_read_ = bytes_read_ = 0;
+    cache_hits_ = cache_misses_ = 0;
+    if (cache_budget > kEngramMaxCacheBytes) {
+        set_err(err, "EngramTable: cache_bytes exceeds the 4096 MiB cap");
+        return false;
+    }
     if (!io.open_ro || !io.set_nocache || !io.pread_fn || !io.close_fn) {
         set_err(err, "EngramTable: incomplete I/O table");
         return false;
@@ -251,7 +276,98 @@ bool EngramTable::open(const GGUFModel& model, const Qwen4HParams& hp, std::stri
     }
     fd_ = fd;
     row_buf_.assign(static_cast<size_t>(row_bytes_), 0);
+
+    // Opt-in raw-row cache: 2 ways per set, each way = row_bytes_ of raw
+    // quantized data + a 4-byte row-id tag, plus 1 metadata byte per set.
+    // Everything (data, tags, metadata) fits inside cache_budget.
+    if (cache_budget > 0) {
+        const uint64_t per_set = 2 * (row_bytes_ + sizeof(uint32_t)) + 1;
+        const uint64_t sets = cache_budget / per_set;
+        if (sets > 0) {
+            try {
+                cache_data_.resize(static_cast<size_t>(2 * sets * row_bytes_));
+                cache_tag_.resize(static_cast<size_t>(2 * sets));
+                cache_meta_.resize(static_cast<size_t>(sets));
+                cache_data_.shrink_to_fit();
+                cache_tag_.shrink_to_fit();
+                cache_meta_.shrink_to_fit();
+            } catch (const std::bad_alloc&) {
+                cache_free();
+                close();
+                set_err(err, "EngramTable: cannot allocate the " + std::to_string(cache_budget) + "-byte row cache");
+                return false;
+            }
+            cache_sets_ = sets;
+            if (cache_bytes() > cache_budget) {  // defensive: never exceed the opt-in budget
+                close();
+                set_err(err, "EngramTable: row cache allocation exceeds its budget");
+                return false;
+            }
+        }
+    }
     return true;
+}
+
+bool EngramTable::check_row(uint64_t row, std::string* err) const {
+    if (row >= n_rows_) {
+        set_err(err, "EngramTable::gather_rows: row " + std::to_string(row) + " >= n_rows " + std::to_string(n_rows_));
+        return false;
+    }
+    const uint64_t off = abs_offset_ + row * row_bytes_;  // < tensor_end_ <= file size: no overflow
+    if (off + row_bytes_ > tensor_end_) {
+        set_err(err, "EngramTable::gather_rows: row outside tensor bounds");
+        return false;
+    }
+    return true;
+}
+
+bool EngramTable::decode_row(const uint8_t* raw, float* out, std::string* err) const {
+    if (!dequant_row(type_, raw, out, static_cast<int64_t>(row_elems_), err)) return false;
+    if (scale_.size() == 1) {
+        const float s = scale_[0];
+        for (uint64_t k = 0; k < row_elems_; ++k) out[k] *= s;
+    } else if (!scale_.empty()) {
+        for (uint64_t k = 0; k < row_elems_; ++k) out[k] *= scale_[k];
+    }
+    return true;
+}
+
+// Thread-safe when io_.thread_safe: touches only `raw`, `out` and const state.
+bool EngramTable::read_row(uint64_t row, uint8_t* raw, float* out, std::string* err) const {
+    return pread_exact(io_, fd_, raw, static_cast<size_t>(row_bytes_), abs_offset_ + row * row_bytes_, err) &&
+           decode_row(raw, out, err);
+}
+
+const uint8_t* EngramTable::cache_lookup(uint32_t row) {
+    const uint64_t set = row % cache_sets_;
+    uint8_t& meta = cache_meta_[static_cast<size_t>(set)];
+    for (uint64_t w = 0; w < 2; ++w) {
+        const size_t way = static_cast<size_t>(2 * set + w);
+        if ((meta & (1u << w)) && cache_tag_[way] == row) {
+            // The other way becomes least recently used.
+            meta = static_cast<uint8_t>(w == 0 ? (meta | 4u) : (meta & ~4u));
+            return cache_data_.data() + way * row_bytes_;
+        }
+    }
+    return nullptr;
+}
+
+void EngramTable::cache_insert(uint32_t row, const uint8_t* raw) {
+    const uint64_t set = row % cache_sets_;
+    uint8_t& meta = cache_meta_[static_cast<size_t>(set)];
+    uint64_t w = 0;
+    if (!(meta & 1u)) {
+        w = 0;
+    } else if (!(meta & 2u)) {
+        w = 1;
+    } else {
+        w = (meta & 4u) ? 1 : 0;  // evict the LRU way
+    }
+    const size_t way = static_cast<size_t>(2 * set + w);
+    std::memcpy(cache_data_.data() + way * row_bytes_, raw, static_cast<size_t>(row_bytes_));
+    cache_tag_[way] = row;
+    meta = static_cast<uint8_t>(meta | (1u << w));
+    meta = static_cast<uint8_t>(w == 0 ? (meta | 4u) : (meta & ~4u));
 }
 
 bool EngramTable::gather_rows(std::span<const uint32_t> rows, float* dst, std::string* err) {
@@ -259,28 +375,119 @@ bool EngramTable::gather_rows(std::span<const uint32_t> rows, float* dst, std::s
         set_err(err, "EngramTable::gather_rows: table is not open");
         return false;
     }
-    for (size_t i = 0; i < rows.size(); ++i) {
-        const uint64_t row = rows[i];
-        if (row >= n_rows_) {
-            set_err(err, "EngramTable::gather_rows: row " + std::to_string(row) + " >= n_rows " + std::to_string(n_rows_));
-            return false;
+    const bool cache_on = cache_sets_ > 0;
+    const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+    auto workers_for = [&](size_t disk_rows) -> unsigned {
+        if (!io_.thread_safe || disk_rows < kEngramParallelMinRows) return 1;
+        return static_cast<unsigned>(std::min<size_t>({kEngramMaxGatherThreads, hw, disk_rows}));
+    };
+
+    // Cache off and single-threaded: the original strict loop (every row is
+    // one pread, accounted as it completes).
+    if (!cache_on && workers_for(rows.size()) <= 1) {
+        for (size_t i = 0; i < rows.size(); ++i) {
+            const uint64_t row = rows[i];
+            if (!check_row(row, err)) return false;
+            if (!pread_exact(io_, fd_, row_buf_.data(), row_buf_.size(), abs_offset_ + row * row_bytes_, err)) {
+                return false;
+            }
+            if (!decode_row(row_buf_.data(), dst + i * row_elems_, err)) return false;
+            ++rows_read_;
+            bytes_read_ += row_bytes_;
         }
-        const uint64_t off = abs_offset_ + row * row_bytes_;  // < tensor_end_ <= file size: no overflow
-        if (off + row_bytes_ > tensor_end_) {
-            set_err(err, "EngramTable::gather_rows: row outside tensor bounds");
-            return false;
+        return true;
+    }
+
+    // Validate every row id before any I/O.
+    for (const uint32_t row : rows) {
+        if (!check_row(row, err)) return false;
+    }
+
+    // Disk jobs: output index of each row that must be read. With the cache
+    // on, lookups see the cache as it was on entry; each distinct missing
+    // row is read once and its duplicates are copied afterwards (served from
+    // RAM, counted as hits), so the result never depends on thread timing.
+    std::vector<size_t> jobs;
+    std::vector<std::pair<size_t, size_t>> dups;  // (dst index, index of its first occurrence)
+    if (cache_on) {
+        std::unordered_map<uint32_t, size_t> first_miss;
+        for (size_t i = 0; i < rows.size(); ++i) {
+            const uint32_t row = rows[i];
+            if (const uint8_t* raw = cache_lookup(row)) {
+                if (!decode_row(raw, dst + i * row_elems_, err)) return false;
+                ++cache_hits_;
+                continue;
+            }
+            const auto [it, inserted] = first_miss.emplace(row, i);
+            if (inserted) {
+                jobs.push_back(i);
+                ++cache_misses_;
+            } else {
+                dups.emplace_back(i, it->second);
+                ++cache_hits_;
+            }
         }
-        if (!pread_exact(io_, fd_, row_buf_.data(), row_buf_.size(), off, err)) return false;
-        float* out = dst + i * row_elems_;
-        if (!dequant_row(type_, row_buf_.data(), out, static_cast<int64_t>(row_elems_), err)) return false;
-        if (scale_.size() == 1) {
-            const float s = scale_[0];
-            for (uint64_t k = 0; k < row_elems_; ++k) out[k] *= s;
-        } else if (!scale_.empty()) {
-            for (uint64_t k = 0; k < row_elems_; ++k) out[k] *= scale_[k];
+    } else {
+        jobs.resize(rows.size());
+        for (size_t i = 0; i < rows.size(); ++i) jobs[i] = i;
+    }
+
+    // Raw bytes of each read row, kept only to fill the cache afterwards.
+    std::vector<uint8_t> staging;
+    if (cache_on) staging.resize(jobs.size() * static_cast<size_t>(row_bytes_));
+
+    const unsigned n_workers = workers_for(jobs.size());
+    std::atomic<bool> failed{false};
+    std::atomic<uint64_t> rows_done{0};
+    std::string first_err;
+    auto run = [&](size_t begin, size_t end) {
+        std::vector<uint8_t> raw(static_cast<size_t>(row_bytes_));  // this worker's own row buffer
+        uint64_t done = 0;
+        for (size_t k = begin; k < end && !failed.load(std::memory_order_relaxed); ++k) {
+            const size_t i = jobs[k];
+            std::string e;
+            if (!read_row(rows[i], raw.data(), dst + i * row_elems_, &e)) {
+                bool expected = false;
+                if (failed.compare_exchange_strong(expected, true)) first_err = e;  // first error wins
+                break;
+            }
+            if (!staging.empty()) std::memcpy(staging.data() + k * row_bytes_, raw.data(), raw.size());
+            ++done;
         }
-        ++rows_read_;
-        bytes_read_ += row_bytes_;
+        rows_done.fetch_add(done);
+    };
+    if (n_workers <= 1) {
+        run(0, jobs.size());
+    } else {
+        // Even contiguous partition of the disk rows; worker 0 runs on the
+        // calling thread. A worker that cannot be spawned runs inline.
+        const size_t per = (jobs.size() + n_workers - 1) / n_workers;
+        std::vector<std::thread> threads;
+        threads.reserve(n_workers - 1);
+        for (unsigned w = 1; w < n_workers; ++w) {
+            const size_t b = std::min(jobs.size(), w * per), e = std::min(jobs.size(), (w + 1) * per);
+            if (b >= e) break;
+            try {
+                threads.emplace_back(run, b, e);
+            } catch (...) {
+                run(b, e);
+            }
+        }
+        run(0, std::min(jobs.size(), per));
+        for (std::thread& t : threads) t.join();
+    }
+    const uint64_t n_read = rows_done.load();
+    rows_read_ += n_read;
+    bytes_read_ += n_read * row_bytes_;
+    if (failed.load()) {
+        set_err(err, first_err);
+        return false;
+    }
+    for (const auto& [i, src] : dups) {
+        std::memcpy(dst + i * row_elems_, dst + src * row_elems_, static_cast<size_t>(row_elems_) * sizeof(float));
+    }
+    if (cache_on) {
+        for (size_t k = 0; k < jobs.size(); ++k) cache_insert(rows[jobs[k]], staging.data() + k * row_bytes_);
     }
     return true;
 }

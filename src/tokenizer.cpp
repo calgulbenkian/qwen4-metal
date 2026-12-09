@@ -7,6 +7,8 @@
 #include <limits>
 #include <queue>
 
+#include "json.hpp"
+
 namespace q4m {
 
 namespace {
@@ -870,6 +872,276 @@ bool format_chat(const std::vector<ChatMessage>& messages, bool enable_thinking,
         out->append(msg.role);
         out->push_back('\n');
         out->append(content);
+        out->append("<|im_end|>\n");
+    }
+    if (add_generation_prompt) {
+        out->append("<|im_start|>assistant\n");
+        out->append(enable_thinking ? "<think>\n" : "<think>\n\n</think>\n\n");
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Tool calling (Qwen's official tool template + output parser)
+// ---------------------------------------------------------------------------
+namespace {
+
+constexpr std::string_view kToolCallOpen = "<tool_call>";
+constexpr std::string_view kToolCallClose = "</tool_call>";
+
+bool is_space(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
+
+std::string_view trim_space(std::string_view s) {
+    while (!s.empty() && is_space(s.front())) s.remove_prefix(1);
+    while (!s.empty() && is_space(s.back())) s.remove_suffix(1);
+    return s;
+}
+
+// Assistant reasoning removal for turns before the last user turn (the
+// format_chat rule: drop through the last "</think>", then leading newlines).
+std::string strip_reasoning(std::string content) {
+    const size_t p = content.rfind("</think>");
+    if (p != std::string::npos) {
+        content.erase(0, p + std::strlen("</think>"));
+        const size_t nl = content.find_first_not_of('\n');
+        content.erase(0, nl == std::string::npos ? content.size() : nl);
+    }
+    return content;
+}
+
+// A Qwen XML parameter VALUE: JSON objects / arrays / numbers / true /
+// false / null keep their JSON type; anything else is a string.
+json::Value xml_param_value(const std::string& v) {
+    json::Value parsed;
+    if (json::parse(v, &parsed, nullptr) && !parsed.is_string()) return parsed;
+    return json::Value(v);
+}
+
+// <function=NAME> <parameter=KEY>VALUE</parameter> ... </function>
+bool parse_xml_call(std::string_view t, ToolCall* tc) {
+    constexpr std::string_view kFn = "<function=", kFnEnd = "</function>", kParam = "<parameter=",
+                               kParamEnd = "</parameter>";
+    if (t.substr(0, kFn.size()) != kFn || t.size() < kFn.size() + kFnEnd.size() ||
+        t.substr(t.size() - kFnEnd.size()) != kFnEnd) {
+        return false;
+    }
+    const size_t gt = t.find('>');
+    if (gt == std::string_view::npos || gt + 1 > t.size() - kFnEnd.size()) return false;
+    const std::string_view name = t.substr(kFn.size(), gt - kFn.size());
+    if (name.empty() || name.find_first_of(" \t\r\n<\"") != std::string_view::npos) return false;
+    std::string_view rest = t.substr(gt + 1, t.size() - kFnEnd.size() - gt - 1);
+    json::Value args = json::Value::object();
+    while (true) {
+        rest = trim_space(rest);
+        if (rest.empty()) break;
+        if (rest.substr(0, kParam.size()) != kParam) return false;
+        const size_t kgt = rest.find('>');
+        if (kgt == std::string_view::npos) return false;
+        const std::string_view key = rest.substr(kParam.size(), kgt - kParam.size());
+        if (key.empty() || key.find_first_of("\r\n<") != std::string_view::npos || args.find(key)) return false;
+        const size_t vend = rest.find(kParamEnd, kgt + 1);
+        if (vend == std::string_view::npos) return false;
+        std::string_view value = rest.substr(kgt + 1, vend - kgt - 1);
+        if (value.find(kParam) != std::string_view::npos) return false;  // unterminated earlier parameter
+        if (!value.empty() && value.front() == '\n') value.remove_prefix(1);
+        if (!value.empty() && value.back() == '\n') value.remove_suffix(1);
+        args.set(key, xml_param_value(std::string(value)));
+        rest = rest.substr(vend + kParamEnd.size());
+    }
+    tc->name = std::string(name);
+    tc->arguments = json::serialize(args);
+    return true;
+}
+
+// The text between <tool_call> and </tool_call>.
+bool parse_tool_call_block(std::string_view inner, ToolCall* tc) {
+    const std::string_view t = trim_space(inner);
+    if (!t.empty() && t.front() == '{') {
+        json::Value v;
+        if (!json::parse(t, &v, nullptr) || !v.is_object()) return false;
+        const json::Value* name = v.find("name");
+        if (!name || !name->is_string() || name->as_string().empty()) return false;
+        const json::Value* a = v.find("arguments");
+        if (!a || a->is_null()) {
+            tc->arguments = "{}";
+        } else if (a->is_object()) {
+            tc->arguments = json::serialize(*a);
+        } else if (a->is_string()) {
+            json::Value inner_args;
+            if (!json::parse(a->as_string(), &inner_args, nullptr) || !inner_args.is_object()) return false;
+            tc->arguments = a->as_string();
+        } else {
+            return false;
+        }
+        tc->name = name->as_string();
+        return true;
+    }
+    return parse_xml_call(t, tc);
+}
+
+}  // namespace
+
+std::string trim_blank_lines(std::string_view s) {
+    size_t i = 0, line_start = 0;
+    while (i < s.size() && is_space(s[i])) {
+        if (s[i] == '\n') line_start = i + 1;
+        ++i;
+    }
+    if (i == s.size()) return std::string();
+    s.remove_prefix(line_start);
+    while (!s.empty() && is_space(s.back())) s.remove_suffix(1);
+    return std::string(s);
+}
+
+std::string extract_tool_calls(std::string_view body, std::vector<ToolCall>* calls) {
+    std::string rest;
+    size_t pos = 0;
+    while (pos < body.size()) {
+        size_t a = body.find(kToolCallOpen, pos);
+        if (a == std::string_view::npos) break;
+        const size_t b = body.find(kToolCallClose, a + kToolCallOpen.size());
+        if (b == std::string_view::npos) break;  // unterminated: stays verbatim
+        // A stray opener before the real one stays as text.
+        const size_t last_open = body.rfind(kToolCallOpen, b);
+        if (last_open != std::string_view::npos && last_open > a) a = last_open;
+        const size_t end = b + kToolCallClose.size();
+        ToolCall tc;
+        if (parse_tool_call_block(body.substr(a + kToolCallOpen.size(), b - a - kToolCallOpen.size()), &tc)) {
+            rest.append(body.substr(pos, a - pos));
+            calls->push_back(std::move(tc));
+        } else {
+            rest.append(body.substr(pos, end - pos));  // malformed: kept verbatim
+        }
+        pos = end;
+    }
+    if (pos < body.size()) rest.append(body.substr(pos));
+    return rest;
+}
+
+ParsedAssistantOutput parse_assistant_output(std::string_view raw, bool started_inside_think) {
+    ParsedAssistantOutput p;
+    std::string_view s = raw;
+    bool inside = started_inside_think;
+    if (!inside) {
+        size_t k = 0;
+        while (k < s.size() && is_space(s[k])) ++k;
+        if (s.substr(k, 7) == "<think>") {
+            s.remove_prefix(k + 7);
+            inside = true;
+        }
+    }
+    auto trim_reasoning = [](std::string_view r) {
+        while (!r.empty() && r.front() == '\n') r.remove_prefix(1);
+        while (!r.empty() && is_space(r.back())) r.remove_suffix(1);
+        return std::string(r);
+    };
+    if (inside) {
+        const size_t e = s.find("</think>");
+        if (e == std::string_view::npos) {
+            p.reasoning = trim_reasoning(s);
+            p.reasoning_open = true;
+            return p;
+        }
+        p.reasoning = trim_reasoning(s.substr(0, e));
+        s.remove_prefix(e + 8);
+        while (!s.empty() && s.front() == '\n') s.remove_prefix(1);
+    }
+    p.body = std::string(s);
+    p.content = trim_blank_lines(extract_tool_calls(s, &p.tool_calls));
+    return p;
+}
+
+bool format_chat_with_tools(const std::vector<ChatMessage>& messages, const std::vector<ToolDef>& tools,
+                            bool enable_thinking, std::string* out, std::string* err, bool add_generation_prompt) {
+    out->clear();
+    size_t last_user = std::string::npos;
+    for (size_t i = 0; i < messages.size(); ++i) {
+        const std::string& r = messages[i].role;
+        if (r != "system" && r != "user" && r != "assistant" && r != "tool") {
+            set_err(err, "format_chat_with_tools: unsupported role '" + r + "'");
+            return false;
+        }
+        if (r != "assistant" && !messages[i].tool_calls.empty()) {
+            set_err(err, "format_chat_with_tools: only assistant messages may carry tool_calls");
+            return false;
+        }
+        if (r == "user") last_user = i;
+    }
+    if (!tools.empty()) {
+        std::string spec =
+            "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+            "You are provided with function signatures within <tools></tools> XML tags:\n<tools>";
+        for (const ToolDef& t : tools) {
+            if (t.name.empty()) {
+                set_err(err, "format_chat_with_tools: tool name must be non-empty");
+                return false;
+            }
+            json::Value params;
+            const std::string& pj = t.parameters_json.empty() ? std::string("{}") : t.parameters_json;
+            if (!json::parse(pj, &params, nullptr) || !params.is_object()) {
+                set_err(err, "format_chat_with_tools: parameters of tool '" + t.name + "' must be a JSON object");
+                return false;
+            }
+            json::Value fn = json::Value::object();
+            fn.set("name", t.name);
+            if (!t.description.empty()) fn.set("description", t.description);
+            fn.set("parameters", params);
+            json::Value tool = json::Value::object();
+            tool.set("type", "function");
+            tool.set("function", fn);
+            spec += "\n";
+            spec += json::serialize(tool);
+        }
+        spec +=
+            "\n</tools>\n\nFor each function call, return a json object with function name and arguments within "
+            "<tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": "
+            "<args-json-object>}\n</tool_call>";
+        out->append("<|im_start|>system\n");
+        if (!messages.empty() && messages[0].role == "system") {
+            out->append(messages[0].content);
+            out->append("\n\n");
+        }
+        out->append(spec);
+        out->append("<|im_end|>\n");
+    }
+    for (size_t i = 0; i < messages.size(); ++i) {
+        const ChatMessage& msg = messages[i];
+        if (i == 0 && !tools.empty() && msg.role == "system") continue;  // merged into the tools block
+        if (msg.role == "tool") {
+            if (i == 0 || messages[i - 1].role != "tool") out->append("<|im_start|>user");
+            out->append("\n<tool_response>\n");
+            out->append(msg.content);
+            out->append("\n</tool_response>");
+            if (i + 1 == messages.size() || messages[i + 1].role != "tool") out->append("<|im_end|>\n");
+            continue;
+        }
+        std::string content = msg.content;
+        if (msg.role == "assistant" && last_user != std::string::npos && i < last_user) {
+            content = strip_reasoning(std::move(content));
+        }
+        out->append("<|im_start|>");
+        out->append(msg.role);
+        out->push_back('\n');
+        out->append(content);
+        for (size_t k = 0; k < msg.tool_calls.size(); ++k) {
+            const ToolCall& tc = msg.tool_calls[k];
+            if (tc.name.empty()) {
+                set_err(err, "format_chat_with_tools: tool call name must be non-empty");
+                return false;
+            }
+            const std::string args = tc.arguments.empty() ? std::string("{}") : tc.arguments;
+            json::Value parsed;
+            if (!json::parse(args, &parsed, nullptr)) {
+                set_err(err, "format_chat_with_tools: arguments of tool call '" + tc.name + "' are not valid JSON");
+                return false;
+            }
+            if (k > 0 || !content.empty()) out->push_back('\n');
+            out->append("<tool_call>\n{\"name\": ");
+            json::escape_string(tc.name, out);
+            out->append(", \"arguments\": ");
+            out->append(args);
+            out->append("}\n</tool_call>");
+        }
         out->append("<|im_end|>\n");
     }
     if (add_generation_prompt) {

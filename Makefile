@@ -14,6 +14,7 @@ TEST_SLICE2 := $(BUILD_DIR)/test_slice2
 TEST_SLICE3 := $(BUILD_DIR)/test_slice3
 TEST_SLICE4 := $(BUILD_DIR)/test_slice4
 TEST_SLICE5 := $(BUILD_DIR)/test_slice5
+TEST_SLICE7 := $(BUILD_DIR)/test_slice7
 
 # Plain C++ objects (no Objective-C, no framework references) and the
 # Objective-C++ Metal runtime objects, kept apart so C++-only tests never need
@@ -35,7 +36,7 @@ NO_MMAP_OBJS := $(BUILD_DIR)/engram.o $(BUILD_DIR)/gguf.o $(BUILD_DIR)/metal_ctx
 # Public Metal headers and every Slice 4 header must stay plain C++20 (no
 # Objective-C syntax) and compile standalone.
 PURE_CXX_HEADERS := metal_ctx.hpp metal_ops.hpp metal_shaders.hpp qwen4_model.hpp sampler.hpp \
-	profiles.hpp json.hpp ui_html.hpp server.hpp
+	profiles.hpp json.hpp ui_html.hpp server.hpp tokenizer.hpp engram.hpp
 
 .PHONY: all test check-no-mmap check-headers clean
 
@@ -73,6 +74,11 @@ $(TEST_SLICE4): tests/test_slice4.mm $(ALL_OBJS) $(SERVER_OBJS) | $(BUILD_DIR)
 $(TEST_SLICE5): tests/test_slice5.mm tests/test_slice3.mm $(ALL_OBJS) $(SERVER_OBJS) | $(BUILD_DIR)
 	$(CXX) $(OBJCXXFLAGS) $(DEPFLAGS) -MF $(BUILD_DIR)/test_slice5.d $< $(ALL_OBJS) $(SERVER_OBJS) $(LDFLAGS) -o $@
 
+# Slice 7 (profiles, UI, tool calling, snapshots, prefix reuse, parallel
+# Engram): reuses the Slice 3 synthetic-model fixtures the same way.
+$(TEST_SLICE7): tests/test_slice7.mm tests/test_slice3.mm $(ALL_OBJS) $(SERVER_OBJS) | $(BUILD_DIR)
+	$(CXX) $(OBJCXXFLAGS) $(DEPFLAGS) -MF $(BUILD_DIR)/test_slice7.d $< $(ALL_OBJS) $(SERVER_OBJS) $(LDFLAGS) -o $@
+
 # Static guard for the zero-RAM Engram invariant: the GGUF parser, the Engram
 # gatherer and the Metal runtime / ops (GPU weight uploads) must not reference
 # mmap; the gatherer must use pread + fcntl (F_NOCACHE) and the Metal weight
@@ -92,14 +98,15 @@ check-headers:
 	done
 	@echo "check-headers: PASS"
 
-test: $(TEST_SMOKE) $(TEST_SLICE1) $(TEST_SLICE2) $(TEST_SLICE3) $(TEST_SLICE4) $(TEST_SLICE5) $(BIN) check-no-mmap \
-		check-headers
+test: $(TEST_SMOKE) $(TEST_SLICE1) $(TEST_SLICE2) $(TEST_SLICE3) $(TEST_SLICE4) $(TEST_SLICE5) $(TEST_SLICE7) $(BIN) \
+		check-no-mmap check-headers
 	./$(TEST_SMOKE)
 	./$(TEST_SLICE1) ./$(BIN)
 	./$(TEST_SLICE2)
 	./$(TEST_SLICE3) ./$(BIN)
 	./$(TEST_SLICE4) ./$(BIN)
 	./$(TEST_SLICE5) ./$(BIN)
+	./$(TEST_SLICE7) ./$(BIN)
 
 clean:
 	rm -rf $(BUILD_DIR)

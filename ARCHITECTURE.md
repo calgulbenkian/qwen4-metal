@@ -24,7 +24,7 @@ Binding contract for all implementation slices of `qwen4-metal`. Every formula b
   - Layers where `(il + 1) % 4 != 0` (**30 layers**): Gated DeltaNet linear attention
   - Layers where `(il + 1) % 4 == 0` (**10 layers**: `il = 3, 7, 11, 15, 19, 23, 27, 31, 35, 39`): Qwen Sparse Attention (QSA)
 - **Hyper-Connections:** `hc_count = 4`, `hc_dim = 4 * 2048 = 8192`, `hc_lowrank = 256`
-- **PLE / Engram:** `ple_layer_ids = [2]`, `ngram_size = 3`, `heads_per_ngram = 8`, `ple_n_heads = (3 - 1) * 8 = 16`, `ple_conv_kernel = 4`, `ple_dilation = ngram_size = 3`, `ple_hist = (4 - 1) * 3 = 9`
+- **PLE / Engram:** attaches at **`blk.1` (`il == 1`, 0-indexed)** — Hugging Face's 1-indexed `ple_layer_ids = [2]` is GGUF `qwen4exp.ple.layers = [1]`, loaded as `hp.ple_layers` and consulted by `src/qwen4_model.mm` (never hard-coded); `ngram_size = 3`, `heads_per_ngram = 8`, `ple_n_heads = (3 - 1) * 8 = 16`, `ple_conv_kernel = 4`, `ple_dilation = ngram_size = 3`, `ple_hist = (4 - 1) * 3 = 9`
 - **Gated DeltaNet:** `n_k_heads = 16`, `n_v_heads = 32`, `head_k_dim = head_v_dim = 128`, `key_dim = 2048`, `value_dim = 4096`, `conv_dim = 2 * key_dim + value_dim = 8192`, `conv_kernel = 4`, `ssm_state = [128, 128, 32]` in FP32
 - **QSA:** `n_head = 16`, `n_head_kv = 2`, `head_dim = 256`, `partial_rotary_factor = 0.25` (64 rotary dims), `rope_theta = 10000000`, `mrope_interleaved = true`, `mrope_section = [11, 11, 10]`; indexer: `indexer_n_head = 4`, `indexer_head_dim = 128`, `indexer_kpool = 4`, `indexer_budget = 2048` (512 blocks of 4 + up to 3 tail cells)
 - **MoE:** `n_expert = 256`, `n_expert_used = 8`, `moe_intermediate_size = 512`, `shared_expert_intermediate_size = 512`
@@ -45,8 +45,8 @@ Binding contract for all implementation slices of `qwen4-metal`. Every formula b
    - `cur = hc_mix(res_hc, hc_head_norm, hc_head_down, hc_head_up, nullptr)` (`[2048]`).
    - `logits = output.weight @ cur` (`[248320]`).
 
-### 2.3 Layer-2 Engram / PLE (NVMe-streamed)
-Before `hc_attn_mix` on `il == 2`:
+### 2.3 Engram / PLE at `blk.1` (NVMe-streamed)
+Before `hc_attn_mix` on every layer in `hp.ple_layers` — for Qwen4-35B-A3B that is `blk.1` (`il == 1`, 0-indexed; HF's 1-indexed "layer 2", `ple_layer_ids = [2]`). Earlier slices call this block "Layer-2 PLE" in that 1-indexed sense:
 1. **Host-side n-gram hash (exact `qwen4exp` rule):**
    - Window `ctx[0] = tok[t]`; for `s = 1..ngram_size-1`, walk back in sequence history. If predecessor is missing (`< 0`) or equals `ple_eos_token_id`, cut the window and set `ctx[s..ngram_size-1] = ple_eos_token_id`. (A token's own EOS does not cut its own context.)
    - For `n = 2..ngram_size`:
@@ -89,6 +89,7 @@ Before `hc_attn_mix` on `il == 2`:
    - Raw indexer key `k_raw = index_k_proj @ cur` (`[128]`), stored in indexer cache.
    - Each full block of 4 tokens averages its 4 raw keys -> RMSNorm (`index_k_norm`) -> RoPE at the block's first member position -> `k_pool`.
    - Indexer query `q_idx = RoPE(RMSNorm(index_q_proj @ cur, index_q_norm))` (`[128, 4]`).
+   - **Indexer RoPE is partial: `rotary_dim = 64`** of the 128 indexer dims (NeoX half split over the first 64, the other 64 unrotated), for both `k_pool` and `q_idx` — exactly `d.idx_rope_dim = std::min(hp.rope_dim, hp.indexer_head_dim)` = `min(64, 128)` in `src/qwen4_model.mm`.
    - Block score: `score[b] = (1/sqrt(128)) * sum_{h=0..3} relu(dot(q_idx[h], k_pool[b]))`.
    - Select top `min(n_pool, 2048 / 4)` causal blocks + incomplete tail (up to 3 cells). (When `seq_len <= 2048`, all causal tokens are selected.)
 5. GQA attention (`16 Q / 2 KV`, `scale = 1/sqrt(256)`) over selected cells, multiplied by `sigmoid(gate)`, projected by `wo`.

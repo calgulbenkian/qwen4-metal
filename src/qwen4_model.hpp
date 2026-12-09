@@ -18,8 +18,16 @@
 //    micro-batch is one Metal command buffer. Chunked prefill produces the
 //    same logits as token-by-token decode.
 //  * reset_state() clears every recurrent / conv / KV / PLE state.
+//  * save_snapshot() / restore_snapshot() copy the complete sequence state
+//    to / from host RAM (specs/SLICE-7-USABILITY-TOOLS-PREFILL.md §3.2):
+//    every GDN ssm + conv state, every PLE rolling conv state, the QSA
+//    k / v / idx_raw rows [0, n_past) and idx_pool blocks [0, n_past / ratio)
+//    (never the unused tail up to max_ctx), n_past and the n-gram history.
+//    No GPU memory is used; forward(A) -> save -> reset -> restore ->
+//    forward(B) is bit-identical to forward(A) -> forward(B).
 //  * unload() releases every GPU buffer (context().allocated_bytes() == 0)
-//    and closes the Engram file; load() may be called again afterwards.
+//    and closes the Engram file (freeing the opt-in Engram row cache);
+//    load() may be called again afterwards.
 //
 // Pure C++ header (no Objective-C).
 #pragma once
@@ -40,6 +48,30 @@ struct EngineOptions {
     uint32_t max_ubatch = 256;   // tokens per Metal command buffer
     uint64_t max_gpu_bytes = 0;  // MetalContext cap (0 = uncapped); fixed at the first load
     uint64_t min_free_ram_bytes = 0;  // host RAM floor (0 = off); fixed at the first load
+    // Opt-in host-RAM cache of raw Engram rows (--engram-cache-mb). 0 (the
+    // default) keeps the strict zero-RAM Engram: every row is an F_NOCACHE
+    // pread and no cache memory exists.
+    uint64_t engram_cache_bytes = 0;
+};
+
+// Host-RAM copy of an engine's complete sequence state (see the contract
+// above). Plain data: copyable, movable, and owned entirely by the caller.
+struct EngineSnapshot {
+    uint64_t fingerprint = 0;      // model / layout identity (0 = empty snapshot)
+    uint32_t n_past = 0;
+    std::vector<int32_t> history;  // last (ngram_size - 1) tokens
+    std::vector<float> data;       // every state segment, in layer order
+
+    bool empty() const { return fingerprint == 0; }
+    // Host bytes held (data + history).
+    uint64_t host_bytes() const { return data.capacity() * sizeof(float) + history.capacity() * sizeof(int32_t); }
+    // Frees all host memory (host_bytes() == 0 afterwards).
+    void clear() {
+        fingerprint = 0;
+        n_past = 0;
+        std::vector<int32_t>().swap(history);
+        std::vector<float>().swap(data);
+    }
 };
 
 // Which tensor layouts load() found (for diagnostics and tests).
@@ -66,6 +98,19 @@ public:
     // Zeroes all sequence state (n_past = 0).
     bool reset_state(std::string* err);
 
+    // Copies the current sequence state into *out (replacing its contents).
+    // Fails closed when the engine is unloaded, a batch is open, or the state
+    // is invalid after a partial / GPU failure.
+    bool save_snapshot(EngineSnapshot* out, std::string* err) const;
+    // Restores a snapshot taken from an engine with the same model and
+    // layout. Fails closed (engine state untouched) when the engine is
+    // unloaded, the fingerprint differs, snap.n_past > max_ctx(), or the
+    // snapshot is malformed.
+    bool restore_snapshot(const EngineSnapshot& snap, std::string* err);
+    // Model / layout fingerprint a snapshot of this engine carries (0 when
+    // unloaded).
+    uint64_t state_fingerprint() const;
+
     // Runs `tokens` (T >= 1) at positions n_past .. n_past + T - 1.
     // logits receives n_vocab floats for the last token, or T * n_vocab
     // (token-major) with all_logits. On failure the engine refuses further
@@ -86,6 +131,10 @@ public:
     // Engram NVMe accounting (rows / bytes pread since load).
     uint64_t engram_rows_read() const;
     uint64_t engram_bytes_read() const;
+    // Opt-in Engram row cache counters (0 when off or unloaded).
+    uint64_t engram_cache_hits() const;
+    uint64_t engram_cache_misses() const;
+    uint64_t engram_cache_bytes() const;
 
 private:
     struct Impl;
