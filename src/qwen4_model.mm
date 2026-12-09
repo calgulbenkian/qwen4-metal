@@ -803,6 +803,18 @@ struct Qwen4Engine::Impl {
         return h == 0 ? 1 : h;  // 0 is reserved for "empty snapshot"
     }
 
+    uint64_t snapshot_bytes() const {
+        if (!is_loaded || ctx.in_batch() || !state_ok) return 0;
+        std::vector<StateSeg> segs;
+        if (!state_segments(n_past, &segs, nullptr)) return 0;
+        uint64_t total = 0;
+        for (const StateSeg& s : segs) total += s.floats;
+        if (total > UINT64_MAX / kF) return UINT64_MAX;
+        const uint64_t data_b = total * kF;
+        const uint64_t hist_b = static_cast<uint64_t>(history.size()) * sizeof(int32_t);
+        return (data_b > UINT64_MAX - hist_b) ? UINT64_MAX : data_b + hist_b;
+    }
+
     bool save_snapshot(EngineSnapshot* out, std::string* err) const {
         if (!is_loaded) {
             set_err(err, "engine: not loaded");
@@ -1105,6 +1117,7 @@ bool Qwen4Engine::load(const std::string& gguf_path, const EngineOptions& opt, s
 void Qwen4Engine::unload() { impl_->release(); }
 bool Qwen4Engine::loaded() const { return impl_->is_loaded; }
 bool Qwen4Engine::reset_state(std::string* err) { return impl_->reset(err); }
+uint64_t Qwen4Engine::snapshot_bytes() const { return impl_->snapshot_bytes(); }
 bool Qwen4Engine::save_snapshot(EngineSnapshot* out, std::string* err) const { return impl_->save_snapshot(out, err); }
 bool Qwen4Engine::restore_snapshot(const EngineSnapshot& snap, std::string* err) {
     return impl_->restore_snapshot(snap, err);

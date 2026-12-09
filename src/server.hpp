@@ -39,11 +39,14 @@
 //    <tool_call> starts, then structured delta.tool_calls. Without tools the
 //    reply bytes are exactly the Slice 4 ones.
 //  * Prefix reuse: the engine's exact token sequence (live_ids) is extended
-//    in place when a request appends to it; otherwise a single-slot host-RAM
-//    snapshot of a leading system (+ tools) block (64..4096 tokens) is
-//    restored; usage.prompt_tokens_details.cached_tokens reports the reused
-//    tokens. /api/chat, /api/reset, /api/unload, idle unload and every error
-//    invalidate live_ids; /api/reset and any unload also free the snapshot.
+//    in place when a request appends to it; otherwise the longest matching
+//    host-RAM snapshot is restored — either the pre-assistant-boundary turn
+//    checkpoint (turn_snap, up to kTurnSnapMaxTokens / kTurnSnapMaxHostBytes)
+//    for multi-turn OpenAI / tool-calling loops, or the static leading
+//    system (+ tools) block (prefix_snap, 64..4096 tokens) across tasks.
+//    usage.prompt_tokens_details.cached_tokens reports the reused tokens.
+//    /api/chat invalidates live_ids and turn_snap; /api/reset, /api/unload,
+//    and idle unload free all snapshots.
 //
 // Pure C++20 header (no Objective-C).
 #pragma once
@@ -78,6 +81,7 @@ struct ServerOptions {
     size_t max_body_bytes = 1u << 20;   // larger bodies get 413
     uint32_t io_timeout_ms = 15000;     // per-socket recv/send timeout and request-read deadline
     uint32_t max_connections = 32;      // more concurrent connections get 503
+    uint64_t turn_snap_max_host_bytes = 512ULL << 20;  // host-RAM cap on turn_snap (0 disables turn_snap)
 
     // Operational log sink (never receives prompt or reply text). Empty:
     // lines go to stderr.
@@ -103,6 +107,8 @@ struct ServerOptions {
 // that share it.
 inline constexpr size_t kPrefixMinTokens = 64;
 inline constexpr size_t kPrefixMaxTokens = 4096;
+inline constexpr size_t kTurnSnapMaxTokens = 16384;
+inline constexpr uint64_t kTurnSnapMaxHostBytes = 512ULL << 20;
 
 // Request-header validation (exposed for tests).
 // Host: "127.0.0.1", "127.0.0.1:<port>", "localhost", "localhost:<port>"

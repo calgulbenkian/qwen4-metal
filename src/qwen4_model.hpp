@@ -98,6 +98,10 @@ public:
     // Zeroes all sequence state (n_past = 0).
     bool reset_state(std::string* err);
 
+    // Exact host bytes save_snapshot() would allocate at the current n_past
+    // (0 when unloaded, inside a batch, or after an error). Allocates nothing.
+    uint64_t snapshot_bytes() const;
+
     // Copies the current sequence state into *out (replacing its contents).
     // Fails closed when the engine is unloaded, a batch is open, or the state
     // is invalid after a partial / GPU failure.
