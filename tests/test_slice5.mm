@@ -422,6 +422,48 @@ static void test_scratch_arena() {
     CHECK(ctx.scratch_arena_bytes() == 0 && ctx.allocated_bytes() == base);
     CHECK(base == 0);
 
+    // MetalBinding::at overflow safety (even when length == 0 and off == UINT64_MAX).
+    {
+        MetalBuffer z;
+        CHECK(ctx.alloc(1024, &z, &err));
+        const MetalBinding full(z);
+        CHECK(full.at(256).avail() == 768 && full.at(1024).avail() == 0 && full.at(UINT64_MAX).avail() == 0);
+        const MetalBinding capped_b(z, 64, 128);
+        CHECK(capped_b.at(32).avail() == 96 && capped_b.at(128).avail() == 0 && capped_b.at(UINT64_MAX).avail() == 0);
+    }
+    // Batch-scoped arena override (large prefill chunks): fail closed outside
+    // batch, on zero/overflow size, after prior arena allocs or a second call;
+    // recycles via arena_mark/arena_rewind and releases completely on batch end.
+    CHECK(!ctx.use_batch_arena(4096, &err) && contains(err, "active batch"));
+    {
+        CHECK_MSG(ctx.reserve_scratch_arena(4096, &err), err);
+        const uint64_t with_small = ctx.allocated_bytes();
+        const uint64_t bu0 = ctx.batch_arena_uses();
+        CHECK_MSG(ctx.begin_batch(&err), err);
+        CHECK(!ctx.use_batch_arena(0, &err));
+        CHECK(!ctx.use_batch_arena(UINT64_MAX, &err));
+        CHECK_MSG(ctx.use_batch_arena(64 * 1024 - 13, &err), err);
+        CHECK(ctx.batch_arena_uses() == bu0 + 1);
+        CHECK(!ctx.use_batch_arena(4096, &err));  // second call in same batch refused
+        const uint64_t fb_b = ctx.arena_fallbacks();
+        MetalBinding b1, b2, b3;
+        CHECK(ctx.alloc_arena_scratch(16 * 1024, &b1, &err) && b1.offset == 0 && b1.avail() == 16 * 1024);
+        const uint64_t m = ctx.arena_mark();
+        CHECK(ctx.alloc_arena_scratch(32 * 1024, &b2, &err) && b2.offset == 16 * 1024);
+        ctx.arena_rewind(m);
+        CHECK(ctx.alloc_arena_scratch(32 * 1024, &b3, &err) && b3.offset == 16 * 1024 && b3.buf == b2.buf);
+        CHECK(ctx.arena_fallbacks() == fb_b);
+        CHECK_MSG(ctx.end_batch_and_wait(&err), err);
+        // Temporary batch arena is gone; persistent small arena stays intact.
+        CHECK(ctx.allocated_bytes() == with_small && ctx.scratch_arena_bytes() == 4096);
+        // Calling use_batch_arena after an arena allocation in the same batch fails closed.
+        CHECK_MSG(ctx.begin_batch(&err), err);
+        CHECK(ctx.alloc_arena_scratch(64, &b1, &err));
+        CHECK(!ctx.use_batch_arena(8192, &err));
+        ctx.abort_batch();
+        ctx.release_scratch_arena();
+        CHECK(ctx.allocated_bytes() == base);
+    }
     // max_gpu_bytes: a reservation past the cap fails closed and leaves no arena.
     MetalContext capped;
     CHECK_MSG(capped.init(&err, 1ull << 20), err);
@@ -432,6 +474,12 @@ static void test_scratch_arena() {
     CHECK(capped.scratch_arena_bytes() == 0 && capped.allocated_bytes() == before);
     CHECK_MSG(capped.reserve_scratch_arena(64 * 1024, &err), err);
     CHECK(capped.scratch_arena_bytes() == 64 * 1024);
+    // Batch arena past max_gpu_bytes fails closed without leaking.
+    CHECK_MSG(capped.begin_batch(&err), err);
+    const uint64_t cap_bu = capped.batch_arena_uses();
+    CHECK(!capped.use_batch_arena(1ull << 20, &err) && contains(err, "max_gpu_bytes"));
+    CHECK(capped.batch_arena_uses() == cap_bu);
+    capped.abort_batch();
     // A replaced reservation releases the old one first.
     CHECK_MSG(capped.reserve_scratch_arena(128 * 1024, &err), err);
     CHECK(capped.allocated_bytes() <= before + 128 * 1024 + 16384);
@@ -880,8 +928,9 @@ static void test_model_arena_parity() {
         CHECK(eng.context().scratch_arena_bytes() == 0);
     }
 
-    // A 40-token prefill in one micro-batch overflows the 16-token arena and
-    // falls back to per-batch scratch; with max_ubatch = 16 it never does.
+    // A 40-token prefill in one micro-batch acquires one batch-scoped arena
+    // (zero per-layer fallbacks, recycled across every layer and freed at
+    // batch end); with max_ubatch = 16 it stays on the persistent arena.
     const auto prompt = synth_prompt(40, 4242);
     const auto ref = ref_logits(prompt);
     for (uint32_t ub : {256u, 16u}) {
@@ -889,16 +938,41 @@ static void test_model_arena_parity() {
         CHECK_MSG(load_engine(eng, g_unmerged_path, &err, ub), err);
         const uint64_t resident = eng.allocated_bytes();
         const uint64_t fb = eng.context().arena_fallbacks();
+        const uint64_t bu = eng.context().batch_arena_uses();
         std::vector<float> logits;
         CHECK_MSG(eng.forward(prompt, &logits, &err, true), err);
         const double e = max_abs_err(logits, ref);
         CHECK_MSG(e <= 1e-3, "ubatch " + std::to_string(ub) + " T=40 vs FP64 " + errs(e));
+        CHECK_MSG(eng.context().arena_fallbacks() == fb, "ubatch " + std::to_string(ub) + " fell back outside arena");
         if (ub == 256) {
-            CHECK_MSG(eng.context().arena_fallbacks() > fb, "T=40 should overflow the arena");
+            CHECK_MSG(eng.context().batch_arena_uses() == bu + 1, "T=40 should use one batch-scoped arena");
         } else {
-            CHECK_MSG(eng.context().arena_fallbacks() == fb, "16-token micro-batches overflowed the arena");
+            CHECK_MSG(eng.context().batch_arena_uses() == bu, "16-token micro-batches should not need a batch arena");
         }
         CHECK(eng.allocated_bytes() == resident);
+        eng.unload();
+        CHECK(eng.allocated_bytes() == 0);
+    }
+    // Tight GPU cap on a single T = 40 prefill chunk: passes with batch-arena
+    // layer reuse (4 layers share one ~3x-of-16-tok arena instead of 4x copies).
+    {
+        Qwen4Engine probe;
+        CHECK_MSG(load_engine(probe, g_merged_path, &err, 256), err);
+        const uint64_t res = probe.allocated_bytes();
+        const uint64_t a16 = probe.context().scratch_arena_bytes();
+        probe.unload();
+        // Budget allows resident + one batch arena (~2.6 * a16) + small staging,
+        // far below 4x unrecycled layers.
+        EngineOptions eo;
+        eo.max_ctx = 64;
+        eo.max_ubatch = 256;
+        eo.max_gpu_bytes = res + a16 * 3 + (256ull << 10);
+        Qwen4Engine eng;
+        CHECK_MSG(eng.load(g_merged_path, eo, &err), err);
+        std::vector<float> logits;
+        CHECK_MSG(eng.forward(prompt, &logits, &err, false), err);
+        CHECK(eng.context().arena_fallbacks() == 0 && eng.context().batch_arena_uses() == 1);
+        CHECK(eng.allocated_bytes() == res);
         eng.unload();
         CHECK(eng.allocated_bytes() == 0);
     }
