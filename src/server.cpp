@@ -938,6 +938,7 @@ struct Server::Impl {
         v.set("engram_bytes_read", s_bytes.load());
         v.set("n_past", s_n_past.load());
         v.set("max_ctx", opt.engine.max_ctx);
+        v.set("max_tokens", opt.max_tokens);
         v.set("idle_unload_sec", opt.idle_unload_sec);
         v.set("idle_seconds", s_busy.load() ? 0.0 : round3(idle_seconds()));
         v.set("lazy_load", opt.lazy_load);

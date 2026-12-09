@@ -731,11 +731,11 @@ static void test_profiles() {
     const HostProfile* st = find_host_profile("studio");
     CHECK(mb && m1 && st);
     if (!mb || !m1 || !st) return;
-    CHECK(mb->max_gpu_bytes == 38 * GiB && mb->min_free_ram_bytes == 6 * GiB && mb->max_ctx == 8192 &&
+    CHECK(mb->max_gpu_bytes == 38 * GiB && mb->min_free_ram_bytes == 2 * GiB && mb->max_ctx == 8192 &&
           mb->max_ubatch == 256 && mb->idle_unload_sec == 0);
-    CHECK(m1->max_gpu_bytes == 20937965568ull && m1->min_free_ram_bytes == 6 * GiB && m1->max_ctx == 4096 &&
+    CHECK(m1->max_gpu_bytes == 20937965568ull && m1->min_free_ram_bytes == 2 * GiB && m1->max_ctx == 4096 &&
           m1->max_ubatch == 128 && m1->idle_unload_sec == 300);
-    CHECK(st->max_gpu_bytes == 38 * GiB && st->min_free_ram_bytes == 42 * GiB && st->max_ctx == 8192 &&
+    CHECK(st->max_gpu_bytes == 38 * GiB && st->min_free_ram_bytes == 16 * GiB && st->max_ctx == 8192 &&
           st->max_ubatch == 256 && st->idle_unload_sec == 120);
     // Unknown / near-miss names fail closed.
     for (const char* bad : {"Studio", "STUDIO", "studio ", " studio", "m1", "m1-32GB", "mac", "laptop", "default"}) {
@@ -756,7 +756,7 @@ static void test_profiles() {
           g.min_free_ram_bytes == eo.min_free_ram_bytes);
     // Profile only.
     CHECK(resolve_guardrails("studio", {}, &g, &err));
-    CHECK(g.max_gpu_bytes == 38 * GiB && g.min_free_ram_bytes == 42 * GiB && g.max_ctx == 8192 && g.idle_unload_sec == 120);
+    CHECK(g.max_gpu_bytes == 38 * GiB && g.min_free_ram_bytes == 16 * GiB && g.max_ctx == 8192 && g.idle_unload_sec == 120);
     // Every explicit value wins, including explicit zeros.
     GuardrailOverrides ov;
     ov.max_ctx = 4096;
@@ -801,7 +801,7 @@ static void test_cli_flags() {
     const std::string bin = "'" + g_bin + "' --model '" + g_tmpdir + "/missing.gguf'";
     std::string out, err;
     int rc = run_cmd(bin + " --prompt hi --max-ctx 2048 --profile studio", &out, &err);
-    CHECK_MSG(rc == 1 && contains(err, "profile: studio (max_gpu 38.00 GiB, min_free 42.00 GiB, max_ctx 2048, ubatch 256"), err);
+    CHECK_MSG(rc == 1 && contains(err, "profile: studio (max_gpu 38.00 GiB, min_free 16.00 GiB, max_ctx 2048, ubatch 256"), err);
     rc = run_cmd(bin + " --profile studio --max-ctx 2048 --prompt hi", &out, &err);
     CHECK_MSG(rc == 1 && contains(err, "max_ctx 2048, ubatch 256"), err);
     rc = run_cmd(bin + " --ubatch 32 --min-free-gb 2 --max-gpu-gb 1.5 --profile m1-32gb --chat", &out, &err);
@@ -2027,7 +2027,7 @@ static void cli_serve_case(int sig, bool lazy) {
         CHECK(h.find("profile") && h.find("profile")->as_string() == "m1-32gb");
         CHECK(hnum(h, "max_ctx") == 64);                       // explicit flag before --profile wins
         CHECK(hnum(h, "max_gpu_bytes") == 20937965568ull);     // profile value
-        CHECK(hnum(h, "min_free_ram_bytes") == 6ull << 30);
+        CHECK(hnum(h, "min_free_ram_bytes") == 2ull << 30);
         CHECK(hnum(h, "idle_unload_sec") == 300);
         CHECK(hbool(h, "loaded") == !lazy);
         if (!lazy) {
@@ -2055,7 +2055,7 @@ static void cli_serve_case(int sig, bool lazy) {
     ::close(ep[0]);
     CHECK_MSG(exited && WIFEXITED(status) && WEXITSTATUS(status) == 0, out);
     CHECK_MSG(contains(out, sig == SIGINT ? "SIGINT received" : "SIGTERM received") && contains(out, "serve: stopped"), out);
-    CHECK_MSG(contains(out, "profile: m1-32gb (max_gpu 19.50 GiB, min_free 6.00 GiB, max_ctx 64, ubatch 16, idle_unload 300 s)"), out);
+    CHECK_MSG(contains(out, "profile: m1-32gb (max_gpu 19.50 GiB, min_free 2.00 GiB, max_ctx 64, ubatch 16, idle_unload 300 s)"), out);
     if (!lazy) CHECK_MSG(contains(out, "unload: shutdown"), out);
     CHECK(!contains(out, "hello"));  // the prompt never reaches the server's stderr
     if (port != 0) CHECK(connect_port(port, 500) < 0);

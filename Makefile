@@ -13,6 +13,7 @@ TEST_SLICE1 := $(BUILD_DIR)/test_slice1
 TEST_SLICE2 := $(BUILD_DIR)/test_slice2
 TEST_SLICE3 := $(BUILD_DIR)/test_slice3
 TEST_SLICE4 := $(BUILD_DIR)/test_slice4
+TEST_SLICE5 := $(BUILD_DIR)/test_slice5
 
 # Plain C++ objects (no Objective-C, no framework references) and the
 # Objective-C++ Metal runtime objects, kept apart so C++-only tests never need
@@ -67,6 +68,11 @@ $(TEST_SLICE3): tests/test_slice3.mm $(ALL_OBJS) | $(BUILD_DIR)
 $(TEST_SLICE4): tests/test_slice4.mm $(ALL_OBJS) $(SERVER_OBJS) | $(BUILD_DIR)
 	$(CXX) $(OBJCXXFLAGS) $(DEPFLAGS) -MF $(BUILD_DIR)/test_slice4.d $< $(ALL_OBJS) $(SERVER_OBJS) $(LDFLAGS) -o $@
 
+# Reuses the Slice 3 synthetic-model fixtures (tests/test_slice3.mm is
+# #included with its main renamed).
+$(TEST_SLICE5): tests/test_slice5.mm tests/test_slice3.mm $(ALL_OBJS) $(SERVER_OBJS) | $(BUILD_DIR)
+	$(CXX) $(OBJCXXFLAGS) $(DEPFLAGS) -MF $(BUILD_DIR)/test_slice5.d $< $(ALL_OBJS) $(SERVER_OBJS) $(LDFLAGS) -o $@
+
 # Static guard for the zero-RAM Engram invariant: the GGUF parser, the Engram
 # gatherer and the Metal runtime / ops (GPU weight uploads) must not reference
 # mmap; the gatherer must use pread + fcntl (F_NOCACHE) and the Metal weight
@@ -86,12 +92,14 @@ check-headers:
 	done
 	@echo "check-headers: PASS"
 
-test: $(TEST_SMOKE) $(TEST_SLICE1) $(TEST_SLICE2) $(TEST_SLICE3) $(TEST_SLICE4) $(BIN) check-no-mmap check-headers
+test: $(TEST_SMOKE) $(TEST_SLICE1) $(TEST_SLICE2) $(TEST_SLICE3) $(TEST_SLICE4) $(TEST_SLICE5) $(BIN) check-no-mmap \
+		check-headers
 	./$(TEST_SMOKE)
 	./$(TEST_SLICE1) ./$(BIN)
 	./$(TEST_SLICE2)
 	./$(TEST_SLICE3) ./$(BIN)
 	./$(TEST_SLICE4) ./$(BIN)
+	./$(TEST_SLICE5) ./$(BIN)
 
 clean:
 	rm -rf $(BUILD_DIR)

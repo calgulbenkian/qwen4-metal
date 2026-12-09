@@ -17,6 +17,20 @@ namespace {
 
 constexpr uint64_t kF = sizeof(float);
 constexpr uint32_t kIndexerDefaultRatio = 4;  // ARCHITECTURE.md §2.1 indexer_kpool
+// Micro-batch size the persistent scratch arena is sized for: decode (T = 1)
+// and small prefill chunks run entirely inside it; larger chunks overflow
+// into per-batch scratch (specs/SLICE-5-PERF-PROFILES.md §2).
+constexpr uint32_t kArenaMaxTokens = 16;
+
+// Sum of arena sub-allocations, each rounded up to the arena alignment.
+struct ArenaSize {
+    uint64_t T = 1;
+    uint64_t total = 0;
+    void f32(uint64_t elems_per_tok) {
+        const uint64_t a = MetalContext::kArenaAlign;
+        total += (elems_per_tok * T * kF + a - 1) / a * a;
+    }
+};
 
 void set_err(std::string* err, const std::string& msg) {
     if (err) *err = msg;
@@ -178,6 +192,8 @@ struct Qwen4Engine::Impl {
     EngramTable engram;
     PleDims ple_dims;
     std::vector<int32_t> history;  // last (ngram_size - 1) tokens for the n-gram hash
+    MetalBuffer lbuf;              // persistent last-token logits [n_vocab] (all_logits == false)
+    uint32_t arena_tokens = 0;     // micro-batch size the scratch arena covers
 
     // ---- tensor loading ---------------------------------------------------
     const GGUFTensorInfo* find(const std::string& name) const { return model.find_tensor(name); }
@@ -526,6 +542,12 @@ struct Qwen4Engine::Impl {
             }
             if (!load_ffn(il, L, err)) return false;
         }
+        // Persistent decode working set: last-token logits + scratch arena.
+        arena_tokens = std::min(opt.max_ubatch, kArenaMaxTokens);
+        if (!ctx.alloc(static_cast<uint64_t>(n_vocab) * kF, &lbuf, err) ||
+            !ctx.reserve_scratch_arena(arena_bytes(arena_tokens), err)) {
+            return false;
+        }
         is_loaded = true;
         state_ok = true;
         n_past = 0;
@@ -533,8 +555,98 @@ struct Qwen4Engine::Impl {
         return true;
     }
 
+    // Arena bytes for one micro-batch of T tokens: the trunk buffers that live
+    // for the whole batch plus the largest per-layer (or final-head) set of op
+    // temporaries; forward_chunk rewinds the arena after every layer. Mirrors
+    // the scratch requests of metal_ops.mm (an underestimate only costs
+    // fallback allocations, never correctness).
+    uint64_t arena_bytes(uint32_t T) const {
+        const uint64_t n = hp.n_embd, hc = hp.hc_count, lr = hp.hc_lowrank, HD = n * hc;
+        auto mix_temps = [&](ArenaSize& a, const HcW& w) {
+            a.f32(HD);  // xn
+            a.f32(lr);  // lo
+            a.f32(HD);  // gate
+            if (w.down_inject.present()) a.f32(lr + hc);
+        };
+        ArenaSize trunk{T, 0};
+        trunk.f32(HD);  // res
+        trunk.f32(n);   // mixed
+        trunk.f32(hc);  // inj
+        trunk.f32(n);   // blk_out
+        ArenaSize fin{T, 0};
+        mix_temps(fin, head);
+        uint64_t peak = fin.total;
+        for (const Layer& L : layers) {
+            ArenaSize a{T, 0};
+            if (L.ple_slot >= 0) {
+                const uint64_t C = ple_dims.channels(), S = ple_dims.n_streams;
+                for (int i = 0; i < 5; ++i) a.f32(C);  // key, kn, qn, gated, normed
+                a.f32(n);                              // value
+                a.f32(S);                              // gate
+            }
+            mix_temps(a, L.hc_attn);
+            if (L.recurrent) {
+                const uint64_t C = L.gdn.conv_dim(), VD = L.gdn.value_dim(), H = L.gdn.n_v_heads;
+                a.f32(L.qkv_gate.present() ? C + VD : C);  // proj
+                a.f32(VD);                                  // z
+                a.f32(L.beta_alpha.present() ? 2 * H : H);  // ba
+                if (!L.beta_alpha.present()) a.f32(H);      // ar
+                a.f32(H);                                   // beta
+                a.f32(H);                                   // g
+                a.f32(C);                                   // conv_out
+                a.f32(VD);                                  // o
+            } else {
+                const uint64_t hd = L.qsa.head_dim, QF = 2ull * L.qsa.n_head * hd, KV = uint64_t(L.qsa.n_kv) * hd,
+                               QH = uint64_t(L.qsa.n_head) * hd;
+                if (L.attn_qkv.present()) {
+                    a.f32(QF + 2 * KV);
+                } else {
+                    a.f32(QF);
+                    a.f32(KV);
+                    a.f32(KV);
+                }
+                a.f32(QH);  // q
+                a.f32(QH);  // att
+                if (L.qsa.indexer()) {
+                    a.f32(uint64_t(L.qsa.idx_n_head) * L.qsa.idx_dim);  // qi_raw
+                    a.f32(uint64_t(L.qsa.idx_n_head) * L.qsa.idx_dim);  // qi
+                }
+            }
+            mix_temps(a, L.hc_ffn);
+            if (L.moe) {
+                const uint64_t E = L.moe_d.n_expert, K = L.moe_d.k, F = L.moe_d.n_ff, Fs = L.moe_d.n_ff_sh;
+                a.f32(E);      // logits
+                a.f32(F * K);  // h
+                a.f32(n * K);  // routed
+                if (L.gate_up_exps.present()) {
+                    a.f32(2 * F * K);
+                } else {
+                    a.f32(F * K);
+                    a.f32(F * K);
+                }
+                if (Fs) {
+                    a.f32(Fs);  // sg
+                    a.f32(Fs);  // su
+                    a.f32(Fs);  // sh
+                    a.f32(n);   // sout
+                    a.f32(1);   // sgl
+                }
+                a.f32(K);  // ids
+                a.f32(K);  // weights
+            } else {
+                a.f32(L.n_ff_dense);
+                a.f32(L.n_ff_dense);
+            }
+            peak = std::max(peak, a.total);
+        }
+        return trunk.total + peak;
+    }
+
     void release() {
         if (ctx.in_batch()) ctx.abort_batch();
+        lbuf.release();
+        ctx.release_scratch_arena();
+        arena_tokens = 0;
         layers.clear();  // releases every per-layer weight + state buffer
         tok_embd = Mat();
         output = Mat();
@@ -578,65 +690,83 @@ struct Qwen4Engine::Impl {
             if (!engram.gather_rows(rows, ple_emb[s].data(), err)) return false;
         }
         const uint32_t n_out = all_logits ? T : 1;
-        MetalBuffer lbuf;
-        if (!ctx.alloc(static_cast<uint64_t>(n_out) * n_vocab * kF, &lbuf, err)) return false;
-        if (!ctx.begin_batch(err)) return false;
+        // Last-token logits land in the persistent lbuf; all-token logits need
+        // a buffer of their own.
+        MetalBuffer lbuf_all;
+        const MetalBuffer* lout = &lbuf;
+        if (all_logits) {
+            if (!ctx.alloc(static_cast<uint64_t>(n_out) * n_vocab * kF, &lbuf_all, err)) return false;
+            lout = &lbuf_all;
+        }
+        if (!ctx.begin_batch(err)) return false;  // restarts the arena cursor
         bool ok = [&]() -> bool {
-            const MetalBuffer *ids = nullptr, *res = nullptr, *mixed = nullptr, *inj = nullptr, *blk_out = nullptr;
-            if (!ctx.alloc_scratch(static_cast<uint64_t>(T) * 4, &ids, err) ||
-                !ctx.alloc_scratch(C * T * kF, &res, err) ||
-                !ctx.alloc_scratch(static_cast<uint64_t>(n) * T * kF, &mixed, err) ||
-                !ctx.alloc_scratch(static_cast<uint64_t>(hc) * T * kF, &inj, err) ||
-                !ctx.alloc_scratch(static_cast<uint64_t>(n) * T * kF, &blk_out, err)) {
-                return false;
-            }
+            // Host-written inputs (token ids, PLE rows) are staged in per-batch
+            // buffers, so every micro-batch still passes the max_gpu_bytes
+            // check before anything is committed (fails closed with state
+            // intact, as tests/test_slice3.mm's mid-prefill guard requires).
+            const MetalBuffer* ids = nullptr;
+            if (!ctx.alloc_scratch(static_cast<uint64_t>(T) * 4, &ids, err, false)) return false;
             std::memcpy(ids->data(), toks, static_cast<size_t>(T) * 4);
             std::vector<const MetalBuffer*> emb(ple_emb.size(), nullptr);
             for (size_t s = 0; s < ple_emb.size(); ++s) {
-                if (!ctx.alloc_scratch(ple_emb[s].size() * kF, &emb[s], err)) return false;
+                if (!ctx.alloc_scratch(ple_emb[s].size() * kF, &emb[s], err, false)) return false;
                 std::memcpy(emb[s]->data(), ple_emb[s].data(), ple_emb[s].size() * kF);
             }
-            if (!mtl::get_rows(ctx, tok_embd.type, tok_embd.buf, n, n_vocab, *ids, T, hc, *res, err)) return false;
+            // Trunk buffers live for the whole batch (allocated before the
+            // layer mark, never rewound); every op temporary of a layer is
+            // allocated after it and recycled when the layer ends.
+            MetalBinding res, mixed, inj, blk_out;
+            if (!ctx.alloc_arena_scratch(C * T * kF, &res, err) ||
+                !ctx.alloc_arena_scratch(static_cast<uint64_t>(n) * T * kF, &mixed, err) ||
+                !ctx.alloc_arena_scratch(static_cast<uint64_t>(hc) * T * kF, &inj, err) ||
+                !ctx.alloc_arena_scratch(static_cast<uint64_t>(n) * T * kF, &blk_out, err)) {
+                return false;
+            }
+            const uint64_t layer_mark = ctx.arena_mark();
+            if (!mtl::get_rows(ctx, tok_embd.type, tok_embd.buf, n, n_vocab, *ids, T, hc, res, err)) return false;
             for (uint32_t il = 0; il < hp.n_layer; ++il) {
                 Layer& L = layers[il];
                 if (L.ple_slot >= 0 &&
-                    !mtl::ple_metal_forward(ctx, ple_dims, L.ple_w(), *res, *emb[static_cast<size_t>(L.ple_slot)], T,
-                                            &L.ple_state, *res, err)) {
+                    !mtl::ple_metal_forward(ctx, ple_dims, L.ple_w(), res, *emb[static_cast<size_t>(L.ple_slot)], T,
+                                            &L.ple_state, res, err)) {
                     return false;
                 }
-                if (!mtl::hc_mix(ctx, hc_dims, L.hc_attn.view(), *res, T, *mixed, *inj, err)) return false;
+                if (!mtl::hc_mix(ctx, hc_dims, L.hc_attn.view(), res, T, mixed, inj, err)) return false;
                 const bool mix_ok = L.recurrent
-                                        ? mtl::gdn_forward(ctx, L.gdn, L.gdn_w(), *mixed, T, &L.gdn_state, *blk_out, err)
-                                        : mtl::qsa_forward(ctx, L.qsa, L.qsa_w(), *mixed, T, n_past, &L.qsa_cache,
-                                                           *blk_out, err);
-                if (!mix_ok || !mtl::hc_post_combine(ctx, *res, *blk_out, *inj, n, hc, T, *res, err) ||
-                    !mtl::hc_mix(ctx, hc_dims, L.hc_ffn.view(), *res, T, *mixed, *inj, err)) {
+                                        ? mtl::gdn_forward(ctx, L.gdn, L.gdn_w(), mixed, T, &L.gdn_state, blk_out, err)
+                                        : mtl::qsa_forward(ctx, L.qsa, L.qsa_w(), mixed, T, n_past, &L.qsa_cache,
+                                                           blk_out, err);
+                if (!mix_ok || !mtl::hc_post_combine(ctx, res, blk_out, inj, n, hc, T, res, err) ||
+                    !mtl::hc_mix(ctx, hc_dims, L.hc_ffn.view(), res, T, mixed, inj, err)) {
                     return false;
                 }
                 if (L.moe) {
-                    if (!mtl::moe_ffn_forward(ctx, L.moe_d, L.moe_w(), *mixed, T, *blk_out, err)) return false;
+                    if (!mtl::moe_ffn_forward(ctx, L.moe_d, L.moe_w(), mixed, T, blk_out, err)) return false;
                 } else {
-                    const MetalBuffer *g = nullptr, *u = nullptr;
+                    MetalBinding g, u;
                     const uint64_t fb = static_cast<uint64_t>(L.n_ff_dense) * T * kF;
-                    if (fb / kF > std::numeric_limits<uint32_t>::max() || !ctx.alloc_scratch(fb, &g, err) ||
-                        !ctx.alloc_scratch(fb, &u, err)) {
+                    if (fb / kF > std::numeric_limits<uint32_t>::max() || !ctx.alloc_arena_scratch(fb, &g, err) ||
+                        !ctx.alloc_arena_scratch(fb, &u, err)) {
                         return false;
                     }
                     const uint32_t nf = static_cast<uint32_t>(fb / kF);
-                    if (!(mtl::mul_mat(ctx, L.ffn_gate.type, L.ffn_gate.buf, n, L.n_ff_dense, *mixed, T, *g, err) &&
-                          mtl::mul_mat(ctx, L.ffn_up.type, L.ffn_up.buf, n, L.n_ff_dense, *mixed, T, *u, err) &&
-                          mtl::swiglu_mul(ctx, *g, *u, nf, *g, err) &&
-                          mtl::mul_mat(ctx, L.ffn_down.type, L.ffn_down.buf, L.n_ff_dense, n, *g, T, *blk_out, err))) {
+                    if (!(mtl::mul_mat(ctx, L.ffn_gate.type, L.ffn_gate.buf, n, L.n_ff_dense, mixed, T, g, err) &&
+                          mtl::mul_mat(ctx, L.ffn_up.type, L.ffn_up.buf, n, L.n_ff_dense, mixed, T, u, err) &&
+                          mtl::swiglu_mul(ctx, g, u, nf, g, err) &&
+                          mtl::mul_mat(ctx, L.ffn_down.type, L.ffn_down.buf, L.n_ff_dense, n, g, T, blk_out, err))) {
                         return false;
                     }
                 }
-                if (!mtl::hc_post_combine(ctx, *res, *blk_out, *inj, n, hc, T, *res, err)) return false;
+                if (!mtl::hc_post_combine(ctx, res, blk_out, inj, n, hc, T, res, err)) return false;
+                // Layer temporaries are dead: the next layer reuses the region
+                // (the serial encoder orders every later dispatch after them).
+                ctx.arena_rewind(layer_mark);
             }
             // Final head: hc_mix over the trunk streams (no inject), then output.weight.
-            const MetalBinding last(*res, all_logits ? 0 : static_cast<uint64_t>(T - 1) * C * kF);
+            const MetalBinding last = res.at(all_logits ? 0 : static_cast<uint64_t>(T - 1) * C * kF);
             const Mat& out_w = tied ? tok_embd : output;
-            return mtl::hc_mix(ctx, hc_dims, head.view(), last, n_out, *mixed, MetalBinding(), err) &&
-                   mtl::mul_mat(ctx, out_w.type, out_w.buf, n, n_vocab, *mixed, n_out, lbuf, err);
+            return mtl::hc_mix(ctx, hc_dims, head.view(), last, n_out, mixed, MetalBinding(), err) &&
+                   mtl::mul_mat(ctx, out_w.type, out_w.buf, n, n_vocab, mixed, n_out, *lout, err);
         }();
         if (!ok) {
             // Host-side validation failed: nothing was committed, state intact.
@@ -647,7 +777,7 @@ struct Qwen4Engine::Impl {
             state_ok = false;  // the GPU may have partially advanced recurrent state
             return false;
         }
-        std::memcpy(logits_out, lbuf.data(), static_cast<size_t>(n_out) * n_vocab * kF);
+        std::memcpy(logits_out, lout->data(), static_cast<size_t>(n_out) * n_vocab * kF);
         n_past += T;
         const size_t keep = hp.ple_ngram_size > 1 ? hp.ple_ngram_size - 1 : 0;
         history.insert(history.end(), toks, toks + T);

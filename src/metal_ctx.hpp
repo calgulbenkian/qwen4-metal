@@ -15,6 +15,16 @@
 //  * Work is encoded into one MTLCommandBuffer + one serial
 //    MTLComputeCommandEncoder per batch; end_batch_and_wait fails closed
 //    unless the command buffer completed without a GPU error.
+//  * Scratch arena (specs/SLICE-5-PERF-PROFILES.md §2): one persistent
+//    shared buffer, reserved once and charged like any allocation, from which
+//    alloc_arena_scratch bump-allocates 256-byte aligned batch temporaries
+//    with no newBufferWithLength and no memset. The cursor restarts at 0 on
+//    every begin_batch; arena_mark / arena_rewind recycle it between serially
+//    dependent ops inside one batch (the serial encoder runs every dispatch
+//    after the previous one completed, so a rewound region is only reused by
+//    later dispatches). When the arena is absent or exhausted the request
+//    falls back to a non-zeroed alloc_scratch buffer (correctness never
+//    depends on the arena size).
 //
 // This header contains no Objective-C and compiles from plain C++.
 #pragma once
@@ -66,23 +76,45 @@ private:
     uint64_t charged_ = 0;
 };
 
-// A buffer plus a byte offset into it.
+// A buffer plus a byte offset into it, optionally limited to `length` bytes
+// (0 = to the end of the buffer). Arena sub-allocations carry their exact
+// length so host-side extent checks stay as strict as for whole buffers.
 struct MetalBinding {
     const MetalBuffer* buf = nullptr;
     uint64_t offset = 0;
+    uint64_t length = 0;
     MetalBinding() = default;
-    MetalBinding(const MetalBuffer& b, uint64_t off = 0) : buf(&b), offset(off) {}  // NOLINT(google-explicit-constructor)
-    MetalBinding(MetalBuffer&&, uint64_t = 0) = delete;  // never bind a temporary
-    // Bytes available from offset to the end of the buffer (0 if invalid).
-    uint64_t avail() const { return buf && buf->valid() && offset <= buf->bytes() ? buf->bytes() - offset : 0; }
+    MetalBinding(const MetalBuffer& b, uint64_t off = 0, uint64_t len = 0)  // NOLINT(google-explicit-constructor)
+        : buf(&b), offset(off), length(len) {}
+    MetalBinding(MetalBuffer&&, uint64_t = 0, uint64_t = 0) = delete;  // never bind a temporary
+    // Bytes available from offset (0 if invalid): to the end of the buffer,
+    // capped at `length` when set.
+    uint64_t avail() const {
+        if (!buf || !buf->valid() || offset > buf->bytes()) return 0;
+        const uint64_t rem = buf->bytes() - offset;
+        return (length != 0 && length < rem) ? length : rem;
+    }
+    // The view `off` bytes further in, keeping the length cap (a view past
+    // the cap is empty: avail() == 0).
+    MetalBinding at(uint64_t off) const {
+        MetalBinding b = *this;
+        if (length != 0 && off >= length) {
+            b.offset = buf && buf->valid() ? buf->bytes() : offset;
+            b.length = 0;
+        } else {
+            b.offset = offset + off;
+            if (length != 0) b.length = length - off;
+        }
+        return b;
+    }
 };
 
 struct MetalGrid {
     uint32_t x = 1, y = 1, z = 1;
 };
 
-// Host available memory (free + inactive + speculative pages, from
-// host_statistics64 / vm_statistics64). False on a probe failure.
+// Host available memory (free + inactive + speculative + purgeable pages,
+// from host_statistics64 / vm_statistics64, overflow-checked). False on a probe failure.
 bool host_available_ram_bytes(uint64_t* out, std::string* err);
 
 // Maps a final MTLCommandBufferStatus (as an integer) plus the GPU error text
@@ -128,7 +160,25 @@ public:
     bool upload(const void* src, uint64_t bytes, MetalBuffer* out, std::string* err);
     // Batch-scoped scratch buffer (charged like alloc), released when the
     // batch ends. Requires an active batch; *out stays valid until then.
-    bool alloc_scratch(uint64_t bytes, const MetalBuffer** out, std::string* err);
+    // zero == false skips the CPU zero-fill (only for buffers every reader
+    // sees fully written by an earlier dispatch).
+    bool alloc_scratch(uint64_t bytes, const MetalBuffer** out, std::string* err, bool zero = true);
+
+    // Persistent scratch arena (see the file comment). reserve replaces any
+    // previous arena (refused inside a batch); the buffer is charged against
+    // max_gpu_bytes and counted in allocated_bytes() until release.
+    bool reserve_scratch_arena(uint64_t bytes, std::string* err);
+    void release_scratch_arena();
+    uint64_t scratch_arena_bytes() const;  // reserved capacity (0 = none)
+    uint64_t arena_mark() const;           // current bump cursor
+    // Resets the cursor to an earlier mark (marks past the cursor are ignored).
+    void arena_rewind(uint64_t mark);
+    // 256-byte aligned, non-zeroed sub-allocation of `bytes` (> 0) bound as
+    // {arena, offset, bytes}. Requires an active batch. Falls back to a
+    // non-zeroed alloc_scratch buffer when the arena is absent or exhausted.
+    bool alloc_arena_scratch(uint64_t bytes, MetalBinding* out, std::string* err);
+    // Requests served by the fallback since init (diagnostics / tests).
+    uint64_t arena_fallbacks() const;
 
     // Uploads one GGUF tensor's exact bytes (nbytes at abs_offset of its
     // shard) through pread. Refuses kEngramTensorName and any tensor whose
@@ -165,10 +215,15 @@ public:
         return end_batch_and_wait(err);
     }
 
+    static constexpr uint64_t kArenaAlign = 256;
+
 private:
     bool check_ram_floor(uint64_t floor, uint64_t extra_bytes, const char* what, std::string* err) const;
     std::shared_ptr<detail::MetalImpl> impl_;
     RamProbe probe_ = nullptr;
+    MetalBuffer arena_;            // declared after impl_: released first
+    uint64_t arena_cursor_ = 0;
+    uint64_t arena_fallbacks_ = 0;
 };
 
 }  // namespace q4m

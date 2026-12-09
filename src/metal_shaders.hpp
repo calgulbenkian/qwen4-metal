@@ -3,10 +3,15 @@
 // Contract: specs/SLICE-2-METAL-CORE.md §2-§3 and ARCHITECTURE.md §§2.2, 2.3,
 // 2.6. The source is compiled at runtime through
 // -[MTLDevice newLibraryWithSource:options:error:] (no xcrun metal, no
-// metallib). Every dequantizer reproduces src/dequant.cpp bit-exactly (same
-// IEEE operations in the same order, FP contraction disabled) and every dot
-// product / reduction accumulates in FP32 registers; quantized weights are
-// only ever expanded in registers, never into FP32 GPU buffers.
+// metallib). Every dequantizer (dequant_*, get_rows_*) reproduces
+// src/dequant.cpp bit-exactly (same IEEE operations in the same order, FP
+// contraction disabled) and every dot product / reduction accumulates in FP32
+// registers; quantized weights are only ever expanded in registers, never
+// into FP32 GPU buffers. The matmul kernels (specs/SLICE-5-PERF-PROFILES.md
+// §3) decode 16-weight units with hardware FP16 scale conversion and
+// explicit fma (both nibbles of each quant byte per load), so they match the
+// FP64 reference within 1e-4 rather than bit for bit; NaN / inf propagate
+// (math mode stays safe).
 //
 // Pure C++ header (no Objective-C).
 #pragma once
@@ -27,9 +32,13 @@ const std::string& metal_shader_source();
 // metal_kernel_names() is the Slice 2 core inventory (pinned by
 // tests/test_slice2.mm); metal_forward_kernel_names() lists the Slice 3
 // forward-pass kernels (token gather, Gated DeltaNet, QSA + indexer, merged
-// MoE helpers). init builds pipelines for both lists.
+// MoE helpers). metal_perf_kernel_names() lists the Slice 5 decode kernels
+// (mul_mv_<type> and mul_mv_id_<type>, the T == 1 GEMV / indexed-expert
+// GEMV for every matmul format). init builds pipelines for all three lists;
+// the first two stay pinned at their Slice 2 / Slice 3 sizes.
 const std::vector<std::string>& metal_kernel_names();
 const std::vector<std::string>& metal_forward_kernel_names();
+const std::vector<std::string>& metal_perf_kernel_names();
 
 // Kernel-name suffix for a weight format ("f32", "q4_k", ...), or nullptr if
 // the Metal matmul / dequant kernels do not support that format.
@@ -37,9 +46,11 @@ const char* metal_type_suffix(GGMLType type);
 
 // Shared launch geometry (must match the constants in the MSL source).
 inline constexpr uint32_t kMetalSimdWidth = 32;
-inline constexpr uint32_t kMetalMatRowsPerTG = 2;     // SIMD-groups (rows) per matmul threadgroup
-inline constexpr uint32_t kMetalMatTokTile = 8;       // tokens per matmul threadgroup (GEMM tile)
-inline constexpr uint32_t kMetalChunkElems = 16;      // weights dequantized per lane step
+inline constexpr uint32_t kMetalMatSimdGroups = 4;    // SIMD-groups per matmul threadgroup (128 threads)
+inline constexpr uint32_t kMetalMvRows = 4;           // output rows per SIMD-group, mul_mv / mul_mv_id (T == 1)
+inline constexpr uint32_t kMetalMmRows = 2;           // output rows per SIMD-group, mul_mm / mul_mm_id (T > 1)
+inline constexpr uint32_t kMetalMatTokTile = 8;       // tokens per mul_mm SIMD-group (GEMM tile)
+inline constexpr uint32_t kMetalChunkElems = 16;      // weights decoded per lane step (one unit)
 inline constexpr uint32_t kMetalReduceThreads = 256;  // threads for row reductions
 inline constexpr uint32_t kMetalEltThreads = 256;     // threads for element-wise kernels
 inline constexpr uint32_t kMetalRouterMaxExperts = 1024;
@@ -63,8 +74,21 @@ struct MetalMulMatParams {
     uint32_t n_expert;
     uint32_t k;             // experts used per token (mul_mat_id)
     uint32_t broadcast_x;   // mul_mat_id: x is [in_dim, T] (1) or [in_dim, k, T] (0)
-    uint32_t pad;
+    uint32_t split;         // matmuls: SIMD-groups splitting one row block's K range (1, 2 or 4)
 };
+// Rows per threadgroup of each matmul kernel family (split == 1).
+inline constexpr uint32_t kMetalMvRowsPerTG = kMetalMatSimdGroups * kMetalMvRows;
+inline constexpr uint32_t kMetalMmRowsPerTG = kMetalMatSimdGroups * kMetalMmRows;
+
+// Split-K factor of the matmul kernels: how many SIMD-groups of a threadgroup
+// walk disjoint unit ranges of the same rows (partial sums reduced in
+// threadgroup memory). A function of in_dim only, so two matmuls over the
+// same input (e.g. a merged tensor and its separate halves) sum in the same
+// order and agree bit for bit.
+inline uint32_t metal_mat_split(uint32_t in_dim) {
+    const uint32_t units = (in_dim + kMetalChunkElems - 1) / kMetalChunkElems;
+    return units >= 8 * kMetalSimdWidth ? 4u : (units >= 4 * kMetalSimdWidth ? 2u : 1u);
+}
 static_assert(sizeof(MetalMulMatParams) == 48);
 
 struct MetalRmsParams {

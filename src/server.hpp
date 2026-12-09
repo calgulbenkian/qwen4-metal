@@ -54,7 +54,7 @@ struct ServerOptions {
 
     // Request defaults (each request may override).
     bool think = true;
-    uint32_t max_tokens = 512;
+    uint32_t max_tokens = 4096;
     SamplerParams sampling;
     std::string system;             // default system prompt for /api/chat
 

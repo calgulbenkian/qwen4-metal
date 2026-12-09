@@ -53,8 +53,22 @@ bool f32_bytes(MetalContext& ctx, std::string* err, uint64_t n, uint64_t m, cons
     return true;
 }
 
-bool scratch(MetalContext& ctx, std::string* err, uint64_t bytes, const MetalBuffer** out) {
-    if (!ctx.alloc_scratch(bytes, out, err)) {
+// Fixed-size op temporaries: bump-allocated from the context's persistent
+// scratch arena (no newBufferWithLength, no memset), falling back to a
+// non-zeroed batch scratch buffer when the arena is absent or full. Every
+// such temporary is fully written by a GPU dispatch before any read.
+bool scratch(MetalContext& ctx, std::string* err, uint64_t bytes, MetalBinding* out) {
+    if (!ctx.alloc_arena_scratch(bytes, out, err)) {
+        ctx.poison_batch(err ? *err : std::string("scratch allocation failed"));
+        return false;
+    }
+    return true;
+}
+
+// Variable-size batch buffers (QSA indexer scores / mask, whose size depends
+// on pos0 + T) stay on per-batch alloc_scratch, outside the arena.
+bool batch_scratch(MetalContext& ctx, std::string* err, uint64_t bytes, const MetalBuffer** out) {
+    if (!ctx.alloc_scratch(bytes, out, err, false)) {
         ctx.poison_batch(err ? *err : std::string("scratch allocation failed"));
         return false;
     }
@@ -101,9 +115,15 @@ bool mul_mat(MetalContext& ctx, GGMLType wtype, MetalBinding W, uint32_t in_dim,
     p.n_chunks = ceil_div(in_dim, kMetalChunkElems);
     p.n_expert = 1;
     p.k = 1;
+    p.split = metal_mat_split(in_dim);
+    const MetalGrid tg{kMetalMatSimdGroups * kMetalSimdWidth, 1, 1};
+    if (T == 1) {  // decode GEMV
+        return ctx.encode(std::string("mul_mv_") + sfx, {W, x, y}, &p, sizeof(p),
+                          MetalGrid{ceil_div(out_dim, kMetalMvRowsPerTG / p.split), 1, 1}, tg, err);
+    }
     return ctx.encode(std::string("mul_mm_") + sfx, {W, x, y}, &p, sizeof(p),
-                      MetalGrid{ceil_div(out_dim, kMetalMatRowsPerTG), ceil_div(T, kMetalMatTokTile), 1},
-                      MetalGrid{kMetalMatRowsPerTG * kMetalSimdWidth, 1, 1}, err);
+                      MetalGrid{ceil_div(out_dim, kMetalMmRowsPerTG / p.split), ceil_div(T, kMetalMatTokTile), 1}, tg,
+                      err);
 }
 
 bool mul_mat_id(MetalContext& ctx, GGMLType wtype, MetalBinding W, uint32_t in_dim, uint32_t out_dim, uint32_t n_expert,
@@ -139,9 +159,16 @@ bool mul_mat_id(MetalContext& ctx, GGMLType wtype, MetalBinding W, uint32_t in_d
     p.n_expert = n_expert;
     p.k = k;
     p.broadcast_x = broadcast_x ? 1u : 0u;
+    p.split = metal_mat_split(in_dim);
+    const MetalGrid tg{kMetalMatSimdGroups * kMetalSimdWidth, 1, 1};
+    if (T == 1) {  // decode: k pairs, 4 rows per SIMD-group
+        return ctx.encode(std::string("mul_mv_id_") + sfx, {W, x, y, ids}, &p, sizeof(p),
+                          MetalGrid{ceil_div(out_dim, kMetalMvRowsPerTG / p.split), static_cast<uint32_t>(pairs), 1},
+                          tg, err);
+    }
     return ctx.encode(std::string("mul_mm_id_") + sfx, {W, x, y, ids}, &p, sizeof(p),
-                      MetalGrid{ceil_div(out_dim, kMetalMatRowsPerTG), static_cast<uint32_t>(pairs), 1},
-                      MetalGrid{kMetalMatRowsPerTG * kMetalSimdWidth, 1, 1}, err);
+                      MetalGrid{ceil_div(out_dim, kMetalMmRowsPerTG / p.split), static_cast<uint32_t>(pairs), 1}, tg,
+                      err);
 }
 
 bool dequantize_rows(MetalContext& ctx, GGMLType wtype, MetalBinding W, uint32_t in_dim, uint32_t n_rows,
@@ -376,9 +403,7 @@ bool moe_ffn_forward(MetalContext& ctx, const MoeDims& d, const MoeWeights& w, M
         return false;
     }
     if (shared && !f32_bytes(ctx, err, d.n_ff_sh, T, "moe_ffn_forward", &sh_b)) return false;
-    const MetalBuffer *logits = nullptr, *ids_s = nullptr, *wts_s = nullptr, *g = nullptr, *u = nullptr, *gu = nullptr,
-                      *h = nullptr, *routed = nullptr, *sg = nullptr, *su = nullptr, *sh = nullptr, *sout = nullptr,
-                      *sgl = nullptr;
+    MetalBinding logits, g, u, gu, h, routed, sg, su, sh, sout, sgl;
     if (!scratch(ctx, err, logit_b, &logits) || !scratch(ctx, err, ff_b, &h) ||
         !scratch(ctx, err, routed_b, &routed)) {
         return false;
@@ -393,44 +418,38 @@ bool moe_ffn_forward(MetalContext& ctx, const MoeDims& d, const MoeWeights& w, M
         return false;
     }
     MetalBinding ids = out_ids, wts = out_weights;
-    if (!ids.buf) {
-        if (!scratch(ctx, err, kt_b, &ids_s)) return false;
-        ids = MetalBinding(*ids_s);
-    }
-    if (!wts.buf) {
-        if (!scratch(ctx, err, kt_b, &wts_s)) return false;
-        wts = MetalBinding(*wts_s);
-    }
+    if (!ids.buf && !scratch(ctx, err, kt_b, &ids)) return false;
+    if (!wts.buf && !scratch(ctx, err, kt_b, &wts)) return false;
     const uint32_t kt_ff = static_cast<uint32_t>(ff_b / kF);
-    if (!(mul_mat(ctx, w.router_type, w.router, d.n_embd, d.n_expert, x, T, *logits, err) &&
-          moe_router_topk(ctx, *logits, d.n_expert, T, d.k, ids, wts, err))) {
+    if (!(mul_mat(ctx, w.router_type, w.router, d.n_embd, d.n_expert, x, T, logits, err) &&
+          moe_router_topk(ctx, logits, d.n_expert, T, d.k, ids, wts, err))) {
         return false;
     }
     if (merged) {
         if (!(mul_mat_id(ctx, w.gate_up_exps_type, w.gate_up_exps, d.n_embd, 2 * d.n_ff, d.n_expert, ids, d.k, x, true,
-                         T, *gu, err) &&
-              swiglu_split(ctx, *gu, d.n_ff, d.k * T, *h, err))) {
+                         T, gu, err) &&
+              swiglu_split(ctx, gu, d.n_ff, d.k * T, h, err))) {
             return false;
         }
-    } else if (!(mul_mat_id(ctx, w.gate_exps_type, w.gate_exps, d.n_embd, d.n_ff, d.n_expert, ids, d.k, x, true, T, *g,
+    } else if (!(mul_mat_id(ctx, w.gate_exps_type, w.gate_exps, d.n_embd, d.n_ff, d.n_expert, ids, d.k, x, true, T, g,
                             err) &&
-                 mul_mat_id(ctx, w.up_exps_type, w.up_exps, d.n_embd, d.n_ff, d.n_expert, ids, d.k, x, true, T, *u,
+                 mul_mat_id(ctx, w.up_exps_type, w.up_exps, d.n_embd, d.n_ff, d.n_expert, ids, d.k, x, true, T, u,
                             err) &&
-                 swiglu_mul(ctx, *g, *u, kt_ff, *h, err))) {
+                 swiglu_mul(ctx, g, u, kt_ff, h, err))) {
         return false;
     }
-    if (!mul_mat_id(ctx, w.down_exps_type, w.down_exps, d.n_ff, d.n_embd, d.n_expert, ids, d.k, *h, false, T, *routed,
+    if (!mul_mat_id(ctx, w.down_exps_type, w.down_exps, d.n_ff, d.n_embd, d.n_expert, ids, d.k, h, false, T, routed,
                     err)) {
         return false;
     }
-    if (!shared) return moe_combine_routed(ctx, *routed, wts, d.n_embd, d.k, T, out, err);
+    if (!shared) return moe_combine_routed(ctx, routed, wts, d.n_embd, d.k, T, out, err);
     const uint32_t t_sh = static_cast<uint32_t>(sh_b / kF);
-    return mul_mat(ctx, w.gate_sh_type, w.gate_sh, d.n_embd, d.n_ff_sh, x, T, *sg, err) &&
-           mul_mat(ctx, w.up_sh_type, w.up_sh, d.n_embd, d.n_ff_sh, x, T, *su, err) &&
-           swiglu_mul(ctx, *sg, *su, t_sh, *sh, err) &&
-           mul_mat(ctx, w.down_sh_type, w.down_sh, d.n_ff_sh, d.n_embd, *sh, T, *sout, err) &&
-           mul_mat(ctx, w.shared_gate_inp_type, w.shared_gate_inp, d.n_embd, 1, x, T, *sgl, err) &&
-           moe_combine_shared(ctx, *routed, wts, d.n_embd, d.k, T, *sout, *sgl, out, err);
+    return mul_mat(ctx, w.gate_sh_type, w.gate_sh, d.n_embd, d.n_ff_sh, x, T, sg, err) &&
+           mul_mat(ctx, w.up_sh_type, w.up_sh, d.n_embd, d.n_ff_sh, x, T, su, err) &&
+           swiglu_mul(ctx, sg, su, t_sh, sh, err) &&
+           mul_mat(ctx, w.down_sh_type, w.down_sh, d.n_ff_sh, d.n_embd, sh, T, sout, err) &&
+           mul_mat(ctx, w.shared_gate_inp_type, w.shared_gate_inp, d.n_embd, 1, x, T, sgl, err) &&
+           moe_combine_shared(ctx, routed, wts, d.n_embd, d.k, T, sout, sgl, out, err);
 }
 
 // ---------------------------------------------------------------------------
@@ -503,8 +522,7 @@ bool ple_metal_forward(MetalContext& ctx, const PleDims& dims, const PleMetalWei
         !need(ctx, err, w.conv, conv_b, "ple_metal_forward", "conv")) {
         return false;
     }
-    const MetalBuffer *key = nullptr, *value = nullptr, *kn = nullptr, *qn = nullptr, *gate = nullptr,
-                      *gated = nullptr, *normed = nullptr;
+    MetalBinding key, value, kn, qn, gate, gated, normed;
     if (!scratch(ctx, err, ct_b, &key) || !scratch(ctx, err, nt_b, &value) || !scratch(ctx, err, ct_b, &kn) ||
         !scratch(ctx, err, ct_b, &qn) || !scratch(ctx, err, st_b, &gate) || !scratch(ctx, err, ct_b, &gated) ||
         !scratch(ctx, err, ct_b, &normed)) {
@@ -521,21 +539,21 @@ bool ple_metal_forward(MetalContext& ctx, const PleDims& dims, const PleMetalWei
     p.inv_sqrt_n = static_cast<float>(1.0 / std::sqrt(static_cast<double>(n)));
     const uint32_t ct = static_cast<uint32_t>(ct_b / kF);
     const MetalBinding st(state->buffer());
-    if (!(mul_mat(ctx, w.key_type, w.key, E, C, emb, T, *key, err) &&
-          mul_mat(ctx, w.value_type, w.value, E, n, emb, T, *value, err) &&
-          rms_norm(ctx, *key, w.norm_key, w.norm_key_len, n, rows, dims.eps, *kn, err) &&
-          rms_norm(ctx, hidden, w.norm_query, w.norm_query_len, n, rows, dims.eps, *qn, err) &&
-          ctx.encode("kernel_ple_gate", {*kn, *qn, *gate}, &p, sizeof(p), MetalGrid{rows, 1, 1},
+    if (!(mul_mat(ctx, w.key_type, w.key, E, C, emb, T, key, err) &&
+          mul_mat(ctx, w.value_type, w.value, E, n, emb, T, value, err) &&
+          rms_norm(ctx, key, w.norm_key, w.norm_key_len, n, rows, dims.eps, kn, err) &&
+          rms_norm(ctx, hidden, w.norm_query, w.norm_query_len, n, rows, dims.eps, qn, err) &&
+          ctx.encode("kernel_ple_gate", {kn, qn, gate}, &p, sizeof(p), MetalGrid{rows, 1, 1},
                      MetalGrid{kMetalReduceThreads, 1, 1}, err) &&
-          ctx.encode("kernel_ple_value_scale", {*value, *gate, *gated}, &p, sizeof(p),
+          ctx.encode("kernel_ple_value_scale", {value, gate, gated}, &p, sizeof(p),
                      MetalGrid{ceil_div(ct, kMetalEltThreads), 1, 1}, MetalGrid{kMetalEltThreads, 1, 1}, err) &&
-          rms_norm(ctx, *gated, w.norm_conv, w.norm_conv_len, n, rows, dims.eps, *normed, err) &&
-          ctx.encode("kernel_ple_conv", {hidden, *gated, *normed, w.conv, st, hidden_out}, &p, sizeof(p),
+          rms_norm(ctx, gated, w.norm_conv, w.norm_conv_len, n, rows, dims.eps, normed, err) &&
+          ctx.encode("kernel_ple_conv", {hidden, gated, normed, w.conv, st, hidden_out}, &p, sizeof(p),
                      MetalGrid{ceil_div(ct, kMetalEltThreads), 1, 1}, MetalGrid{kMetalEltThreads, 1, 1}, err))) {
         return false;
     }
     if (p.hist == 0) return true;
-    return ctx.encode("kernel_ple_state_update", {*normed, st}, &p, sizeof(p),
+    return ctx.encode("kernel_ple_state_update", {normed, st}, &p, sizeof(p),
                       MetalGrid{ceil_div(C, kMetalEltThreads), 1, 1}, MetalGrid{kMetalEltThreads, 1, 1}, err);
 }
 
@@ -704,31 +722,31 @@ bool hc_mix(MetalContext& ctx, const HcDims& d, const HcMixWeights& w, MetalBind
         if (!mat_need(ctx, err, w.down, HD, lr, op, "down")) return false;
         if (want_inj && !mat_need(ctx, err, w.inject, HD, hc, op, "inject")) return false;
     }
-    const MetalBuffer *xn = nullptr, *lo = nullptr, *gate = nullptr, *di = nullptr;
+    MetalBinding xn, lo, gate, di;
     if (!scratch(ctx, err, hd_b, &xn) || !scratch(ctx, err, lr_b, &lo) || !scratch(ctx, err, hd_b, &gate)) return false;
     const float inv_hc = 1.0f / static_cast<float>(hc);
-    if (!hc_grouped_rms_norm(ctx, x, w.norm, w.norm_len, d.n_embd, hc, T, d.eps, *xn, err)) return false;
+    if (!hc_grouped_rms_norm(ctx, x, w.norm, w.norm_len, d.n_embd, hc, T, d.eps, xn, err)) return false;
     if (merged) {
         if (!scratch(ctx, err, di_b, &di)) return false;
-        if (!(mul_mat(ctx, w.down_inject.type, w.down_inject.w, HD, lr + hc, *xn, T, *di, err) &&
-              slice_cols(ctx, *di, lr + hc, 0, lr, T, *lo, lr, 0, err))) {
+        if (!(mul_mat(ctx, w.down_inject.type, w.down_inject.w, HD, lr + hc, xn, T, di, err) &&
+              slice_cols(ctx, di, lr + hc, 0, lr, T, lo, lr, 0, err))) {
             return false;
         }
-        if (want_inj && !(slice_cols(ctx, *di, lr + hc, lr, hc, T, out_inject, hc, 0, err) &&
+        if (want_inj && !(slice_cols(ctx, di, lr + hc, lr, hc, T, out_inject, hc, 0, err) &&
                           scale(ctx, out_inject, inv_hc, hc * T, out_inject, err))) {
             return false;
         }
     } else {
-        if (!mul_mat(ctx, w.down.type, w.down.w, HD, lr, *xn, T, *lo, err)) return false;
-        if (want_inj && !(mul_mat(ctx, w.inject.type, w.inject.w, HD, hc, *xn, T, out_inject, err) &&
+        if (!mul_mat(ctx, w.down.type, w.down.w, HD, lr, xn, T, lo, err)) return false;
+        if (want_inj && !(mul_mat(ctx, w.inject.type, w.inject.w, HD, hc, xn, T, out_inject, err) &&
                           scale(ctx, out_inject, inv_hc, hc * T, out_inject, err))) {
             return false;
         }
     }
     const uint32_t lrT = static_cast<uint32_t>(lr_b / kF);
-    return scale(ctx, *lo, inv_hc, lrT, *lo, err) && silu(ctx, *lo, lrT, *lo, err) &&
-           mul_mat(ctx, w.up.type, w.up.w, lr, HD, *lo, T, *gate, err) &&
-           hc_pre_mix(ctx, *xn, *gate, d.n_embd, hc, T, out_mixed, err);
+    return scale(ctx, lo, inv_hc, lrT, lo, err) && silu(ctx, lo, lrT, lo, err) &&
+           mul_mat(ctx, w.up.type, w.up.w, lr, HD, lo, T, gate, err) &&
+           hc_pre_mix(ctx, xn, gate, d.n_embd, hc, T, out_mixed, err);
 }
 
 // ---------------------------------------------------------------------------
@@ -816,8 +834,7 @@ bool gdn_forward(MetalContext& ctx, const GdnDims& d, const GdnWeights& w, Metal
                !mat_need(ctx, err, w.alpha, d.n_embd, H, op, "alpha")) {
         return false;
     }
-    const MetalBuffer *proj = nullptr, *z = nullptr, *ba = nullptr, *ar = nullptr, *beta = nullptr, *g = nullptr,
-                      *conv_out = nullptr, *o = nullptr;
+    MetalBinding proj, z, ba, ar, beta, g, conv_out, o;
     if (!scratch(ctx, err, merged_qkv ? proj_b : c_b, &proj) || !scratch(ctx, err, vd_b, &z) ||
         !scratch(ctx, err, merged_ba ? ba_b : h_b, &ba) || !scratch(ctx, err, h_b, &beta) ||
         !scratch(ctx, err, h_b, &g) || !scratch(ctx, err, c_b, &conv_out) || !scratch(ctx, err, vd_b, &o)) {
@@ -827,32 +844,32 @@ bool gdn_forward(MetalContext& ctx, const GdnDims& d, const GdnWeights& w, Metal
     uint32_t src_stride = C;
     if (merged_qkv) {
         src_stride = C + VD;
-        if (!(mul_mat(ctx, w.qkv_gate.type, w.qkv_gate.w, d.n_embd, C + VD, x, T, *proj, err) &&
-              slice_cols(ctx, *proj, C + VD, C, VD, T, *z, VD, 0, err))) {
+        if (!(mul_mat(ctx, w.qkv_gate.type, w.qkv_gate.w, d.n_embd, C + VD, x, T, proj, err) &&
+              slice_cols(ctx, proj, C + VD, C, VD, T, z, VD, 0, err))) {
             return false;
         }
-    } else if (!(mul_mat(ctx, w.qkv.type, w.qkv.w, d.n_embd, C, x, T, *proj, err) &&
-                 mul_mat(ctx, w.gate.type, w.gate.w, d.n_embd, VD, x, T, *z, err))) {
+    } else if (!(mul_mat(ctx, w.qkv.type, w.qkv.w, d.n_embd, C, x, T, proj, err) &&
+                 mul_mat(ctx, w.gate.type, w.gate.w, d.n_embd, VD, x, T, z, err))) {
         return false;
     }
     MetalGdnGateParams gp{};
     gp.n_heads = H;
     gp.n_tok = T;
-    MetalBinding bsrc(*ba), asrc(*ba);
+    MetalBinding bsrc(ba), asrc(ba);
     if (merged_ba) {
-        if (!mul_mat(ctx, w.beta_alpha.type, w.beta_alpha.w, d.n_embd, 2 * H, x, T, *ba, err)) return false;
+        if (!mul_mat(ctx, w.beta_alpha.type, w.beta_alpha.w, d.n_embd, 2 * H, x, T, ba, err)) return false;
         gp.beta_stride = gp.alpha_stride = 2 * H;
         gp.beta_off = 0;
         gp.alpha_off = H;
     } else {
-        if (!(mul_mat(ctx, w.beta.type, w.beta.w, d.n_embd, H, x, T, *ba, err) &&
-              mul_mat(ctx, w.alpha.type, w.alpha.w, d.n_embd, H, x, T, *ar, err))) {
+        if (!(mul_mat(ctx, w.beta.type, w.beta.w, d.n_embd, H, x, T, ba, err) &&
+              mul_mat(ctx, w.alpha.type, w.alpha.w, d.n_embd, H, x, T, ar, err))) {
             return false;
         }
-        asrc = MetalBinding(*ar);
+        asrc = MetalBinding(ar);
         gp.beta_stride = gp.alpha_stride = H;
     }
-    if (!ctx.encode("kernel_gdn_gates", {bsrc, asrc, w.dt_bias, w.ssm_a, *beta, *g}, &gp, sizeof(gp),
+    if (!ctx.encode("kernel_gdn_gates", {bsrc, asrc, w.dt_bias, w.ssm_a, beta, g}, &gp, sizeof(gp),
                     MetalGrid{ceil_div(h_b / kF, kMetalEltThreads), 1, 1}, MetalGrid{kMetalEltThreads, 1, 1}, err)) {
         return false;
     }
@@ -864,17 +881,17 @@ bool gdn_forward(MetalContext& ctx, const GdnDims& d, const GdnWeights& w, Metal
     cp.src_stride = src_stride;
     cp.src_off = 0;
     const MetalBinding cst(state->conv());
-    if (!ctx.encode("kernel_ssm_conv_silu", {*proj, w.conv, cst, *conv_out}, &cp, sizeof(cp),
+    if (!ctx.encode("kernel_ssm_conv_silu", {proj, w.conv, cst, conv_out}, &cp, sizeof(cp),
                     MetalGrid{ceil_div(c_b / kF, kMetalEltThreads), 1, 1}, MetalGrid{kMetalEltThreads, 1, 1}, err)) {
         return false;
     }
-    if (cp.hist > 0 && !ctx.encode("kernel_ssm_conv_state_update", {*proj, cst}, &cp, sizeof(cp),
+    if (cp.hist > 0 && !ctx.encode("kernel_ssm_conv_state_update", {proj, cst}, &cp, sizeof(cp),
                                    MetalGrid{ceil_div(C, kMetalEltThreads), 1, 1}, MetalGrid{kMetalEltThreads, 1, 1},
                                    err)) {
         return false;
     }
     const MetalL2Params lp{d.head_k_dim, 2 * d.n_k_heads, T, C, 0, d.eps, 0, 0};
-    if (!ctx.encode("kernel_l2_norm_rows", {*conv_out}, &lp, sizeof(lp), MetalGrid{2 * d.n_k_heads * T, 1, 1},
+    if (!ctx.encode("kernel_l2_norm_rows", {conv_out}, &lp, sizeof(lp), MetalGrid{2 * d.n_k_heads * T, 1, 1},
                     MetalGrid{kMetalSimdWidth, 1, 1}, err)) {
         return false;
     }
@@ -890,14 +907,14 @@ bool gdn_forward(MetalContext& ctx, const GdnDims& d, const GdnWeights& w, Metal
     rp.v_off = 2 * KD;
     rp.scale = static_cast<float>(1.0 / std::sqrt(static_cast<double>(d.head_k_dim)));
     const MetalBinding sst(state->ssm());
-    if (!ctx.encode("kernel_gdn_recurrence", {*conv_out, *beta, *g, sst, *o}, &rp, sizeof(rp),
+    if (!ctx.encode("kernel_gdn_recurrence", {conv_out, beta, g, sst, o}, &rp, sizeof(rp),
                     MetalGrid{ceil_div(static_cast<uint64_t>(H) * d.head_v_dim, kMetalGdnRowsPerTG), 1, 1},
                     MetalGrid{kMetalGdnRowsPerTG * kMetalSimdWidth, 1, 1}, err)) {
         return false;
     }
     const uint32_t vdT = static_cast<uint32_t>(vd_b / kF);
-    return rms_norm(ctx, *o, w.norm, d.head_v_dim, d.head_v_dim, H * T, d.eps, *o, err) &&
-           sigmoid_mul(ctx, *o, *z, vdT, *o, err) && mul_mat(ctx, w.out.type, w.out.w, VD, d.n_embd, *o, T, out, err);
+    return rms_norm(ctx, o, w.norm, d.head_v_dim, d.head_v_dim, H * T, d.eps, o, err) &&
+           sigmoid_mul(ctx, o, z, vdT, o, err) && mul_mat(ctx, w.out.type, w.out.w, VD, d.n_embd, o, T, out, err);
 }
 
 // ---------------------------------------------------------------------------
@@ -1007,13 +1024,13 @@ bool qsa_forward(MetalContext& ctx, const QsaDims& d, const QsaWeights& w, Metal
     }
 
     // Projections.
-    const MetalBuffer *proj = nullptr, *kraw = nullptr, *vraw = nullptr, *q = nullptr, *att = nullptr;
+    MetalBinding proj, kraw, vraw, q, att;
     MetalBinding qsrc, ksrc, vsrc;
     uint32_t qstride = QF, kstride = KV, vstride = KV, qoff = 0, koff = 0, voff = 0;
     if (merged) {
         if (!scratch(ctx, err, proj_b, &proj)) return false;
-        if (!mul_mat(ctx, w.qkv.type, w.qkv.w, d.n_embd, QF + 2 * KV, x, T, *proj, err)) return false;
-        qsrc = ksrc = vsrc = MetalBinding(*proj);
+        if (!mul_mat(ctx, w.qkv.type, w.qkv.w, d.n_embd, QF + 2 * KV, x, T, proj, err)) return false;
+        qsrc = ksrc = vsrc = MetalBinding(proj);
         qstride = kstride = vstride = QF + 2 * KV;
         koff = QF;
         voff = QF + KV;
@@ -1021,14 +1038,14 @@ bool qsa_forward(MetalContext& ctx, const QsaDims& d, const QsaWeights& w, Metal
         if (!scratch(ctx, err, qf_b, &proj) || !scratch(ctx, err, kv_b, &kraw) || !scratch(ctx, err, kv_b, &vraw)) {
             return false;
         }
-        if (!(mul_mat(ctx, w.q.type, w.q.w, d.n_embd, QF, x, T, *proj, err) &&
-              mul_mat(ctx, w.k.type, w.k.w, d.n_embd, KV, x, T, *kraw, err) &&
-              mul_mat(ctx, w.v.type, w.v.w, d.n_embd, KV, x, T, *vraw, err))) {
+        if (!(mul_mat(ctx, w.q.type, w.q.w, d.n_embd, QF, x, T, proj, err) &&
+              mul_mat(ctx, w.k.type, w.k.w, d.n_embd, KV, x, T, kraw, err) &&
+              mul_mat(ctx, w.v.type, w.v.w, d.n_embd, KV, x, T, vraw, err))) {
             return false;
         }
-        qsrc = MetalBinding(*proj);
-        ksrc = MetalBinding(*kraw);
-        vsrc = MetalBinding(*vraw);
+        qsrc = MetalBinding(proj);
+        ksrc = MetalBinding(kraw);
+        vsrc = MetalBinding(vraw);
     }
     if (!scratch(ctx, err, qh_b, &q) || !scratch(ctx, err, qh_b, &att)) return false;
     const MetalBinding freq(cache->freq());
@@ -1038,7 +1055,7 @@ bool qsa_forward(MetalContext& ctx, const QsaDims& d, const QsaWeights& w, Metal
     const HeadJob jk{d.n_kv, hd, d.rope_dim, T, pos0, 1, 1, true, kstride, hd, koff, KV, hd, d.eps};
     const MetalBinding kdst(cache->k(), static_cast<uint64_t>(pos0) * KV * kF);
     const MetalBinding vdst(cache->v(), static_cast<uint64_t>(pos0) * KV * kF);
-    if (!(head_norm_rope(ctx, jq, qsrc, w.q_norm, freq, *q, err) &&
+    if (!(head_norm_rope(ctx, jq, qsrc, w.q_norm, freq, q, err) &&
           head_norm_rope(ctx, jk, ksrc, w.k_norm, freq, kdst, err) &&
           slice_cols(ctx, vsrc, vstride, voff, KV, T, vdst, KV, 0, err))) {
         return false;
@@ -1046,12 +1063,12 @@ bool qsa_forward(MetalContext& ctx, const QsaDims& d, const QsaWeights& w, Metal
 
     // Block-4 indexer.
     uint32_t nb = 0;
-    MetalBinding mask(*q);  // placeholder binding when no block is complete
+    MetalBinding mask(q);  // placeholder binding when no block is complete
     if (d.indexer()) {
         const uint32_t I = d.idx_dim, R = d.ratio, IH = d.idx_n_head * I;
         uint64_t qi_b = 0;
         if (!f32_bytes(ctx, err, IH, T, op, &qi_b)) return false;
-        const MetalBuffer *qi_raw = nullptr, *qi = nullptr;
+        MetalBinding qi_raw, qi;
         if (!scratch(ctx, err, qi_b, &qi_raw) || !scratch(ctx, err, qi_b, &qi)) return false;
         const MetalBinding raw_dst(cache->idx_raw(), static_cast<uint64_t>(pos0) * I * kF);
         if (!mul_mat(ctx, w.idx_k.type, w.idx_k.w, d.n_embd, I, x, T, raw_dst, err)) return false;
@@ -1065,8 +1082,8 @@ bool qsa_forward(MetalContext& ctx, const QsaDims& d, const QsaWeights& w, Metal
             if (!head_norm_rope(ctx, jp, psrc, w.idx_k_norm, MetalBinding(cache->idx_freq()), pdst, err)) return false;
         }
         const HeadJob jqi{d.idx_n_head, I, d.idx_rope_dim, T, pos0, 1, 1, true, IH, I, 0, IH, I, d.eps};
-        if (!(mul_mat(ctx, w.idx_q.type, w.idx_q.w, d.n_embd, IH, x, T, *qi_raw, err) &&
-              head_norm_rope(ctx, jqi, *qi_raw, w.idx_q_norm, MetalBinding(cache->idx_freq()), *qi, err))) {
+        if (!(mul_mat(ctx, w.idx_q.type, w.idx_q.w, d.n_embd, IH, x, T, qi_raw, err) &&
+              head_norm_rope(ctx, jqi, qi_raw, w.idx_q_norm, MetalBinding(cache->idx_freq()), qi, err))) {
             return false;
         }
         nb = b_hi;
@@ -1074,18 +1091,18 @@ bool qsa_forward(MetalContext& ctx, const QsaDims& d, const QsaWeights& w, Metal
             uint64_t s_b = 0;
             if (!f32_bytes(ctx, err, nb, T, op, &s_b)) return false;
             const MetalBuffer *sc = nullptr, *mk = nullptr;
-            if (!scratch(ctx, err, s_b, &sc)) return false;
+            if (!batch_scratch(ctx, err, s_b, &sc)) return false;
             if (out_mask.buf) {
                 if (!need(ctx, err, out_mask, s_b, op, "out_mask")) return false;
                 mask = out_mask;
             } else {
-                if (!scratch(ctx, err, s_b, &mk)) return false;
+                if (!batch_scratch(ctx, err, s_b, &mk)) return false;
                 mask = MetalBinding(*mk);
             }
             const MetalScoreParams sp{T, pos0, R, nb, d.idx_n_head, I,
                                       static_cast<float>(1.0 / std::sqrt(static_cast<double>(I))), 0};
             const MetalSelectParams selp{T, pos0, R, nb, d.budget(), 0, 0, 0};
-            if (!(ctx.encode("kernel_index_score", {*qi, MetalBinding(cache->idx_pool()), *sc}, &sp, sizeof(sp),
+            if (!(ctx.encode("kernel_index_score", {qi, MetalBinding(cache->idx_pool()), *sc}, &sp, sizeof(sp),
                              MetalGrid{ceil_div(nb, 64), T, 1}, MetalGrid{64, 1, 1}, err) &&
                   ctx.encode("kernel_index_select", {*sc, mask}, &selp, sizeof(selp), MetalGrid{T, 1, 1},
                              MetalGrid{kMetalReduceThreads, 1, 1}, err))) {
@@ -1107,9 +1124,9 @@ bool qsa_forward(MetalContext& ctx, const QsaDims& d, const QsaWeights& w, Metal
     ap.gate_head_stride = 2 * hd;
     ap.gate_off = qoff + hd;
     ap.scale = static_cast<float>(1.0 / std::sqrt(static_cast<double>(hd)));
-    return ctx.encode("kernel_qsa_attn", {*q, MetalBinding(cache->k()), MetalBinding(cache->v()), mask, qsrc, *att},
+    return ctx.encode("kernel_qsa_attn", {q, MetalBinding(cache->k()), MetalBinding(cache->v()), mask, qsrc, att},
                       &ap, sizeof(ap), MetalGrid{d.n_head, T, 1}, MetalGrid{kMetalSimdWidth, 1, 1}, err) &&
-           mul_mat(ctx, w.o.type, w.o.w, QH, d.n_embd, *att, T, out, err);
+           mul_mat(ctx, w.o.type, w.o.w, QH, d.n_embd, att, T, out, err);
 }
 
 }  // namespace q4m::mtl

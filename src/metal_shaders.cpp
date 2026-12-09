@@ -18,8 +18,10 @@ using namespace metal;
 #pragma METAL fp contract(off)
 
 #define SIMD_W 32
-#define MM_NSG 2       // rows (SIMD-groups) per matmul threadgroup
-#define MM_TT 8        // tokens per matmul threadgroup
+#define MAT_NSG 4      // SIMD-groups per matmul threadgroup (128 threads)
+#define MV_NR 4        // output rows per SIMD-group: mul_mv / mul_mv_id (T == 1)
+#define MM_NR 2        // output rows per SIMD-group: mul_mm / mul_mm_id (T > 1)
+#define MM_TT 8        // tokens per SIMD-group: mul_mm
 #define CHUNK 16       // weights dequantized per lane step
 #define ROUTER_MAX_K 64
 
@@ -38,7 +40,7 @@ struct MulMatParams {
     uint n_expert;
     uint k;
     uint broadcast_x;
-    uint pad;
+    uint split;   // SIMD-groups sharing one row block (split-K): 1, 2 or 4
 };
 
 struct RmsParams { uint n; uint n_rows; uint w_len; float eps; };
@@ -281,53 +283,357 @@ inline void deq16<FMT_IQ4_XS>(device const uchar* row, uint c, uint, thread floa
 // Part 2: quantized GEMV / GEMM, indexed expert matmul, dequant (tests).
 // ---------------------------------------------------------------------------
 const char* const kSrcMatmul = R"MSL(
-// FP32 dot of a dequantized chunk with x[base ..]; only the first nv entries
-// are valid (nv == 16 for quantized formats).
-inline float chunk_dot(thread const float* w, device const float* xp, uint nv) {
-    float s = 0.0f;
-    if (nv == CHUNK) {
-        for (uint j = 0; j < CHUNK; ++j) s += w[j] * xp[j];
-    } else {
-        for (uint j = 0; j < nv; ++j) s += w[j] * xp[j];
+// ---------------------------------------------------------------------------
+// Fast matmul path (Slice 5): GEMV (mul_mv_*, T == 1), GEMM (mul_mm_*,
+// T > 1) and indexed expert GEMV (mul_mv_id_* / mul_mm_id_*).
+//
+// A row is walked in "units" of 16 weights (= CHUNK; n_units = n_chunks).
+// Each unit pairs w[0..8) with x[xa .. xa + 8) and w[8..16) with
+// x[xb .. xb + 8). For the nibble formats one unit is 8 quant bytes whose
+// low AND high nibbles are both used (each byte, block scale and min is
+// decoded once per unit), so the two x segments are the low- and
+// high-nibble positions of those bytes. Lane L takes units L, L + 32, ...;
+// consecutive lanes read consecutive quant bytes.
+//
+// FP16 scales use the hardware conversion float(as_type<half>(...)) (exact
+// for every finite, zero, subnormal, inf and NaN value); products use
+// explicit fma (fused even under fp contract(off)); x is read as
+// packed_float4 (4-byte alignment, which every FP32 binding has, so any
+// binding offset is legal) and the float formats fall back to a scalar loop
+// for the partial last unit when in_dim % 16 != 0. Rows past out_dim are
+// clamped to a valid row for loading and never stored.
+// ---------------------------------------------------------------------------
+inline float half_at(device const uchar* p) { return float(as_type<half>(rd16(p))); }
+inline float4 ld4(device const float* p) { return float4(*((device const packed_float4*)p)); }
+
+// x offsets of unit u's two 8-element segments.
+template <int FMT>
+inline void unit_x(uint u, thread uint& xa, thread uint& xb) {
+    if (FMT == FMT_Q4_0 || FMT == FMT_Q5_0 || FMT == FMT_IQ4_NL) {
+        xa = (u >> 1) * 32u + (u & 1u) * 8u;  // half-block: bytes [8h, 8h + 8)
+        xb = xa + 16u;
+    } else if (FMT == FMT_Q4_K || FMT == FMT_Q5_K) {
+        const uint j = u & 15u;
+        xa = (u >> 4) * 256u + (j >> 2) * 64u + (j & 3u) * 8u;  // group j/4, bytes 8 (j%4) ..
+        xb = xa + 32u;
+    } else if (FMT == FMT_Q6_K) {
+        const uint j = u & 15u;
+        xa = (u >> 4) * 256u + (j >> 3) * 128u + ((j >> 2) & 1u) * 32u + (j & 3u) * 8u;
+        xb = xa + 64u;
+    } else if (FMT == FMT_IQ4_XS) {
+        const uint j = u & 15u;
+        xa = (u >> 4) * 256u + (j >> 1) * 32u + (j & 1u) * 8u;
+        xb = xa + 16u;
+    } else {  // F32 / F16 / BF16 / Q8_0: 16 contiguous elements
+        xa = u * 16u;
+        xb = xa + 8u;
     }
-    return s;
 }
 
-// y[t * out_dim + row] = sum_i W[row, i] * x[t * in_dim + i]
-// Grid: (ceil(out_dim / MM_NSG), ceil(n_tok / MM_TT)) threadgroups of
-// MM_NSG * 32 threads. One SIMD-group per row; each lane walks chunks
-// lane, lane + 32, ...; each dequantized chunk is reused for the whole token
-// tile. FP32 accumulators reduced with simd_sum.
+// The 16 weights of unit u of a row.
 template <int FMT>
-kernel void kernel_mul_mm(device const uchar* W [[buffer(0)]],
-                          device const float* x [[buffer(1)]],
-                          device float* y [[buffer(2)]],
-                          constant MulMatParams& p [[buffer(3)]],
-                          uint2 tgid [[threadgroup_position_in_grid]],
-                          ushort sgid [[simdgroup_index_in_threadgroup]],
-                          ushort lane [[thread_index_in_simdgroup]]) {
-    const uint row = tgid.x * MM_NSG + sgid;
-    if (row >= p.out_dim) return;
-    const uint t0 = tgid.y * MM_TT;
-    if (t0 >= p.n_tok) return;
-    const uint nt = min(uint(MM_TT), p.n_tok - t0);
-    device const uchar* wr = W + ulong(row) * p.row_bytes;
-    float acc[MM_TT];
-    for (uint t = 0; t < MM_TT; ++t) acc[t] = 0.0f;
-    for (uint c = lane; c < p.n_chunks; c += SIMD_W) {
-        float w[CHUNK];
-        deq16<FMT>(wr, c, p.in_dim, w);
-        const uint base = c * CHUNK;
-        const uint nv = min(uint(CHUNK), p.in_dim - base);
-        for (uint t = 0; t < MM_TT; ++t) {
-            if (t < nt) acc[t] += chunk_dot(w, x + ulong(t0 + t) * p.in_dim + base, nv);
+inline void unit_w(device const uchar* row, uint u, thread float* w);
+
+template <>
+inline void unit_w<FMT_F32>(device const uchar* row, uint u, thread float* w) {
+    device const float* f = (device const float*)row + ulong(u) * 16;
+    for (uint k = 0; k < 4; ++k) {
+        const float4 v = float4(*((device const packed_float4*)(f + 4 * k)));
+        w[4 * k + 0] = v.x; w[4 * k + 1] = v.y; w[4 * k + 2] = v.z; w[4 * k + 3] = v.w;
+    }
+}
+
+template <>
+inline void unit_w<FMT_F16>(device const uchar* row, uint u, thread float* w) {
+    device const half* f = (device const half*)row + ulong(u) * 16;
+    for (uint k = 0; k < 4; ++k) {
+        const float4 v = float4(half4(*((device const packed_half4*)(f + 4 * k))));
+        w[4 * k + 0] = v.x; w[4 * k + 1] = v.y; w[4 * k + 2] = v.z; w[4 * k + 3] = v.w;
+    }
+}
+
+template <>
+inline void unit_w<FMT_BF16>(device const uchar* row, uint u, thread float* w) {
+    device const ushort* f = (device const ushort*)row + ulong(u) * 16;
+    for (uint k = 0; k < 4; ++k) {
+        const ushort4 v = ushort4(*((device const packed_ushort4*)(f + 4 * k)));
+        w[4 * k + 0] = bf16_bits_to_f32(v.x); w[4 * k + 1] = bf16_bits_to_f32(v.y);
+        w[4 * k + 2] = bf16_bits_to_f32(v.z); w[4 * k + 3] = bf16_bits_to_f32(v.w);
+    }
+}
+
+template <>
+inline void unit_w<FMT_Q8_0>(device const uchar* row, uint u, thread float* w) {
+    device const uchar* b = row + ulong(u >> 1) * 34;
+    const float d = half_at(b);
+    device const char* q = (device const char*)(b + 2 + (u & 1u) * 16);
+    for (uint k = 0; k < 16; ++k) w[k] = float(q[k]) * d;
+}
+
+template <>
+inline void unit_w<FMT_Q4_0>(device const uchar* row, uint u, thread float* w) {
+    device const uchar* b = row + ulong(u >> 1) * 18;
+    const float d = half_at(b);
+    device const uchar* q = b + 2 + (u & 1u) * 8;
+    for (uint k = 0; k < 8; ++k) {
+        const uint v = q[k];
+        w[k] = float(int(v & 0xFu) - 8) * d;
+        w[8 + k] = float(int(v >> 4) - 8) * d;
+    }
+}
+
+template <>
+inline void unit_w<FMT_Q5_0>(device const uchar* row, uint u, thread float* w) {
+    device const uchar* b = row + ulong(u >> 1) * 22;
+    const float d = half_at(b);
+    const uint qh = rd32(b + 2);
+    const uint h8 = (u & 1u) * 8;
+    device const uchar* q = b + 6 + h8;
+    for (uint k = 0; k < 8; ++k) {
+        const uint v = q[k], e = h8 + k;
+        const uint lo = (v & 0xFu) | (((qh >> e) & 1u) << 4);
+        const uint hi = (v >> 4) | (((qh >> (e + 16)) & 1u) << 4);
+        w[k] = float(int(lo) - 16) * d;
+        w[8 + k] = float(int(hi) - 16) * d;
+    }
+}
+
+template <>
+inline void unit_w<FMT_IQ4_NL>(device const uchar* row, uint u, thread float* w) {
+    device const uchar* b = row + ulong(u >> 1) * 18;
+    const float d = half_at(b);
+    device const uchar* q = b + 2 + (u & 1u) * 8;
+    for (uint k = 0; k < 8; ++k) {
+        const uint v = q[k];
+        w[k] = d * kvalues_iq4nl[v & 0xFu];
+        w[8 + k] = d * kvalues_iq4nl[v >> 4];
+    }
+}
+
+// Q4_K: unit = 8 bytes of group g = j/4 (bytes 8 (j%4) ..): low nibbles are
+// elements 64g + l (scale/min 2g), high nibbles 64g + 32 + l (2g + 1).
+template <>
+inline void unit_w<FMT_Q4_K>(device const uchar* row, uint u, thread float* w) {
+    const uint j = u & 15u, g = j >> 2;
+    device const uchar* b = row + ulong(u >> 4) * 144;
+    const float d = half_at(b), dmin = half_at(b + 2);
+    uchar sc0, m0, sc1, m1;
+    get_scale_min_k4(int(2 * g), b + 4, sc0, m0);
+    get_scale_min_k4(int(2 * g + 1), b + 4, sc1, m1);
+    const float d0 = d * float(sc0), n0 = dmin * float(m0);
+    const float d1 = d * float(sc1), n1 = dmin * float(m1);
+    device const uint* q = (device const uint*)(b + 16 + g * 32 + (j & 3u) * 8);  // 4-byte aligned
+    for (uint h = 0; h < 2; ++h) {
+        const uint v = q[h];
+        for (uint s = 0; s < 4; ++s) {
+            const uint byte = (v >> (8 * s)) & 0xFFu;
+            w[4 * h + s] = fma(d0, float(byte & 0xFu), -n0);
+            w[8 + 4 * h + s] = fma(d1, float(byte >> 4), -n1);
         }
     }
-    for (uint t = 0; t < MM_TT; ++t) {
-        if (t < nt) {
-            const float r = simd_sum(acc[t]);
-            if (lane == 0) y[ulong(t0 + t) * p.out_dim + row] = r;
+}
+
+// Q5_K: as Q4_K plus the fifth bit from qh[l] (bit 2g low, bit 2g + 1 high).
+template <>
+inline void unit_w<FMT_Q5_K>(device const uchar* row, uint u, thread float* w) {
+    const uint j = u & 15u, g = j >> 2, l0 = (j & 3u) * 8;
+    device const uchar* b = row + ulong(u >> 4) * 176;
+    const float d = half_at(b), dmin = half_at(b + 2);
+    uchar sc0, m0, sc1, m1;
+    get_scale_min_k4(int(2 * g), b + 4, sc0, m0);
+    get_scale_min_k4(int(2 * g + 1), b + 4, sc1, m1);
+    const float d0 = d * float(sc0), n0 = dmin * float(m0);
+    const float d1 = d * float(sc1), n1 = dmin * float(m1);
+    device const uint* qh = (device const uint*)(b + 16 + l0);           // 4-byte aligned
+    device const uint* ql = (device const uint*)(b + 48 + g * 32 + l0);  // 4-byte aligned
+    const uint s_lo = 2 * g, s_hi = 2 * g + 1;
+    for (uint h = 0; h < 2; ++h) {
+        const uint vl = ql[h], vh = qh[h];
+        for (uint s = 0; s < 4; ++s) {
+            const uint byte = (vl >> (8 * s)) & 0xFFu, hb = (vh >> (8 * s)) & 0xFFu;
+            const uint lo = (byte & 0xFu) | (((hb >> s_lo) & 1u) << 4);
+            const uint hi = (byte >> 4) | (((hb >> s_hi) & 1u) << 4);
+            w[4 * h + s] = fma(d0, float(lo), -n0);
+            w[8 + 4 * h + s] = fma(d1, float(hi), -n1);
         }
+    }
+}
+
+// Q6_K: unit (half hf, quad pair qp, l = 8r ..): bytes ql[64 hf + 32 qp + l]
+// give quad qp (low nibble, qh bits 2qp) and quad qp + 2 (high nibble, qh
+// bits 2qp + 4), i.e. elements 128 hf + 32 qp + l and that + 64.
+template <>
+inline void unit_w<FMT_Q6_K>(device const uchar* row, uint u, thread float* w) {
+    const uint j = u & 15u, hf = j >> 3, qp = (j >> 2) & 1u, r = j & 3u;
+    device const uchar* b = row + ulong(u >> 4) * 210;
+    device const uchar* ql = b + hf * 64 + qp * 32 + r * 8;
+    device const uchar* qh = b + 128 + hf * 32 + r * 8;
+    device const uchar* sc = b + 192 + hf * 8 + (r >> 1);
+    const float d = half_at(b + 208);
+    const float da = d * float(as_type<char>(sc[2 * qp]));
+    const float db = d * float(as_type<char>(sc[2 * qp + 4]));
+    const uint sa = 2 * qp, sb = 2 * qp + 4;
+    for (uint k = 0; k < 8; ++k) {
+        const uint v = ql[k], hb = qh[k];
+        const int qa = int((v & 0xFu) | (((hb >> sa) & 3u) << 4)) - 32;
+        const int qb = int((v >> 4) | (((hb >> sb) & 3u) << 4)) - 32;
+        w[k] = da * float(qa);
+        w[8 + k] = db * float(qb);
+    }
+}
+
+// IQ4_XS: unit = 8 bytes of sub-block ib = j/2: low nibbles are elements
+// 32 ib + l, high nibbles 32 ib + 16 + l; one 6-bit scale per sub-block.
+template <>
+inline void unit_w<FMT_IQ4_XS>(device const uchar* row, uint u, thread float* w) {
+    const uint j = u & 15u, ib = j >> 1;
+    device const uchar* b = row + ulong(u >> 4) * 136;
+    const float d = half_at(b);
+    const uint scales_h = rd16(b + 2);
+    const int ls = int((uint(b[4 + ib / 2]) >> (4 * (ib % 2))) & 0xFu) | int(((scales_h >> (2 * ib)) & 3u) << 4);
+    const float dl = d * float(ls - 32);
+    device const uint* q = (device const uint*)(b + 8 + ib * 16 + (j & 1u) * 8);  // 4-byte aligned
+    for (uint h = 0; h < 2; ++h) {
+        const uint v = q[h];
+        for (uint s = 0; s < 4; ++s) {
+            const uint byte = (v >> (8 * s)) & 0xFFu;
+            w[4 * h + s] = dl * kvalues_iq4nl[byte & 0xFu];
+            w[8 + 4 * h + s] = dl * kvalues_iq4nl[byte >> 4];
+        }
+    }
+}
+
+// Single element of a float-format row (partial last unit only).
+template <int FMT>
+inline float elem_w(device const uchar* row, uint e) {
+    if (FMT == FMT_F16) return float(((device const half*)row)[e]);
+    if (FMT == FMT_BF16) return bf16_bits_to_f32(((device const ushort*)row)[e]);
+    return ((device const float*)row)[e];
+}
+
+inline float dot16(thread const float* w, float4 a0, float4 a1, float4 b0, float4 b1, float acc) {
+    float s0 = w[0] * a0.x, s1 = w[4] * a1.x, s2 = w[8] * b0.x, s3 = w[12] * b1.x;
+    s0 = fma(w[1], a0.y, s0); s1 = fma(w[5], a1.y, s1); s2 = fma(w[9], b0.y, s2); s3 = fma(w[13], b1.y, s3);
+    s0 = fma(w[2], a0.z, s0); s1 = fma(w[6], a1.z, s1); s2 = fma(w[10], b0.z, s2); s3 = fma(w[14], b1.z, s3);
+    s0 = fma(w[3], a0.w, s0); s1 = fma(w[7], a1.w, s1); s2 = fma(w[11], b0.w, s2); s3 = fma(w[15], b1.w, s3);
+    return acc + ((s0 + s1) + (s2 + s3));
+}
+
+// Lane partial sums acc[r * TT + t] = sum over this lane's units of
+// W[r0 + r, :] . x[t, :] for NR rows starting at r0 and nt <= TT tokens
+// (x points at token 0, tokens are in_dim apart). The lane walks units
+// u0, u0 + ustep, ... Rows >= out_dim read the last valid row (results
+// discarded by the caller).
+template <int FMT, int NR, int TT>
+inline void rows_dot(device const uchar* W, ulong row_bytes, uint r0, uint out_dim, device const float* x,
+                     uint in_dim, uint n_units, uint nt, uint u0, uint ustep, thread float* acc) {
+    device const uchar* wr[NR];
+    for (int r = 0; r < NR; ++r) wr[r] = W + ulong(min(r0 + uint(r), out_dim - 1u)) * row_bytes;
+    for (int i = 0; i < NR * TT; ++i) acc[i] = 0.0f;
+    for (uint u = u0; u < n_units; u += ustep) {
+        if (FMT > FMT_BF16 || (u + 1u) * CHUNK <= in_dim) {
+            uint xa, xb;
+            unit_x<FMT>(u, xa, xb);
+            if (TT == 1) {
+                // x loaded once into registers, shared by all NR rows.
+                const float4 a0 = ld4(x + xa), a1 = ld4(x + xa + 4), b0 = ld4(x + xb), b1 = ld4(x + xb + 4);
+                for (int r = 0; r < NR; ++r) {
+                    float w[CHUNK];
+                    unit_w<FMT>(wr[r], u, w);
+                    acc[r] = dot16(w, a0, a1, b0, b1, acc[r]);
+                }
+            } else {
+                // Weights decoded once, reused for every token of the tile.
+                float w[NR][CHUNK];
+                for (int r = 0; r < NR; ++r) unit_w<FMT>(wr[r], u, w[r]);
+                for (int t = 0; t < TT; ++t) {
+                    if (uint(t) < nt) {
+                        device const float* xt = x + ulong(t) * in_dim;
+                        const float4 a0 = ld4(xt + xa), a1 = ld4(xt + xa + 4), b0 = ld4(xt + xb), b1 = ld4(xt + xb + 4);
+                        for (int r = 0; r < NR; ++r) acc[r * TT + t] = dot16(w[r], a0, a1, b0, b1, acc[r * TT + t]);
+                    }
+                }
+            }
+        } else {
+            // Float formats: partial last unit (in_dim % 16 != 0), scalar.
+            const uint base = u * CHUNK, nv = in_dim - base;
+            for (uint jj = 0; jj < nv; ++jj) {
+                const uint e = base + jj;
+                for (int r = 0; r < NR; ++r) {
+                    const float wv = elem_w<FMT>(wr[r], e);
+                    for (int t = 0; t < TT; ++t) {
+                        if (uint(t) < nt) acc[r * TT + t] = fma(wv, x[ulong(t) * in_dim + e], acc[r * TT + t]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Split-K reduction: every SIMD-group of the threadgroup reduces its NR * TT
+// lane partial sums; lane i of each row group's SIMD-groups then adds the
+// `split` partials of accumulator i in part order (fixed: deterministic).
+// All threads of the threadgroup must call it (it has a barrier).
+template <int NR, int TT>
+inline float split_reduce(thread const float* acc, threadgroup float* red, uint split, ushort sgid, ushort lane) {
+    for (int i = 0; i < NR * TT; ++i) {
+        const float s = simd_sum(acc[i]);
+        if (lane == 0) red[uint(sgid) * uint(NR * TT) + uint(i)] = s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float out = 0.0f;
+    if (uint(lane) < uint(NR * TT)) {
+        const uint base = (uint(sgid) / split) * split;
+        for (uint q = 0; q < split; ++q) out += red[(base + q) * uint(NR * TT) + uint(lane)];
+    }
+    return out;
+}
+
+// y[t * out_dim + row] = sum_i W[row, i] * x[t * in_dim + i].
+// Grid: (ceil(out_dim / ((MAT_NSG / split) * NR)), ceil(n_tok / TT))
+// threadgroups of MAT_NSG * 32 threads. SIMD-group s belongs to row group
+// g = s / split (rows (tgid.x * MAT_NSG / split + g) * NR ..) and walks the
+// units of part s % split; tokens tgid.y * TT ...
+// mul_mv_* = <NR = MV_NR, TT = 1>, mul_mm_* = <NR = MM_NR, TT = MM_TT>.
+template <int FMT, int NR, int TT>
+kernel void kernel_mul_rows(device const uchar* W [[buffer(0)]],
+                            device const float* x [[buffer(1)]],
+                            device float* y [[buffer(2)]],
+                            constant MulMatParams& p [[buffer(3)]],
+                            uint2 tgid [[threadgroup_position_in_grid]],
+                            ushort sgid [[simdgroup_index_in_threadgroup]],
+                            ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float red[MAT_NSG * NR * TT];
+    const uint split = p.split;
+    const uint g = uint(sgid) / split, part = uint(sgid) % split;
+    const uint r0 = (tgid.x * (MAT_NSG / split) + g) * uint(NR);
+    const uint t0 = tgid.y * uint(TT);
+    const bool active = r0 < p.out_dim && t0 < p.n_tok;  // uniform per SIMD-group
+    const uint nt = active ? min(uint(TT), p.n_tok - t0) : 0u;
+    float acc[NR * TT];
+    if (active) {
+        rows_dot<FMT, NR, TT>(W, p.row_bytes, r0, p.out_dim, x + ulong(t0) * p.in_dim, p.in_dim, p.n_chunks, nt,
+                              part * SIMD_W + lane, split * SIMD_W, acc);
+    } else {
+        for (int i = 0; i < NR * TT; ++i) acc[i] = 0.0f;
+    }
+    if (split == 1u) {  // uniform per dispatch: no barrier on this path
+        if (!active) return;
+        for (int r = 0; r < NR; ++r) {
+            const uint row = r0 + uint(r);
+            for (int t = 0; t < TT; ++t) {
+                if (uint(t) < nt) {
+                    const float s = simd_sum(acc[r * TT + t]);
+                    if (lane == 0 && row < p.out_dim) y[ulong(t0 + uint(t)) * p.out_dim + row] = s;
+                }
+            }
+        }
+        return;
+    }
+    const float s = split_reduce<NR, TT>(acc, red, split, sgid, lane);
+    const uint r = uint(lane) / uint(TT), t = uint(lane) % uint(TT);
+    if (active && part == 0u && uint(lane) < uint(NR * TT) && r0 + r < p.out_dim && t < nt) {
+        y[ulong(t0 + t) * p.out_dim + r0 + r] = s;
     }
 }
 
@@ -335,38 +641,52 @@ kernel void kernel_mul_mm(device const uchar* W [[buffer(0)]],
 // pair = t * k + j (grid y), e = ids[pair];
 // y[pair * out_dim + row] = sum_i W[e][row, i] * x_pair[i], where x_pair is
 // x[t * in_dim ..] (broadcast_x) or x[pair * in_dim ..] (per-expert input).
-// An out-of-range expert id never reads weights: the output is NaN (fail loud).
-template <int FMT>
-kernel void kernel_mul_mm_id(device const uchar* W [[buffer(0)]],
-                             device const float* x [[buffer(1)]],
-                             device float* y [[buffer(2)]],
-                             device const uint* ids [[buffer(3)]],
-                             constant MulMatParams& p [[buffer(4)]],
-                             uint2 tgid [[threadgroup_position_in_grid]],
-                             ushort sgid [[simdgroup_index_in_threadgroup]],
-                             ushort lane [[thread_index_in_simdgroup]]) {
-    const uint row = tgid.x * MM_NSG + sgid;
-    if (row >= p.out_dim) return;
+// An out-of-range expert id never reads weights: the outputs are NaN (fail
+// loud). mul_mv_id_* (T == 1) = <NR = MV_NR>, mul_mm_id_* = <NR = MM_NR>.
+template <int FMT, int NR>
+kernel void kernel_mul_rows_id(device const uchar* W [[buffer(0)]],
+                               device const float* x [[buffer(1)]],
+                               device float* y [[buffer(2)]],
+                               device const uint* ids [[buffer(3)]],
+                               constant MulMatParams& p [[buffer(4)]],
+                               uint2 tgid [[threadgroup_position_in_grid]],
+                               ushort sgid [[simdgroup_index_in_threadgroup]],
+                               ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float red[MAT_NSG * NR];
     const uint pair = tgid.y;
-    if (pair >= p.n_tok * p.k) return;
-    device float* yp = y + ulong(pair) * p.out_dim + row;
-    const uint e = ids[pair];
+    if (pair >= p.n_tok * p.k) return;  // uniform per threadgroup
+    const uint split = p.split;
+    const uint g = uint(sgid) / split, part = uint(sgid) % split;
+    const uint r0 = (tgid.x * (MAT_NSG / split) + g) * uint(NR);
+    device float* yp = y + ulong(pair) * p.out_dim;
+    const uint e = ids[pair];  // uniform per threadgroup
     if (e >= p.n_expert) {
-        if (lane == 0) *yp = NAN;
+        if (part == 0u && lane == 0) {
+            for (int r = 0; r < NR; ++r) {
+                if (r0 + uint(r) < p.out_dim) yp[r0 + uint(r)] = NAN;
+            }
+        }
         return;
     }
-    device const uchar* wr = W + ulong(e) * p.expert_bytes + ulong(row) * p.row_bytes;
+    const bool active = r0 < p.out_dim;  // uniform per SIMD-group
     const uint xi = p.broadcast_x != 0u ? pair / p.k : pair;
-    device const float* xp = x + ulong(xi) * p.in_dim;
-    float acc = 0.0f;
-    for (uint c = lane; c < p.n_chunks; c += SIMD_W) {
-        float w[CHUNK];
-        deq16<FMT>(wr, c, p.in_dim, w);
-        const uint base = c * CHUNK;
-        acc += chunk_dot(w, xp + base, min(uint(CHUNK), p.in_dim - base));
+    float acc[NR];
+    if (active) {
+        rows_dot<FMT, NR, 1>(W + ulong(e) * p.expert_bytes, p.row_bytes, r0, p.out_dim, x + ulong(xi) * p.in_dim,
+                             p.in_dim, p.n_chunks, 1u, part * SIMD_W + lane, split * SIMD_W, acc);
+    } else {
+        for (int i = 0; i < NR; ++i) acc[i] = 0.0f;
     }
-    const float r = simd_sum(acc);
-    if (lane == 0) *yp = r;
+    if (split == 1u) {  // uniform per dispatch: no barrier on this path
+        if (!active) return;
+        for (int r = 0; r < NR; ++r) {
+            const float s = simd_sum(acc[r]);
+            if (lane == 0 && r0 + uint(r) < p.out_dim) yp[r0 + uint(r)] = s;
+        }
+        return;
+    }
+    const float s = split_reduce<NR, 1>(acc, red, split, sgid, lane);
+    if (active && part == 0u && uint(lane) < uint(NR) && r0 + uint(lane) < p.out_dim) yp[r0 + uint(lane)] = s;
 }
 
 // Verification-only: expands rows to FP32 so tests can compare the shader
@@ -387,13 +707,15 @@ kernel void kernel_dequant(device const uchar* W [[buffer(0)]],
     }
 }
 
-typedef decltype(kernel_mul_mm<FMT_F32>) mul_mm_t;
-typedef decltype(kernel_mul_mm_id<FMT_F32>) mul_mm_id_t;
+typedef decltype(kernel_mul_rows<FMT_F32, MV_NR, 1>) mul_rows_t;
+typedef decltype(kernel_mul_rows_id<FMT_F32, MV_NR>) mul_rows_id_t;
 typedef decltype(kernel_dequant<FMT_F32>) dequant_t;
 
-#define Q4M_INSTANTIATE(SFX, FMT)                                                       \
-    template [[host_name("mul_mm_" #SFX)]] kernel mul_mm_t kernel_mul_mm<FMT>;          \
-    template [[host_name("mul_mm_id_" #SFX)]] kernel mul_mm_id_t kernel_mul_mm_id<FMT>; \
+#define Q4M_INSTANTIATE(SFX, FMT)                                                                       \
+    template [[host_name("mul_mm_" #SFX)]] kernel mul_rows_t kernel_mul_rows<FMT, MM_NR, MM_TT>;        \
+    template [[host_name("mul_mv_" #SFX)]] kernel mul_rows_t kernel_mul_rows<FMT, MV_NR, 1>;            \
+    template [[host_name("mul_mm_id_" #SFX)]] kernel mul_rows_id_t kernel_mul_rows_id<FMT, MM_NR>;      \
+    template [[host_name("mul_mv_id_" #SFX)]] kernel mul_rows_id_t kernel_mul_rows_id<FMT, MV_NR>;      \
     template [[host_name("dequant_" #SFX)]] kernel dequant_t kernel_dequant<FMT>;
 
 Q4M_INSTANTIATE(f32, FMT_F32)
@@ -1216,6 +1538,20 @@ const std::vector<std::string>& metal_kernel_names() {
                               "kernel_moe_combine_shared", "kernel_ple_gate", "kernel_ple_value_scale", "kernel_ple_conv",
                               "kernel_ple_state_update"}) {
             v.emplace_back(k);
+        }
+        return v;
+    }();
+    return names;
+}
+
+const std::vector<std::string>& metal_perf_kernel_names() {
+    static const std::vector<std::string> names = [] {
+        std::vector<std::string> v;
+        for (const char* sfx : {"f32", "f16", "bf16", "q4_0", "q5_0", "q8_0", "q4_k", "q5_k", "q6_k", "iq4_nl", "iq4_xs"}) {
+            v.push_back(std::string("mul_mv_") + sfx);
+        }
+        for (const char* sfx : {"f32", "f16", "bf16", "q4_0", "q5_0", "q8_0", "q4_k", "q5_k", "q6_k", "iq4_nl", "iq4_xs"}) {
+            v.push_back(std::string("mul_mv_id_") + sfx);
         }
         return v;
     }();
