@@ -1238,6 +1238,98 @@ static void test_s7_server() {
         CHECK(!s7_has(g_s7_log.get(), "meticulous") && !s7_has(g_s7_log.get(), "weather"));
     }
 
+    // ---- prefix reuse: multi-turn OpenAI tool loop (turn_snap) -----------------
+    // Mirrors a real stateless agent loop (think=false + re-serialized tool_calls):
+    // live_ids diverges at <think>\n\n</think>\n\n, yet turn_snap reuses the
+    // full pre-assistant-boundary prompt (> system+tools) with cold-server parity.
+    {
+        Server s(s7_opts(g_unmerged_path));
+        CHECK_MSG(s.start(&err), err);
+        const uint16_t p = s.bound_port();
+        const std::string sys = "You are a disciplined local coding agent; emit tool calls directly.";
+        const std::string t1 =
+            "{\"messages\":[{\"role\":\"system\",\"content\":\"" + sys + "\"},"
+            "{\"role\":\"user\",\"content\":\"Inspect the workspace and report the weather in London.\"}],"
+            "\"tools\":" + s7_tools_json() + ",\"think\":false,\"temperature\":0,\"max_tokens\":8}";
+        g_s7_force.set(forced("<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"London\"}}\n</tool_call>"));
+        S7Resp r1 = s7_http(p, "POST", "/v1/chat/completions", t1);
+        g_s7_force.set({});
+        CHECK_MSG(r1.status == 200 && s7_cached(r1) == 0, r1.body);
+        std::string sys_txt, t1_body_txt;
+        std::vector<ToolDef> defs = weather_tools();
+        CHECK(format_chat_with_tools({{"system", sys}}, defs, false, &sys_txt, &err, false));
+        CHECK(format_chat_with_tools(
+            {{"system", sys}, {"user", "Inspect the workspace and report the weather in London."}},
+            defs, false, &t1_body_txt, &err, false));
+        const uint64_t S_sys = n_tokens(sys_txt);
+        const uint64_t S_t1 = n_tokens(t1_body_txt);
+        CHECK_MSG(S_t1 > S_sys && S_sys >= kPrefixMinTokens,
+                  "S_t1=" + std::to_string(S_t1) + " S_sys=" + std::to_string(S_sys));
+
+        // Turn 2 replays assistant tool_calls (compact JSON, no <think>) + tool result.
+        const std::string t2 =
+            "{\"messages\":[{\"role\":\"system\",\"content\":\"" + sys + "\"},"
+            "{\"role\":\"user\",\"content\":\"Inspect the workspace and report the weather in London.\"},"
+            "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\","
+            "\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"London\\\"}\"}}]},"
+            "{\"role\":\"tool\",\"tool_call_id\":\"call_1\",\"name\":\"get_weather\",\"content\":\"12C cloudy\"}],"
+            "\"tools\":" + s7_tools_json() + ",\"think\":false,\"temperature\":0,\"max_tokens\":6}";
+        S7Resp r2 = s7_http(p, "POST", "/v1/chat/completions", t2);
+        CHECK_MSG(r2.status == 200 && s7_cached(r2) == S_t1,
+                  "turn2 cached=" + std::to_string(s7_cached(r2)) + " want S_t1=" + std::to_string(S_t1));
+
+        // Turn 3 appends another tool exchange; turn_snap advances to Turn 2's full body.
+        std::string t2_body_txt;
+        {
+            ChatMessage a1{"assistant", ""};
+            a1.tool_calls.push_back({"call_1", "get_weather", "{\"city\":\"London\"}"});
+            ChatMessage tr1{"tool", "12C cloudy"};
+            tr1.tool_call_id = "call_1";
+            tr1.name = "get_weather";
+            CHECK(format_chat_with_tools(
+                {{"system", sys}, {"user", "Inspect the workspace and report the weather in London."}, a1, tr1},
+                defs, false, &t2_body_txt, &err, false));
+        }
+        const uint64_t S_t2 = n_tokens(t2_body_txt);
+        const std::string t3 =
+            "{\"messages\":[{\"role\":\"system\",\"content\":\"" + sys + "\"},"
+            "{\"role\":\"user\",\"content\":\"Inspect the workspace and report the weather in London.\"},"
+            "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call_1\",\"type\":\"function\","
+            "\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"London\\\"}\"}}]},"
+            "{\"role\":\"tool\",\"tool_call_id\":\"call_1\",\"name\":\"get_weather\",\"content\":\"12C cloudy\"},"
+            "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call_2\",\"type\":\"function\","
+            "\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\"}}]},"
+            "{\"role\":\"tool\",\"tool_call_id\":\"call_2\",\"name\":\"get_weather\",\"content\":\"15C sunny\"}],"
+            "\"tools\":" + s7_tools_json() + ",\"think\":false,\"temperature\":0,\"max_tokens\":6}";
+        S7Resp r3 = s7_http(p, "POST", "/v1/chat/completions", t3);
+        CHECK_MSG(r3.status == 200 && s7_cached(r3) == S_t2,
+                  "turn3 cached=" + std::to_string(s7_cached(r3)) + " want S_t2=" + std::to_string(S_t2));
+
+        // Cold server produces the exact same reply for Turn 3.
+        Server cold(s7_opts(g_unmerged_path));
+        CHECK_MSG(cold.start(&err), err);
+        S7Resp r3c = s7_http(cold.bound_port(), "POST", "/v1/chat/completions", t3);
+        CHECK_MSG(r3c.status == 200 && s7_cached(r3c) == 0 && s7_content(r3c) == s7_content(r3),
+                  s7_content(r3c) + " vs " + s7_content(r3));
+        cold.stop();
+
+        // Switching to a brand-new task falls back cleanly to prefix_snap (S_sys).
+        const std::string t_other =
+            "{\"messages\":[{\"role\":\"system\",\"content\":\"" + sys + "\"},"
+            "{\"role\":\"user\",\"content\":\"New task: check Paris.\"}],"
+            "\"tools\":" + s7_tools_json() + ",\"think\":false,\"temperature\":0,\"max_tokens\":6}";
+        S7Resp ro = s7_http(p, "POST", "/v1/chat/completions", t_other);
+        CHECK_MSG(ro.status == 200 && s7_cached(ro) == S_sys,
+                  "task-switch cached=" + std::to_string(s7_cached(ro)) + " want S_sys=" + std::to_string(S_sys));
+
+        // /api/chat clears turn_snap (keeps static prefix_snap).
+        CHECK(s7_http(p, "POST", "/api/chat", "{\"message\":\"hi\",\"max_tokens\":2,\"temperature\":0}").status == 200);
+        S7Resp r_after_chat = s7_http(p, "POST", "/v1/chat/completions", t_other);
+        CHECK_MSG(r_after_chat.status == 200 && s7_cached(r_after_chat) == S_sys,
+                  "after /api/chat cached=" + std::to_string(s7_cached(r_after_chat)) + " want S_sys=" + std::to_string(S_sys));
+        s.stop();
+    }
+
     // ---- opt-in Engram cache through the server --------------------------------
     {
         ServerOptions o = s7_opts(g_unmerged_path);

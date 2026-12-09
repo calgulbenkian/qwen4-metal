@@ -38,6 +38,19 @@ Built-in `--profile` guardrails: `macbook` and `studio` default to `max_ctx = 32
 - `GET /v1/models`, `POST /v1/chat/completions` (OpenAI-compatible): `tools` / `tool_choice`, `role: "tool"` messages and assistant `tool_calls` (Qwen's official tool template; replies parsed into `message.tool_calls` / streamed `delta.tool_calls` with `finish_reason: "tool_calls"`), plus exact-prefix reuse — an append-only follow-up continues the live KV / GDN state, and a leading system (+ tools) block of 64–4096 tokens is snapshotted to host RAM and restored for later requests (`usage.prompt_tokens_details.cached_tokens`).
 - `GET /health` also reports `engram_cache_hits` / `engram_cache_misses` / `engram_cache_bytes`.
 
+## Local autonomous harness (`tools/q4m_agent.py`)
+
+`tools/q4m_agent.py` is a stdlib-only Python 3.9+ autonomous coding harness co-designed with `qwen4-metal`'s `/v1/chat/completions` tool calling and host-RAM prefix snapshot cache (loopback-only by default; workspace-sandboxed file and shell tools):
+
+```sh
+python3 tools/q4m_agent.py \
+  --workspace /path/to/repo \
+  --goal "Add unit tests for foo.py and make pytest pass" \
+  --final-verify "pytest -q"
+```
+
+It runs Phase 1 planning with `think: true` (writing `PLAN.md`), executes one focused deliverable per task with `think: false` (maximizing prefix reuse), independently checks each task's verification command before marking it done, auto-continues on `length` cutoffs, and auto-compacts context into a concise Handoff Spec before hitting 75% of `max_ctx`.
+
 ## Build & test
 
 ```sh

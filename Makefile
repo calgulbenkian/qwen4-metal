@@ -38,7 +38,7 @@ NO_MMAP_OBJS := $(BUILD_DIR)/engram.o $(BUILD_DIR)/gguf.o $(BUILD_DIR)/metal_ctx
 PURE_CXX_HEADERS := metal_ctx.hpp metal_ops.hpp metal_shaders.hpp qwen4_model.hpp sampler.hpp \
 	profiles.hpp json.hpp ui_html.hpp server.hpp tokenizer.hpp engram.hpp
 
-.PHONY: all test check-no-mmap check-headers clean
+.PHONY: all test test-agent check-no-mmap check-headers clean
 
 all: $(BIN)
 
@@ -98,8 +98,11 @@ check-headers:
 	done
 	@echo "check-headers: PASS"
 
+test-agent:
+	python3 -m unittest -v tests/test_q4m_agent.py
+
 test: $(TEST_SMOKE) $(TEST_SLICE1) $(TEST_SLICE2) $(TEST_SLICE3) $(TEST_SLICE4) $(TEST_SLICE5) $(TEST_SLICE7) $(BIN) \
-		check-no-mmap check-headers
+		check-no-mmap check-headers test-agent
 	./$(TEST_SMOKE)
 	./$(TEST_SLICE1) ./$(BIN)
 	./$(TEST_SLICE2)

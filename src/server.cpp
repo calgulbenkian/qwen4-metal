@@ -514,13 +514,13 @@ private:
     std::string pending_, tail_, ws_hold_;
 };
 
-// How a prompt reaches the engine: ids[0, skip) are already there; with
-// split in (skip, ids.size()), ids[skip, split) are forwarded first and
-// on_split runs before the rest (prefix snapshot capture).
+// How a prompt reaches the engine: ids[0, skip) are already there; for each
+// (split, cb) in `splits` (strictly increasing in (skip, ids.size())),
+// ids[from, split) are forwarded and cb() runs before continuing (prefix /
+// turn snapshot capture).
 struct Prefill {
     size_t skip = 0;
-    size_t split = 0;
-    std::function<void()> on_split;
+    std::vector<std::pair<size_t, std::function<void()>>> splits;
 };
 
 // Fields that select and shape the reply when tools are in play.
@@ -689,14 +689,14 @@ struct Server::Impl {
     // /v1/chat/completions prefix reuse (guarded by gen_mu).
     std::vector<int32_t> live_ids;  // exact token sequence in eng (empty = unknown / not reusable)
     struct PrefixSnap {
-        std::vector<int32_t> tokens;  // the snapshotted leading system (+ tools) block
+        std::vector<int32_t> tokens;  // exact token prefix stored in `snap`
         EngineSnapshot snap;
         bool valid() const { return !tokens.empty() && !snap.empty(); }
         void clear() {
             std::vector<int32_t>().swap(tokens);
             snap.clear();
         }
-    } prefix_snap;
+    } prefix_snap, turn_snap;
     std::atomic<uint64_t> start_ts{0};  // /v1/models "created"
 
     // Lock-free snapshot for /health and the watchdog.
@@ -752,10 +752,13 @@ struct Server::Impl {
     }
 
     // gen_mu held. The engine's sequence no longer matches live_ids; with
-    // drop_prefix the host-RAM prefix snapshot is freed as well.
+    // drop_prefix the host-RAM prefix / turn snapshots are freed as well.
     void invalidate_reuse(bool drop_prefix) {
         std::vector<int32_t>().swap(live_ids);
-        if (drop_prefix) prefix_snap.clear();
+        if (drop_prefix) {
+            prefix_snap.clear();
+            turn_snap.clear();
+        }
     }
 
     // gen_mu held. Loads engine + tokenizer if needed.
@@ -1284,10 +1287,12 @@ struct Server::Impl {
             *err = "internal: nothing to prefill";
             return false;
         }
-        if (pf.split > from && pf.split < all.size()) {
-            if (!eng.forward(all.subspan(from, pf.split - from), &logits, err)) return false;
-            if (pf.on_split) pf.on_split();
-            from = pf.split;
+        for (const auto& [split, cb] : pf.splits) {
+            if (split > from && split < all.size()) {
+                if (!eng.forward(all.subspan(from, split - from), &logits, err)) return false;
+                if (cb) cb();
+                from = split;
+            }
         }
         if (!eng.forward(all.subspan(from), &logits, err)) return false;
         res->prefill_s = secs_since(t0);
@@ -1413,9 +1418,10 @@ struct Server::Impl {
         const bool reloaded = !eng.loaded();
         if (reloaded && !ensure_loaded(&err)) return send_error(fd, 503, "model load refused: " + err);
         // /api/chat owns the engine sequence from here on: the OpenAI
-        // endpoint can no longer extend it in place (its prefix snapshot,
-        // which lives in host RAM, stays valid).
+        // endpoint can no longer extend it in place (its static system prefix
+        // snapshot stays valid; turn_snap is cleared).
         invalidate_reuse(false);
+        turn_snap.clear();
 
         if (reset || conv.fresh || conv.system != system) {
             if (!eng.reset_state(&err)) return send_error(fd, 500, "reset failed: " + err);
@@ -1624,6 +1630,22 @@ struct Server::Impl {
         return sys_ids.size();
     }
 
+    // gen_mu held. Token count of the prompt before the assistant generation
+    // header (<|im_start|>assistant\n...), or 0 if not an exact token prefix.
+    size_t prompt_body_tokens(const std::vector<ChatMessage>& msgs, const ToolRequest& tr, bool think,
+                              const std::string& text, const std::vector<int32_t>& ids) {
+        std::string body_text, e;
+        const bool ok = tr.tool_syntax ? format_chat_with_tools(msgs, tr.active, think, &body_text, &e, false)
+                                       : format_chat(msgs, think, &body_text, &e, false);
+        if (!ok || body_text.empty() || text.compare(0, body_text.size(), body_text) != 0) return 0;
+        std::vector<int32_t> body_ids;
+        if (!encode_text(body_text, &body_ids, &e) || body_ids.size() >= ids.size() ||
+            !std::equal(body_ids.begin(), body_ids.end(), ids.begin())) {
+            return 0;
+        }
+        return body_ids.size();
+    }
+
     // Local OpenAI-compatible endpoint: stateless semantics (every reply
     // equals a fresh prefill of the whole prompt), with exact-prefix KV / GDN
     // reuse underneath.
@@ -1674,31 +1696,47 @@ struct Server::Impl {
         }
 
         // Prefix reuse. The reply always equals a fresh prefill of `ids`:
-        // only tokens whose exact sequence is already in the engine (or in
-        // the snapshot) are skipped.
+        // only tokens whose exact sequence is already in the engine (or in a
+        // host-RAM snapshot) are skipped.
         Prefill pf;
+        size_t sys_split = 0;
+        const size_t turn_end = prompt_body_tokens(msgs, tr, think, text, ids);
         if (!live_ids.empty() && eng.n_past() == live_ids.size() && ids.size() > live_ids.size() &&
             std::equal(live_ids.begin(), live_ids.end(), ids.begin())) {
             pf.skip = live_ids.size();  // Fast Path 1: exact append-only extension
         } else {
             invalidate_reuse(false);
-            const size_t S = prefix_snap.tokens.size();
-            if (prefix_snap.valid() && ids.size() > S && std::equal(prefix_snap.tokens.begin(), prefix_snap.tokens.end(),
-                                                                    ids.begin())) {
-                std::string rerr;
-                if (eng.restore_snapshot(prefix_snap.snap, &rerr)) {
-                    pf.skip = S;  // Fast Path 2: system (+ tools) prefix snapshot
-                } else {
-                    log("completions: prefix snapshot restore refused (" + rerr + "); full prefill");
-                    prefix_snap.clear();
+            // Fast Path 2: longest matching host-RAM snapshot (turn_snap for
+            // multi-turn extensions where turn_end strictly grows, prefix_snap
+            // for system+tools across tasks).
+            auto try_snap = [&](PrefixSnap& s, const char* label, bool require_longer_body) -> bool {
+                const size_t n = s.tokens.size();
+                const bool len_ok = require_longer_body ? (turn_end > n) : (ids.size() > n);
+                if (!s.valid() || !len_ok || !std::equal(s.tokens.begin(), s.tokens.end(), ids.begin())) {
+                    return false;
                 }
+                std::string rerr;
+                if (eng.restore_snapshot(s.snap, &rerr)) {
+                    pf.skip = n;
+                    return true;
+                }
+                log(std::string("completions: ") + label + " restore refused (" + rerr + "); full prefill");
+                s.clear();
+                return false;
+            };
+            const bool turn_longer = turn_snap.valid() &&
+                                     (!prefix_snap.valid() || turn_snap.tokens.size() >= prefix_snap.tokens.size());
+            if (turn_longer) {
+                if (!try_snap(turn_snap, "turn snapshot", true)) try_snap(prefix_snap, "prefix snapshot", false);
+            } else {
+                if (!try_snap(prefix_snap, "prefix snapshot", false)) try_snap(turn_snap, "turn snapshot", true);
             }
             if (pf.skip == 0) {
                 if (!eng.reset_state(&err)) return send_error(fd, 500, "reset failed: " + err);
                 const size_t sys = leading_system_tokens(msgs, tr, think, text, ids);
                 if (sys >= kPrefixMinTokens && sys <= kPrefixMaxTokens && sys < ids.size()) {
-                    pf.split = sys;  // snapshot capture after the system block
-                    pf.on_split = [this, &ids, sys] {
+                    sys_split = sys;
+                    pf.splits.emplace_back(sys, [this, &ids, sys] {
                         prefix_snap.clear();  // single slot: drop the old one before copying the new one
                         std::string serr;
                         if (!eng.save_snapshot(&prefix_snap.snap, &serr)) {
@@ -1711,9 +1749,36 @@ struct Server::Impl {
                         std::snprintf(buf, sizeof(buf), "completions: prefix snapshot %zu tok (%.1f MB host RAM)", sys,
                                       static_cast<double>(prefix_snap.snap.host_bytes()) / 1048576.0);
                         log(buf);
-                    };
+                    });
                 }
             }
+        }
+        // Pre-assistant-boundary checkpoint for multi-turn / tool loops (so
+        // tool_call re-serialization and <think> stripping never force full
+        // re-prefill). Bounded in tokens, host bytes, and RAM headroom.
+        if (turn_end >= kPrefixMinTokens && turn_end <= kTurnSnapMaxTokens && turn_end > pf.skip &&
+            turn_end > sys_split && turn_end < ids.size()) {
+            pf.splits.emplace_back(turn_end, [this, &ids, turn_end] {
+                turn_snap.clear();  // drop previous turn checkpoint before allocating the new one
+                if (opt.engine.min_free_ram_bytes > 0) {
+                    uint64_t avail = 0;
+                    std::string rerr;
+                    if (!host_available_ram_bytes(&avail, &rerr) || avail <= opt.engine.min_free_ram_bytes ||
+                        avail - opt.engine.min_free_ram_bytes < kTurnSnapMaxHostBytes) {
+                        return;
+                    }
+                }
+                std::string serr;
+                if (!eng.save_snapshot(&turn_snap.snap, &serr)) {
+                    turn_snap.clear();
+                    return;
+                }
+                if (turn_snap.snap.host_bytes() > kTurnSnapMaxHostBytes) {
+                    turn_snap.clear();
+                    return;
+                }
+                turn_snap.tokens.assign(ids.begin(), ids.begin() + static_cast<std::ptrdiff_t>(turn_end));
+            });
         }
 
         const uint32_t budget =
