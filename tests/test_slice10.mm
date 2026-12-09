@@ -1541,6 +1541,124 @@ static void test_s10_health() {
                 drafted[2]);
 }
 
+static void test_s10_adaptive_ngram() {
+    // Pure host mock engine driving spec_decode() directly so both GPU Macs
+    // and headless CI verify adaptive N-gram backoff, recovery, and 0-diff parity.
+    struct MockEng {
+        std::vector<int32_t> target;
+        uint32_t V = 64, mctx = 256, np = 0;
+        std::vector<int32_t> fed, pending;
+        uint32_t n_vocab() const { return V; }
+        uint32_t n_past() const { return np; }
+        uint32_t max_ctx() const { return mctx; }
+        bool has_mtp() const { return false; }
+        bool mtp_draft_ready() const { return false; }
+        bool mtp_draft_step(int32_t, uint32_t, bool, std::vector<float>*, std::string*) { return false; }
+        void logits_at(uint32_t pos, float* dst) const {
+            std::fill(dst, dst + V, -10.0f);
+            const int32_t tok = pos < target.size() ? target[pos] : 1;
+            dst[tok] = 10.0f;
+        }
+        bool forward(std::span<const int32_t> toks, std::vector<float>* out, std::string*) {
+            for (int32_t t : toks) fed.push_back(t);
+            np += static_cast<uint32_t>(toks.size());
+            out->resize(V);
+            logits_at(np, out->data());
+            return true;
+        }
+        bool forward_verify(std::span<const int32_t> batch, std::vector<float>* all, std::string*) {
+            pending.assign(batch.begin(), batch.end());
+            all->resize(batch.size() * V);
+            for (size_t i = 0; i < batch.size(); ++i) logits_at(np + static_cast<uint32_t>(i + 1), all->data() + i * V);
+            return true;
+        }
+        bool commit_verify(uint32_t keep, std::string*) {
+            const uint32_t n = 1 + keep;
+            for (uint32_t i = 0; i < n; ++i) fed.push_back(pending[i]);
+            np += n;
+            pending.clear();
+            return true;
+        }
+    };
+    auto run_mock = [](const std::vector<int32_t>& prompt, const std::vector<int32_t>& target, SpecConfig cfg,
+                       SpecStats* st_out) {
+        MockEng eng;
+        eng.target = target;
+        SamplerParams sp;
+        sp.temperature = 0.0f;
+        Sampler smp(sp);
+        std::vector<float> logits;
+        std::string err;
+        CHECK_MSG(eng.forward(prompt, &logits, &err), err);
+        NgramDrafter ng;
+        ng.observe(prompt);
+        uint64_t rng = 7;
+        std::vector<int32_t> emitted;
+        const uint32_t N = static_cast<uint32_t>(target.size() - prompt.size());
+        auto on = [&](int32_t id, uint32_t step, uint32_t) {
+            emitted.push_back(id);
+            return step + 1 == N ? SpecAction::Stop : SpecAction::Continue;
+        };
+        SpecStats st;
+        CHECK_MSG(spec_decode(eng, smp, ng, cfg, &rng, &logits, N, on, &st, &err), err);
+        CHECK(eng.n_past() == prompt.size() + N - 1);
+        CHECK(eng.fed.size() == eng.n_past());
+        if (st_out) *st_out = st;
+        return emitted;
+    };
+    // Case 1: Adversarial 3-gram collisions (miss every draft) -> adaptive cuts
+    // wasted drafted tokens drastically while staying bit-identical.
+    {
+        std::vector<int32_t> prompt = {1, 2, 3, 50, 51, 52, 53, 54, 55, 56, 57};
+        std::vector<int32_t> target = prompt;
+        for (int r = 0; r < 16; ++r) {
+            target.push_back(1);
+            target.push_back(2);
+            target.push_back(3);
+            target.push_back(10 + (r % 20));  // always differs from 50
+        }
+        SpecStats s_fix, s_adp;
+        const auto o_fix = run_mock(prompt, target, SpecConfig{8, 0, false}, &s_fix);
+        const auto o_adp = run_mock(prompt, target, SpecConfig{8, 0, true}, &s_adp);
+        CHECK(o_adp == o_fix);
+        CHECK(s_fix.drafted >= 64 && s_fix.accepted == 0);
+        CHECK(s_adp.drafted < s_fix.drafted / 3 && s_adp.ngram_steps < s_fix.ngram_steps);
+    }
+    // Case 2: High-overlap repetition (like code refactoring) -> stays fast & exact,
+    // and recovers cleanly after an initial miss streak.
+    {
+        std::vector<int32_t> prompt = {1, 2, 3, 50, 51, 52, 53, 54, 55, 56, 57, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31};
+        std::vector<int32_t> target = prompt;
+        // 3 misses to trigger backoff, then long exact copy of 20..31 repeated.
+        for (int r = 0; r < 3; ++r) {
+            target.push_back(1);
+            target.push_back(2);
+            target.push_back(3);
+            target.push_back(40 + r);
+        }
+        for (int r = 0; r < 4; ++r) {
+            for (int32_t t = 20; t <= 31; ++t) target.push_back(t);
+        }
+        SpecStats s_fix, s_adp;
+        const auto o_fix = run_mock(prompt, target, SpecConfig{8, 0, false}, &s_fix);
+        const auto o_adp = run_mock(prompt, target, SpecConfig{8, 0, true}, &s_adp);
+        CHECK(o_adp == o_fix);
+        CHECK(s_adp.accepted >= 24);  // recovered and accepted repeated suffix blocks
+    }
+    // Case 3: cfg.ngram == 1 floor safety (never drafts > 1 token).
+    {
+        std::vector<int32_t> prompt = {1, 2, 3, 4, 5, 6, 7, 8};
+        std::vector<int32_t> target = prompt;
+        for (int r = 0; r < 4; ++r) {
+            for (int32_t t = 1; t <= 8; ++t) target.push_back(t);
+        }
+        SpecStats s1;
+        const auto o1 = run_mock(prompt, target, SpecConfig{1, 0, true}, &s1);
+        const auto o0 = run_mock(prompt, target, SpecConfig{0, 0, false}, nullptr);
+        CHECK(o1 == o0 && s1.drafted == s1.ngram_steps && s1.accepted > 0);
+    }
+}
+
 static void test_s10_ppl_oob() {
     CHECK_MSG(!g_bin.empty(), "test_slice10 needs the qwen4-metal binary path as argv[1]");
     if (g_bin.empty()) return;
@@ -1596,6 +1714,7 @@ int main(int argc, char** argv) {
         run_test("3 NgramDrafter: longest / recent / periodic / window / us", test_s10_ngram);
         run_test("4 spec_verify_step greedy == Sampler + fail-closed", test_s10_verify_greedy);
         run_test("4 spec_verify_step 50K-trial Monte Carlo TV < 0.015", test_s10_verify_monte_carlo);
+        run_test("4 adaptive N-gram backoff / recovery + 0-diff parity", test_s10_adaptive_ngram);
         if (!MetalContext::device_available()) {
             std::printf("test_slice10: no Metal device (GPU checks skipped)\n");
             for (const auto& p : g_tmpfiles) ::unlink(p.c_str());
