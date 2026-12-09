@@ -558,6 +558,14 @@ static void test_s7_tool_parser() {
     }
     p = parse_assistant_output("<tool_call><function=noargs></function></tool_call>", false);
     CHECK(p.tool_calls.size() == 1 && p.tool_calls[0].arguments == "{}");
+    // Hybrid JSON followed by stray Qwen XML closing tags (observed on real Qwen4 weights).
+    p = parse_assistant_output(
+        "<tool_call>\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"Makefile\"}}\n</parameter>\n</function>\n</tool_call>",
+        false);
+    CHECK(p.tool_calls.size() == 1 && p.content.empty());
+    if (p.tool_calls.size() == 1) {
+        CHECK(p.tool_calls[0].name == "read_file" && p.tool_calls[0].arguments == "{\"path\":\"Makefile\"}");
+    }
     // Malformed blocks stay verbatim in content (never dropped, never a crash).
     const std::vector<std::string> malformed = {
         "<tool_call>\n{\"name\": \"f\", \"arguments\": {bad}}\n</tool_call>",

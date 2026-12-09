@@ -955,8 +955,20 @@ bool parse_xml_call(std::string_view t, ToolCall* tc) {
 
 // The text between <tool_call> and </tool_call>.
 bool parse_tool_call_block(std::string_view inner, ToolCall* tc) {
-    const std::string_view t = trim_space(inner);
+    std::string_view t = trim_space(inner);
     if (!t.empty() && t.front() == '{') {
+        // Real Qwen4 weights occasionally emit stray Qwen XML closing tags
+        // (</parameter> / </function>) after a complete JSON tool-call object.
+        while (true) {
+            t = trim_space(t);
+            if (t.size() >= 11 && t.substr(t.size() - 11) == "</function>") {
+                t.remove_suffix(11);
+            } else if (t.size() >= 12 && t.substr(t.size() - 12) == "</parameter>") {
+                t.remove_suffix(12);
+            } else {
+                break;
+            }
+        }
         json::Value v;
         if (!json::parse(t, &v, nullptr) || !v.is_object()) return false;
         const json::Value* name = v.find("name");
