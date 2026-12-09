@@ -175,6 +175,8 @@ void usage(FILE* f) {
                  "                      sampling (defaults 0.7 / 0.95 / 0.08 / 0; --temp 0 = greedy)\n"
                  "  --max-gpu-gb F      cap on GPU memory (0 = uncapped)\n"
                  "  --min-free-gb F     refuse to load unless this much host RAM stays free\n"
+                 "  --engram-cache-mb N opt-in RAM cache of raw Engram rows, 0..4096 MiB\n"
+                 "                      (default 0: zero-RAM Engram, every row a direct NVMe read)\n"
                  "server (--serve; binds 127.0.0.1 only, never another interface):\n"
                  "  --port N            TCP port on 127.0.0.1 (default 8484; 0 = ephemeral)\n"
                  "  --idle-unload-sec N release the GPU after N idle seconds (0 = never)\n"
@@ -267,6 +269,9 @@ int parse_gen_args(int argc, char** argv, GenOptions* o) {
             if (!parse_f64_arg(val(), &f) || f < 0 || f > 1e6) return bad("--min-free-gb");
             o->overrides.min_free_ram_bytes =
                 f == 0.0 ? 0 : std::max<uint64_t>(1, static_cast<uint64_t>(std::ceil(f * 1073741824.0)));
+        } else if (a == "--engram-cache-mb") {
+            if (!parse_u64_arg(val(), &u) || u > (q4m::kEngramMaxCacheBytes >> 20)) return bad("--engram-cache-mb");
+            o->engine.engram_cache_bytes = u << 20;
         } else if (a == "--profile") {
             const char* v = val();
             if (!v || !*v) return bad("--profile");
@@ -345,6 +350,12 @@ void print_telemetry(const Telemetry& t, q4m::Qwen4Engine& eng) {
                  static_cast<double>(eng.allocated_bytes()) / (1024.0 * 1024.0),
                  static_cast<unsigned long long>(eng.engram_rows_read()),
                  static_cast<unsigned long long>(eng.engram_bytes_read()), eng.n_past(), eng.max_ctx());
+    if (eng.engram_cache_bytes() > 0) {
+        std::fprintf(stderr, "stats: engram cache %llu hits / %llu misses (%.1f MB RAM)\n",
+                     static_cast<unsigned long long>(eng.engram_cache_hits()),
+                     static_cast<unsigned long long>(eng.engram_cache_misses()),
+                     static_cast<double>(eng.engram_cache_bytes()) / (1024.0 * 1024.0));
+    }
 }
 
 struct Generator {

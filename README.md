@@ -8,15 +8,19 @@ No `llama.cpp`. No MLX. No Python. No Xcode CLI required — builds with stock m
 
 `Qwen4-35B-A3B` packs ~56.8B parameters across five specialized blocks:
 - **4-stream Hyper-Connections** (`hc_count = 4`, `hc_lowrank = 256`) wrapping all 40 layers
-- **20.5B Engram / Per-Layer N-Gram Embedding table** at Layer 2 — streamed straight from internal NVMe via `pread()` + `F_NOCACHE` (**0 MB RAM**, zero macOS page-cache bloat)
-- **30× Gated DeltaNet** linear-attention layers (`[128×128]` FP32 recurrent state × 32 V-heads; flat memory up to 1M context)
-- **10× Qwen Sparse Attention (QSA)** layers (16 Q / 2 KV heads, `head_dim = 256`, M-RoPE `partial_rotary = 0.25`, block-4 pooled indexer `budget = 2048`)
+- **20.5B Engram / Per-Layer N-Gram Embedding table** attached at **`blk.1` (`il == 1`, 0-indexed)** — Hugging Face's 1-indexed `ple_layer_ids = [2]` ("layer 2"), i.e. `hp.ple_layers = [1]` in `src/qwen4_model.mm` — streamed straight from internal NVMe via `pread()` + `F_NOCACHE` (**0 MB RAM** by default, zero macOS page-cache bloat; an opt-in `--engram-cache-mb N` raw-row cache exists, default off)
+- **30× Gated DeltaNet** linear-attention layers (`[128×128]` FP32 recurrent state × 32 V-heads: **O(1) flat memory** in context length)
+- **10× Qwen Sparse Attention (QSA)** layers (16 Q / 2 KV heads, `head_dim = 256`, M-RoPE `partial_rotary = 0.25`, block-4 pooled indexer `budget = 2048` with partial `rotary_dim = 64`); their KV + indexer caches **grow linearly** with context length (sized to `max_ctx` at load)
 - **40× 256-expert MoE blocks** (top-8 routed + 1 shared expert, `intermediate = 512`)
 
 Hard-coding this exact graph in C++20 + fused Metal shaders gives us:
 1. **Strict flat RAM ceilings** with `F_NOCACHE` direct-NVMe Engram streaming (critical for 32 GB Apple Silicon hosts sharing RAM with other workloads).
 2. **Fused Metal kernels** for Hyper-Connections, Gated DeltaNet, and top-8 MoE dequant+SwiGLU.
 3. **Standalone private surface** bound to `127.0.0.1` only — zero outbound network, zero telemetry, zero vendor accounts.
+
+### What runs today
+
+`qwen4-metal` currently runs **text-only, single-token decode** (one token per step after a batched prefill). The Vision tower and the MTP (multi-token prediction) head are not part of the standard `i1-Q4_K_M` / `i1-IQ4_XS` GGUFs and are **not wired** into the engine yet. The O(1) flat-memory property applies to the 30 Gated DeltaNet layers only; the 10 QSA layers keep a KV + indexer cache that scales linearly with context length.
 
 ## Host targets & recommended quants
 
@@ -25,6 +29,14 @@ Hard-coding this exact graph in C++20 + fused Metal shaders gives us:
 | **MacBook Pro (M4 Pro)** | 48 GB RAM, ~273 GB/s | `OBLITERATED.i1-Q4_K_M` (36.0 GB) or `i1-IQ4_XS` (31.0 GB) | ~19.5–22 GB | Independent offline private surface |
 | **MacBook Pro (2021 M1 Max)** | 32 GB RAM, 400 GB/s, 4 TB NVMe | `OBLITERATED.i1-IQ4_XS` (31.0 GB) | ~19.5 GB | Coexists with Switchboard, Meet Chrome, CI |
 | **Mac Studio (M3 Ultra)** | 96 GB RAM, 800 GB/s | `OBLITERATED.i1-Q4_K_M` (36.0 GB) | ~22 GB (auto-unload 2m) | Studio production guardrails: never touches Ollama; yields to resident Ollama private jobs |
+
+Built-in `--profile` guardrails: `macbook` and `studio` default to `max_ctx = 32768` (measured on the 48 GB M4 Pro: +1.08 GB GPU RAM, 22.45 GB resident, no decode slowdown); `m1-32gb` stays at `4096`. An explicit `--max-ctx N` always wins.
+
+## Private server (`--serve`, 127.0.0.1 only)
+
+- `GET /` Private Chat UI (zero external URLs): persistent "Context limit reached" banner after an automatic history reset, amber context meter + hint at 80% full, one-click **Continue** (after a `length` cutoff, thinking off) and **Handoff** (a ≤20-line Handoff Spec with an **Apply to System & Reset** button that loads it as the system prompt on a clean context).
+- `GET /v1/models`, `POST /v1/chat/completions` (OpenAI-compatible): `tools` / `tool_choice`, `role: "tool"` messages and assistant `tool_calls` (Qwen's official tool template; replies parsed into `message.tool_calls` / streamed `delta.tool_calls` with `finish_reason: "tool_calls"`), plus exact-prefix reuse — an append-only follow-up continues the live KV / GDN state, and a leading system (+ tools) block of 64–4096 tokens is snapshotted to host RAM and restored for later requests (`usage.prompt_tokens_details.cached_tokens`).
+- `GET /health` also reports `engram_cache_hits` / `engram_cache_misses` / `engram_cache_bytes`.
 
 ## Build & test
 

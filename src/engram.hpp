@@ -53,13 +53,27 @@ bool compute_ple_rows(std::span<const int32_t> tokens, std::span<const int32_t> 
 // ---------------------------------------------------------------------------
 
 // Injectable syscall surface (tests substitute failures / short reads).
+// thread_safe declares that pread_fn may be called concurrently from several
+// threads on the same fd (true for the real pread(2)); only then does
+// gather_rows() fan large gathers out to worker threads. Test tables that
+// aggregate-initialize the first four members keep thread_safe = false and
+// therefore stay single-threaded and deterministic.
 struct EngramIo {
     int (*open_ro)(const char* path);                              // open(path, O_RDONLY | O_CLOEXEC)
     int (*set_nocache)(int fd);                                    // fcntl(fd, F_NOCACHE, 1)
     ssize_t (*pread_fn)(int fd, void* buf, size_t n, off_t off);   // pread
     int (*close_fn)(int fd);                                       // close
+    bool thread_safe = false;                                      // pread_fn is safe to call concurrently
 };
-EngramIo default_engram_io();
+EngramIo default_engram_io();  // the real syscalls; thread_safe = true
+
+// Parallel gather policy: at least this many rows to read from disk in one
+// gather_rows() call (>= 4 prefill tokens x 16 heads), spread over at most
+// kEngramMaxGatherThreads workers (also capped by hardware_concurrency()).
+inline constexpr size_t kEngramParallelMinRows = 64;
+inline constexpr unsigned kEngramMaxGatherThreads = 8;
+// Upper bound for the opt-in raw-row cache (--engram-cache-mb 0..4096).
+inline constexpr uint64_t kEngramMaxCacheBytes = 4096ull << 20;
 
 class EngramTable {
 public:
@@ -72,14 +86,28 @@ public:
     // shape against `hp` (every PLE head range must fit in n_rows), opens its
     // shard O_RDONLY and sets F_NOCACHE (fails closed on error). Loads the
     // optional per_layer_token_embd.scale (1 element, or one per column).
+    //
+    // cache_bytes (0 = default) opts into a bounded 2-way set-associative
+    // cache of RAW quantized rows keyed by row id: the whole cache (row data
+    // plus tags and set metadata) never exceeds cache_bytes, and nothing at
+    // all is allocated for cache_bytes == 0 (strict zero-RAM Engram: every
+    // row is a direct F_NOCACHE pread). cache_bytes > kEngramMaxCacheBytes
+    // fails closed.
     bool open(const GGUFModel& model, const Qwen4HParams& hp, std::string* err,
-              const EngramIo& io = default_engram_io());
+              const EngramIo& io = default_engram_io(), uint64_t cache_bytes = 0);
+    // Closes the file and frees the row cache (cache_bytes() == 0 afterwards).
     void close();
     bool is_open() const { return fd_ >= 0; }
 
     // Reads rows[i] with one pread() (looped over partial reads, EINTR
     // retried, EOF is an error), dequantizes into dst[i * row_elems()...],
-    // and applies the optional scale.
+    // and applies the optional scale. Rows found in the opt-in cache are
+    // served from RAM instead. When io.thread_safe and at least
+    // kEngramParallelMinRows rows must come from disk, the disk rows are
+    // partitioned evenly over up to min(8, hardware_concurrency) worker
+    // threads (each with its own row buffer, writing a disjoint dst slice);
+    // the first error is captured atomically and returned after every worker
+    // has joined. The output is bit-identical to the single-threaded path.
     bool gather_rows(std::span<const uint32_t> rows, float* dst, std::string* err);
 
     GGMLType type() const { return type_; }
@@ -90,11 +118,24 @@ public:
     const std::string& path() const { return path_; }
     size_t scale_size() const { return scale_.size(); }  // 0 = no scale tensor
 
-    // I/O accounting (proves only the requested rows were read).
+    // I/O accounting (proves only the requested rows were read): counts
+    // actual disk reads only (cache hits are not reads).
     uint64_t rows_read() const { return rows_read_; }
     uint64_t bytes_read() const { return bytes_read_; }
 
+    // Opt-in raw-row cache counters (all 0 when the cache is off).
+    uint64_t cache_hits() const { return cache_hits_; }
+    uint64_t cache_misses() const { return cache_misses_; }
+    uint64_t cache_bytes() const;  // bytes actually allocated (data + tags + set metadata)
+
 private:
+    bool read_row(uint64_t row, uint8_t* raw, float* out, std::string* err) const;
+    bool decode_row(const uint8_t* raw, float* out, std::string* err) const;
+    bool check_row(uint64_t row, std::string* err) const;
+    const uint8_t* cache_lookup(uint32_t row);
+    void cache_insert(uint32_t row, const uint8_t* raw);
+    void cache_free();
+
     EngramIo io_{};
     int fd_ = -1;
     std::string path_;
@@ -103,6 +144,12 @@ private:
     std::vector<float> scale_;
     std::vector<uint8_t> row_buf_;
     uint64_t rows_read_ = 0, bytes_read_ = 0;
+    // 2-way set-associative raw-row cache: set s holds ways 2s and 2s + 1.
+    uint64_t cache_sets_ = 0;
+    std::vector<uint8_t> cache_data_;   // [2 * cache_sets_][row_bytes_]
+    std::vector<uint32_t> cache_tag_;   // [2 * cache_sets_] row id per way
+    std::vector<uint8_t> cache_meta_;   // [cache_sets_] bit0/bit1 = way valid, bit2 = way 1 is LRU
+    uint64_t cache_hits_ = 0, cache_misses_ = 0;
 };
 
 // Reads exactly n bytes at `off` via io.pread_fn, looping over partial reads.

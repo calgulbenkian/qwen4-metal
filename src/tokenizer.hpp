@@ -96,9 +96,28 @@ private:
     std::unique_ptr<TrieNode> special_trie_;
 };
 
+// One OpenAI-style function call made by the assistant.
+struct ToolCall {
+    std::string id;         // e.g. "call_q4m_1" (parse_assistant_output leaves it empty; the server assigns it)
+    std::string name;
+    std::string arguments;  // JSON string
+};
+
+// One OpenAI-style function tool offered to the model.
+struct ToolDef {
+    std::string name;
+    std::string description;
+    std::string parameters_json;  // canonical JSON object string, e.g. "{}"
+};
+
+// The trailing members are defaulted, so every existing {role, content}
+// initializer keeps compiling (and meaning) exactly what it did.
 struct ChatMessage {
-    std::string role;  // "system" | "user" | "assistant"
+    std::string role;                      // "system" | "user" | "assistant" | "tool"
     std::string content;
+    std::string tool_call_id = {};         // optional (role == "tool")
+    std::string name = {};                 // optional (role == "tool")
+    std::vector<ToolCall> tool_calls = {};  // optional (role == "assistant")
 };
 
 // Qwen4 ChatML:
@@ -110,5 +129,58 @@ struct ChatMessage {
 // Fails on an unknown role.
 bool format_chat(const std::vector<ChatMessage>& messages, bool enable_thinking, std::string* out, std::string* err,
                  bool add_generation_prompt = true);
+
+// Qwen ChatML with OpenAI tool calling (Qwen's official tool template):
+//  * Non-empty `tools`: the system block opens with messages[0].content +
+//    "\n\n" when messages[0] is a system message (which is then not
+//    rendered again), followed by the "# Tools" specification listing one
+//    {"type":"function","function":{"name","description","parameters"}}
+//    JSON object per line inside <tools></tools>. Without a leading system
+//    message the system block holds the specification alone.
+//  * Assistant messages render their content (reasoning stripped before the
+//    last user turn, exactly as format_chat) followed by one
+//    "<tool_call>\n{"name": "...", "arguments": {...}}\n</tool_call>" per
+//    tool call ("\n"-separated; a leading "\n" when the content is non-empty).
+//  * Consecutive "tool" messages merge into one <|im_start|>user turn of
+//    "\n<tool_response>\n{content}\n</tool_response>" blocks.
+//  * Unknown roles, an empty tool name, tool parameters that are not a JSON
+//    object, and tool-call arguments that are not valid JSON fail closed.
+// With no tools and no tool messages / tool calls the output is identical
+// to format_chat().
+bool format_chat_with_tools(const std::vector<ChatMessage>& messages, const std::vector<ToolDef>& tools,
+                            bool enable_thinking, std::string* out, std::string* err,
+                            bool add_generation_prompt = true);
+
+// Raw assistant text split into reasoning, body, content and tool calls.
+struct ParsedAssistantOutput {
+    std::string reasoning;            // text inside <think> ... </think> (trimmed)
+    std::string body;                 // text after the reasoning ("" while reasoning is still open)
+    std::string content;              // body minus every valid <tool_call> block, blank lines trimmed
+    std::vector<ToolCall> tool_calls;  // in order of appearance; ids left empty
+    bool reasoning_open = false;      // <think> was never closed
+};
+
+// Splits raw model output. started_inside_think: the prompt already opened
+// "<think>" (generation prompt with thinking enabled), so the text starts in
+// the reasoning; otherwise a leading "<think>" (after whitespace) opens it.
+// Every <tool_call>...</tool_call> in the body is parsed as
+//  1. JSON {"name": "...", "arguments": <object | JSON string>} (object
+//     arguments are re-serialized compactly; string arguments must hold
+//     valid JSON and are kept verbatim; absent / null arguments are "{}"), or
+//  2. Qwen XML <function=NAME><parameter=KEY>VALUE</parameter>...</function>
+//     (one leading / trailing newline of each VALUE dropped; a VALUE that is
+//     a JSON object, array, number, true, false or null keeps its JSON type,
+//     anything else becomes a JSON string).
+// A malformed or unterminated block stays verbatim in `content`.
+ParsedAssistantOutput parse_assistant_output(std::string_view raw, bool started_inside_think);
+
+// The tool-call extraction step on its own (used by the streaming server
+// path for the text that follows the first "<tool_call>"): appends the valid
+// calls to *calls and returns `body` without them (not trimmed).
+std::string extract_tool_calls(std::string_view body, std::vector<ToolCall>* calls);
+
+// Content trimming used by parse_assistant_output: drops leading
+// whitespace-only lines and all trailing whitespace.
+std::string trim_blank_lines(std::string_view s);
 
 }  // namespace q4m

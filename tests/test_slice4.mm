@@ -731,11 +731,11 @@ static void test_profiles() {
     const HostProfile* st = find_host_profile("studio");
     CHECK(mb && m1 && st);
     if (!mb || !m1 || !st) return;
-    CHECK(mb->max_gpu_bytes == 38 * GiB && mb->min_free_ram_bytes == 2 * GiB && mb->max_ctx == 8192 &&
+    CHECK(mb->max_gpu_bytes == 38 * GiB && mb->min_free_ram_bytes == 2 * GiB && mb->max_ctx == 32768 &&
           mb->max_ubatch == 256 && mb->idle_unload_sec == 0);
     CHECK(m1->max_gpu_bytes == 20937965568ull && m1->min_free_ram_bytes == 2 * GiB && m1->max_ctx == 4096 &&
           m1->max_ubatch == 128 && m1->idle_unload_sec == 300);
-    CHECK(st->max_gpu_bytes == 38 * GiB && st->min_free_ram_bytes == 16 * GiB && st->max_ctx == 8192 &&
+    CHECK(st->max_gpu_bytes == 38 * GiB && st->min_free_ram_bytes == 16 * GiB && st->max_ctx == 32768 &&
           st->max_ubatch == 256 && st->idle_unload_sec == 120);
     // Unknown / near-miss names fail closed.
     for (const char* bad : {"Studio", "STUDIO", "studio ", " studio", "m1", "m1-32GB", "mac", "laptop", "default"}) {
@@ -756,7 +756,7 @@ static void test_profiles() {
           g.min_free_ram_bytes == eo.min_free_ram_bytes);
     // Profile only.
     CHECK(resolve_guardrails("studio", {}, &g, &err));
-    CHECK(g.max_gpu_bytes == 38 * GiB && g.min_free_ram_bytes == 16 * GiB && g.max_ctx == 8192 && g.idle_unload_sec == 120);
+    CHECK(g.max_gpu_bytes == 38 * GiB && g.min_free_ram_bytes == 16 * GiB && g.max_ctx == 32768 && g.idle_unload_sec == 120);
     // Every explicit value wins, including explicit zeros.
     GuardrailOverrides ov;
     ov.max_ctx = 4096;
