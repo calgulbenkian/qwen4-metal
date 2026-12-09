@@ -9,7 +9,9 @@
 #include <cstdlib>
 #include <csignal>
 #include <cstring>
+#include <fstream>
 #include <iostream>
+#include <sstream>
 #include <map>
 #include <string>
 #include <vector>
@@ -42,11 +44,12 @@ int inspect_fail(const std::string& msg) {
     return 1;
 }
 
-// --inspect <gguf_path>: parse (single or split) GGUF, validate qwen4exp
-// hparams + tokenizer, report the tensor inventory, and prove the Engram
-// table opens with F_NOCACHE and serves a single pread() row. The Engram
+// --inspect <gguf_path> [--ple-gguf <path>]: parse (single or split) GGUF,
+// validate qwen4exp hparams + tokenizer, report the tensor inventory, and
+// prove the Engram table (the model's own, or the standalone --ple-gguf
+// table) opens with F_NOCACHE and serves a single pread() row. The Engram
 // tensor is never mapped or read beyond that one row.
-int run_inspect(const char* path) {
+int run_inspect(const char* path, const char* ple_path) {
     std::string err;
     q4m::GGUFModel model;
     if (!model.open(path, &err)) return inspect_fail(err);
@@ -78,9 +81,9 @@ int run_inspect(const char* path) {
     for (uint32_t il = 0; il < hp.n_layer; ++il) {
         if (!hp.is_recurrent(il)) attn_layers.push_back(il);
     }
-    std::printf("layers: recurrent=%zu attention=%zu attention_ids=[%s] full_attention_interval=%u\n",
+    std::printf("layers: recurrent=%zu attention=%zu attention_ids=[%s] full_attention_interval=%u base=%u nextn=%u\n",
                 hp.n_layer - attn_layers.size(), attn_layers.size(), join_u32(attn_layers).c_str(),
-                hp.full_attention_interval);
+                hp.full_attention_interval, hp.base_layers(), hp.nextn_predict_layers);
     std::printf("ple: layers=[%s] ngram_size=%u heads_per_ngram=%u n_heads=%u conv_kernel=%u dilation=%u hist=%u eos=%d\n",
                 join_u32(hp.ple_layers).c_str(), hp.ple_ngram_size, hp.ple_heads_per_ngram, hp.ple_n_heads,
                 hp.ple_conv_kernel, hp.ple_dilation, hp.ple_hist, hp.ple_eos_token_id);
@@ -103,14 +106,27 @@ int run_inspect(const char* path) {
     std::printf("tokenizer: model=gpt2 pre=%s vocab=%zu merges=%zu specials=%zu bos=%d eos=%d\n",
                 tok.pre_name().c_str(), tok.n_vocab(), tok.n_merges(), tok.n_special(), tok.bos_id(), tok.eos_id());
 
+    q4m::GGUFModel ple_model;
+    const q4m::GGUFModel* esrc = &model;
+    if (ple_path) {
+        if (!ple_model.open(ple_path, &err)) return inspect_fail(std::string("--ple-gguf: ") + err);
+        const q4m::GGUFTensorInfo* pti = ple_model.find_tensor(q4m::kEngramTensorName);
+        if (!pti) return inspect_fail(std::string("--ple-gguf has no ") + q4m::kEngramTensorName);
+        const q4m::GGUFTensorInfo* mti = model.find_tensor(q4m::kEngramTensorName);
+        if (mti && mti->ne[0] != pti->ne[0]) {
+            return inspect_fail("--ple-gguf row_elems " + std::to_string(pti->ne[0]) +
+                                " does not match the model's embedded Engram row_elems " + std::to_string(mti->ne[0]));
+        }
+        esrc = &ple_model;
+    }
     q4m::EngramTable engram;
-    if (!engram.open(model, hp, &err)) return inspect_fail(err);
-    const q4m::GGUFTensorInfo* et = model.find_tensor(q4m::kEngramTensorName);
-    std::printf("engram: tensor=%s shard=%u type=%s rows=%llu row_elems=%llu row_bytes=%llu abs_offset=%llu scale=%zu\n",
+    if (!engram.open(*esrc, hp, &err)) return inspect_fail(err);
+    const q4m::GGUFTensorInfo* et = esrc->find_tensor(q4m::kEngramTensorName);
+    std::printf("engram: tensor=%s shard=%u type=%s rows=%llu row_elems=%llu row_bytes=%llu abs_offset=%llu scale=%zu%s\n",
                 q4m::kEngramTensorName, et->shard_index + 1, q4m::ggml_type_name(engram.type()),
                 static_cast<unsigned long long>(engram.n_rows()), static_cast<unsigned long long>(engram.row_elems()),
                 static_cast<unsigned long long>(engram.row_bytes()), static_cast<unsigned long long>(engram.abs_offset()),
-                engram.scale_size());
+                engram.scale_size(), ple_path ? " (external --ple-gguf)" : "");
 
     // Hash the first PLE row of a single sequence-start token and read it.
     const int32_t probe_tok = 0;
@@ -155,15 +171,26 @@ struct GenOptions {
     uint16_t port = 8484;
     bool have_port = false;
     bool lazy_load = false;
+    // --ppl (specs/SLICE-9-PLE-ROOFLINE.md §3.3).
+    std::string ppl_path;
+    bool have_ppl = false;
+    uint32_t ppl_ctx = 0;  // 0 = min(max_ctx, 2048)
+    bool have_ppl_ctx = false;
+    uint32_t ppl_stride = 0;
+    bool have_ppl_stride = false;
+    uint64_t ppl_max_tokens = 0;
+    bool have_ppl_max_tokens = false;
 };
 
 void usage(FILE* f) {
     std::fprintf(f,
                  "usage:\n"
                  "  qwen4-metal --version\n"
-                 "  qwen4-metal --inspect <gguf_path>\n"
-                 "  qwen4-metal --model <gguf_path> (--prompt <text> | --chat | --serve) [options]\n"
+                 "  qwen4-metal --inspect <gguf_path> [--ple-gguf <path>]\n"
+                 "  qwen4-metal --model <gguf_path> (--prompt <text> | --chat | --serve | --ppl <text_file>) [options]\n"
                  "options:\n"
+                 "  --ple-gguf PATH     stream the Engram table (per_layer_token_embd.weight) from this\n"
+                 "                      standalone GGUF instead of the model's own (F_NOCACHE, 0 MB RAM)\n"
                  "  --profile NAME      host guardrails: macbook | m1-32gb | studio (explicit flags override)\n"
                  "  --system <text>     system message (chat template)\n"
                  "  --think | --no-think  enable / disable the <think> block (default: --think)\n"
@@ -178,6 +205,10 @@ void usage(FILE* f) {
                  "  --engram-cache-mb N opt-in RAM cache of raw Engram rows, 0..4096 MiB\n"
                  "                      (default 0: zero-RAM Engram, every row a direct NVMe read)\n"
                  "  --kv-cache TYPE     QSA KV cache storage: f32 | f16 | nvfp4 (default f32)\n"
+                 "perplexity (--ppl <text_file>; prints one summary line, never the text):\n"
+                 "  --ppl-ctx N         window length in tokens (default min(max_ctx, 2048); 2..max_ctx)\n"
+                 "  --ppl-stride N      sliding stride (0 = non-overlapping windows, default; else <= ctx / 2)\n"
+                 "  --ppl-max-tokens N  score only the first N corpus tokens (0 = all, default)\n"
                  "server (--serve; binds 127.0.0.1 only, never another interface):\n"
                  "  --port N            TCP port on 127.0.0.1 (default 8484; 0 = ephemeral)\n"
                  "  --idle-unload-sec N release the GPU after N idle seconds (0 = never)\n"
@@ -273,6 +304,27 @@ int parse_gen_args(int argc, char** argv, GenOptions* o) {
         } else if (a == "--engram-cache-mb") {
             if (!parse_u64_arg(val(), &u) || u > (q4m::kEngramMaxCacheBytes >> 20)) return bad("--engram-cache-mb");
             o->engine.engram_cache_bytes = u << 20;
+        } else if (a == "--ple-gguf") {
+            const char* v = val();
+            if (!v || !*v) return bad("--ple-gguf");
+            o->engine.ple_gguf_path = v;
+        } else if (a == "--ppl") {
+            const char* v = val();
+            if (!v || !*v) return bad("--ppl");
+            o->ppl_path = v;
+            o->have_ppl = true;
+        } else if (a == "--ppl-ctx") {
+            if (!parse_u64_arg(val(), &u) || u < 2 || u > (1u << 24)) return bad("--ppl-ctx");
+            o->ppl_ctx = static_cast<uint32_t>(u);
+            o->have_ppl_ctx = true;
+        } else if (a == "--ppl-stride") {
+            if (!parse_u64_arg(val(), &u) || u > (1u << 24)) return bad("--ppl-stride");
+            o->ppl_stride = static_cast<uint32_t>(u);
+            o->have_ppl_stride = true;
+        } else if (a == "--ppl-max-tokens") {
+            if (!parse_u64_arg(val(), &u) || u > (1ull << 40)) return bad("--ppl-max-tokens");
+            o->ppl_max_tokens = u;
+            o->have_ppl_max_tokens = true;
         } else if (a == "--kv-cache") {
             const char* v = val();
             if (!v || !q4m::parse_kv_cache_type(v, &o->engine.kv_cache)) {
@@ -308,12 +360,18 @@ int parse_gen_args(int argc, char** argv, GenOptions* o) {
         std::fprintf(stderr, "qwen4-metal: --model is required\n");
         return 2;
     }
-    if (static_cast<int>(o->chat) + static_cast<int>(o->have_prompt) + static_cast<int>(o->serve) != 1) {
-        std::fprintf(stderr, "qwen4-metal: pass exactly one of --prompt, --chat or --serve\n");
+    if (static_cast<int>(o->chat) + static_cast<int>(o->have_prompt) + static_cast<int>(o->serve) +
+            static_cast<int>(o->have_ppl) !=
+        1) {
+        std::fprintf(stderr, "qwen4-metal: pass exactly one of --prompt, --chat, --serve or --ppl\n");
         return 2;
     }
-    if ((o->chat || o->serve) && o->raw) {
+    if ((o->chat || o->serve || o->have_ppl) && o->raw) {
         std::fprintf(stderr, "qwen4-metal: --raw applies to --prompt only\n");
+        return 2;
+    }
+    if (!o->have_ppl && (o->have_ppl_ctx || o->have_ppl_stride || o->have_ppl_max_tokens)) {
+        std::fprintf(stderr, "qwen4-metal: --ppl-ctx, --ppl-stride and --ppl-max-tokens apply to --ppl only\n");
         return 2;
     }
     if (!o->serve && (o->have_port || o->lazy_load || o->overrides.idle_unload_sec)) {
@@ -331,6 +389,19 @@ int parse_gen_args(int argc, char** argv, GenOptions* o) {
     o->engine.max_ctx = g.max_ctx;
     o->engine.max_ubatch = g.max_ubatch;
     o->idle_unload_sec = g.idle_unload_sec;
+    if (o->have_ppl) {
+        if (o->ppl_ctx == 0) o->ppl_ctx = std::min<uint32_t>(o->engine.max_ctx, 2048);
+        if (o->ppl_ctx < 2 || o->ppl_ctx > o->engine.max_ctx) {
+            std::fprintf(stderr, "qwen4-metal: --ppl-ctx %u must be in [2, max_ctx %u]\n", o->ppl_ctx,
+                         o->engine.max_ctx);
+            return 2;
+        }
+        if (o->ppl_stride > o->ppl_ctx / 2) {
+            std::fprintf(stderr, "qwen4-metal: --ppl-stride %u must be <= --ppl-ctx / 2 (%u)\n", o->ppl_stride,
+                         o->ppl_ctx / 2);
+            return 2;
+        }
+    }
     if (!o->sampling.valid(&err)) {
         std::fprintf(stderr, "qwen4-metal: %s\n", err.c_str());
         return 2;
@@ -463,19 +534,115 @@ int run_serve(const GenOptions& o) {
     return 0;
 }
 
+// "load: ..." line (kv_cache stays last; tests match "kv_cache <type>)").
+void print_load_banner(const GenOptions& o, q4m::Qwen4Engine& eng, double secs) {
+    const q4m::EngineLayout& lay = eng.layout();
+    std::string layers = std::to_string(lay.n_layer) + " layers";
+    if (lay.n_nextn) layers += " + " + std::to_string(lay.n_nextn) + " mtp (not run)";
+    std::fprintf(stderr, "load: %s in %.2f s (%s, vocab %u, gpu resident %.1f MB, engram=%s%s, kv_cache %s)\n",
+                 o.model.c_str(), secs, layers.c_str(), eng.n_vocab(),
+                 static_cast<double>(eng.allocated_bytes()) / (1024.0 * 1024.0),
+                 q4m::ggml_type_name(eng.engram_type()), eng.external_ple() ? " (external)" : "",
+                 q4m::kv_cache_type_name(o.engine.kv_cache));
+}
+
+int ppl_fail(const std::string& msg) {
+    std::fprintf(stderr, "ppl: FAILED: %s\n", msg.c_str());
+    return 1;
+}
+
+// --ppl <text_file> (specs/SLICE-9-PLE-ROOFLINE.md §3.3): exact FP64 causal
+// cross-entropy over the tokenized file in windows of ppl_ctx tokens (non-
+// overlapping, or sliding by ppl_stride with only the new targets scored).
+// Prints one operational summary line; the text itself is never printed.
+int run_ppl(const GenOptions& o) {
+    std::string err;
+    std::string text;
+    {
+        std::ifstream f(o.ppl_path, std::ios::binary);
+        if (!f) return ppl_fail("cannot read --ppl file '" + o.ppl_path + "'");
+        std::ostringstream ss;
+        ss << f.rdbuf();
+        if (f.bad()) return ppl_fail("cannot read --ppl file '" + o.ppl_path + "'");
+        text = ss.str();
+    }
+    q4m::Qwen4Engine eng;
+    const auto tl = std::chrono::steady_clock::now();
+    if (!eng.load(o.model, o.engine, &err)) return gen_fail("load failed: " + err);
+    print_load_banner(o, eng, secs_since(tl));
+    q4m::Tokenizer tok;
+    if (!tok.load(eng.model(), &err)) return gen_fail("tokenizer: " + err);
+    std::vector<int32_t> ids;
+    if (!tok.encode(text, &ids, &err, /*parse_special=*/false)) return ppl_fail("encode: " + err);
+    std::string().swap(text);  // the corpus text is not needed (or kept) past tokenization
+    if (o.ppl_max_tokens > 0 && ids.size() > o.ppl_max_tokens) ids.resize(static_cast<size_t>(o.ppl_max_tokens));
+    const size_t N = ids.size();
+    if (N < 2) return ppl_fail("the file tokenizes to " + std::to_string(N) + " token(s); need at least 2");
+    const size_t L = o.ppl_ctx, V = eng.n_vocab();
+    const auto t0 = std::chrono::steady_clock::now();
+    double nll = 0.0, fwd_s = 0.0;
+    uint64_t scored = 0, fed = 0;
+    size_t next_target = 1;  // first target not scored yet
+    std::vector<float> logits;
+    for (size_t start = 0;;) {
+        const size_t end = std::min(start + L, N);
+        if (end - start < 2) break;
+        const size_t len = end - start;
+        if (!eng.reset_state(&err)) return ppl_fail(err);
+        const auto tf = std::chrono::steady_clock::now();
+        // Row j of the logits predicts ids[start + j + 1].
+        if (!eng.forward(std::span<const int32_t>(ids.data() + start, len - 1), &logits, &err, /*all_logits=*/true)) {
+            return ppl_fail(err);
+        }
+        fwd_s += secs_since(tf);
+        fed += len - 1;
+        if (logits.size() != (len - 1) * V) return ppl_fail("unexpected logits size");
+        for (size_t j = 0; j + 1 < len; ++j) {
+            const size_t target = start + j + 1;
+            if (target < next_target) continue;  // already scored with more context
+            const float* row = logits.data() + j * V;
+            double mx = -INFINITY;
+            for (size_t v = 0; v < V; ++v) {
+                if (!std::isfinite(row[v])) {
+                    return ppl_fail("non-finite logit at corpus position " + std::to_string(target - 1));
+                }
+                mx = std::max(mx, static_cast<double>(row[v]));
+            }
+            double sum = 0.0;
+            for (size_t v = 0; v < V; ++v) sum += std::exp(static_cast<double>(row[v]) - mx);
+            const double lse = mx + std::log(sum);
+            const double tl_ = static_cast<double>(row[static_cast<size_t>(ids[target])]);
+            if (!std::isfinite(lse)) return ppl_fail("non-finite log-sum-exp");
+            nll += lse - tl_;
+            ++scored;
+        }
+        next_target = std::max(next_target, end);
+        if (end == N) break;
+        start += o.ppl_stride > 0 ? o.ppl_stride : L;
+    }
+    if (scored == 0) return ppl_fail("no target token was scored");
+    const double mean = nll / static_cast<double>(scored);
+    const double ppl = std::exp(mean);
+    if (!std::isfinite(mean) || !std::isfinite(ppl)) return ppl_fail("non-finite perplexity");
+    std::printf("ppl: tokens=%zu scored=%llu nll=%.6f ppl=%.4f prefill_tok_s=%.2f kv=%s engram=%s elapsed_s=%.3f\n", N,
+                static_cast<unsigned long long>(scored), mean, ppl,
+                fwd_s > 0 ? static_cast<double>(fed) / fwd_s : 0.0, q4m::kv_cache_type_name(o.engine.kv_cache),
+                q4m::ggml_type_name(eng.engram_type()), secs_since(t0));
+    std::fflush(stdout);
+    return 0;
+}
+
 int run_generate(int argc, char** argv) {
     GenOptions o;
     if (const int rc = parse_gen_args(argc, argv, &o)) return rc;
     print_guardrails(o);
     if (o.serve) return run_serve(o);
+    if (o.have_ppl) return run_ppl(o);
     std::string err;
     q4m::Qwen4Engine eng;
     const auto tl = std::chrono::steady_clock::now();
     if (!eng.load(o.model, o.engine, &err)) return gen_fail("load failed: " + err);
-    std::fprintf(stderr, "load: %s in %.2f s (%u layers, vocab %u, gpu resident %.1f MB, kv_cache %s)\n",
-                 o.model.c_str(), secs_since(tl), eng.hparams().n_layer, eng.n_vocab(),
-                 static_cast<double>(eng.allocated_bytes()) / (1024.0 * 1024.0),
-                 q4m::kv_cache_type_name(o.engine.kv_cache));
+    print_load_banner(o, eng, secs_since(tl));
     q4m::Tokenizer tok;
     if (!tok.load(eng.model(), &err)) return gen_fail("tokenizer: " + err);
     Generator g{eng, tok, q4m::Sampler(o.sampling), {}, {}};
@@ -580,11 +747,12 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (argc > 1 && std::strcmp(argv[1], "--inspect") == 0) {
-            if (argc != 3) {
-                std::fprintf(stderr, "usage: qwen4-metal --inspect <gguf_path>\n");
-                return 2;
+            if (argc == 3) return run_inspect(argv[2], nullptr);
+            if (argc == 5 && std::strcmp(argv[3], "--ple-gguf") == 0 && argv[4][0] != '\0') {
+                return run_inspect(argv[2], argv[4]);
             }
-            return run_inspect(argv[2]);
+            std::fprintf(stderr, "usage: qwen4-metal --inspect <gguf_path> [--ple-gguf <path>]\n");
+            return 2;
         }
         if (argc > 1 && (std::strcmp(argv[1], "--help") == 0 || std::strcmp(argv[1], "-h") == 0)) {
             usage(stdout);

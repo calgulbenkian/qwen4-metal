@@ -206,10 +206,25 @@ public:
     // On any validation failure the batch is poisoned and false is returned.
     bool encode(const std::string& kernel, std::initializer_list<MetalBinding> buffers, const void* params,
                 size_t params_bytes, MetalGrid threadgroups, MetalGrid threads_per_threadgroup, std::string* err);
+    // Slice 9 (specs/SLICE-9-PLE-ROOFLINE.md §3.4.5): ends the current
+    // encoder, commits the current command buffer asynchronously onto the
+    // same serial queue (so the GPU starts on it while the host keeps
+    // working), and opens a fresh command buffer + serial encoder for the
+    // rest of the batch. The batch scratch, the scratch arena cursor and any
+    // batch-scoped arena are kept. Every committed prefix is tracked:
+    // end_batch_and_wait waits for and checks all of them, abort_batch waits
+    // for them before releasing scratch. Fails (nothing committed) on a
+    // poisoned batch or outside a batch.
+    bool commit_and_continue_batch(std::string* err);
+    // Command buffers committed by commit_and_continue_batch in the active
+    // batch (0 outside a batch; diagnostics / tests).
+    uint64_t batch_commits() const;
     // Commits, waits, and checks the command buffer status. Fails closed on
-    // a poisoned batch (nothing is committed), a GPU error, or no batch.
+    // a poisoned batch (nothing more is committed), a GPU error in any of the
+    // batch's command buffers, or no batch.
     bool end_batch_and_wait(std::string* err);
-    // Drops the active batch without committing.
+    // Drops the active batch without committing (waiting for any prefix
+    // already committed by commit_and_continue_batch).
     void abort_batch();
     // Marks the active batch failed (ops call this on host-side validation
     // errors) so end_batch_and_wait refuses to commit it. No-op outside a batch.
@@ -229,6 +244,7 @@ public:
     static constexpr uint64_t kArenaAlign = 256;
 
 private:
+    bool open_command_buffer(std::string* err);  // impl_->cb + impl_->enc for the active batch
     bool check_ram_floor(uint64_t floor, uint64_t extra_bytes, const char* what, std::string* err) const;
     std::shared_ptr<detail::MetalImpl> impl_;
     RamProbe probe_ = nullptr;

@@ -462,23 +462,32 @@ inline void unit_w<FMT_Q5_K>(device const uchar* row, uint u, thread float* w) {
 // Q6_K: unit (half hf, quad pair qp, l = 8r ..): bytes ql[64 hf + 32 qp + l]
 // give quad qp (low nibble, qh bits 2qp) and quad qp + 2 (high nibble, qh
 // bits 2qp + 4), i.e. elements 128 hf + 32 qp + l and that + 64.
+// Slice 9 (specs/SLICE-9-PLE-ROOFLINE.md §3.4.3): the 8 ql and 8 qh bytes are
+// fetched with two packed_uchar4 loads each (210-byte blocks: no alignment
+// guarantee, packed_uchar4 needs none) instead of 16 scalar byte loads. The
+// arithmetic (one product per weight) is unchanged, so every Q6_K matmul
+// keeps its exact bits; deq16<FMT_Q6_K> is untouched.
 template <>
 inline void unit_w<FMT_Q6_K>(device const uchar* row, uint u, thread float* w) {
     const uint j = u & 15u, hf = j >> 3, qp = (j >> 2) & 1u, r = j & 3u;
     device const uchar* b = row + ulong(u >> 4) * 210;
-    device const uchar* ql = b + hf * 64 + qp * 32 + r * 8;
-    device const uchar* qh = b + 128 + hf * 32 + r * 8;
+    device const packed_uchar4* ql4 = (device const packed_uchar4*)(b + hf * 64 + qp * 32 + r * 8);
+    device const packed_uchar4* qh4 = (device const packed_uchar4*)(b + 128 + hf * 32 + r * 8);
     device const uchar* sc = b + 192 + hf * 8 + (r >> 1);
     const float d = half_at(b + 208);
     const float da = d * float(as_type<char>(sc[2 * qp]));
     const float db = d * float(as_type<char>(sc[2 * qp + 4]));
     const uint sa = 2 * qp, sb = 2 * qp + 4;
-    for (uint k = 0; k < 8; ++k) {
-        const uint v = ql[k], hb = qh[k];
-        const int qa = int((v & 0xFu) | (((hb >> sa) & 3u) << 4)) - 32;
-        const int qb = int((v >> 4) | (((hb >> sb) & 3u) << 4)) - 32;
-        w[k] = da * float(qa);
-        w[8 + k] = db * float(qb);
+    const uchar4 l4[2] = {uchar4(ql4[0]), uchar4(ql4[1])};
+    const uchar4 h4[2] = {uchar4(qh4[0]), uchar4(qh4[1])};
+    for (uint h = 0; h < 2; ++h) {
+        for (uint s = 0; s < 4; ++s) {
+            const uint v = l4[h][s], hb = h4[h][s];
+            const int qa = int((v & 0xFu) | (((hb >> sa) & 3u) << 4)) - 32;
+            const int qb = int((v >> 4) | (((hb >> sb) & 3u) << 4)) - 32;
+            w[4 * h + s] = da * float(qa);
+            w[8 + 4 * h + s] = db * float(qb);
+        }
     }
 }
 
@@ -1886,11 +1895,351 @@ kernel void kernel_qsa_attn_nvfp4(device const float* q [[buffer(0)]],
 }
 )MSL";
 
+// ---------------------------------------------------------------------------
+// Part 7 (Slice 9, specs/SLICE-9-PLE-ROOFLINE.md §3.4): bandwidth-roofline
+// GEMVs and the simdgroup_float8x8 prefill GEMM. Selected by
+// metal_mat_kernel() from (type, in_dim, T == 1) only.
+// ---------------------------------------------------------------------------
+const char* const kSrcOpt = R"MSL(
+#include <metal_simdgroup_matrix>
+
+#define K256_DIM 256   // mul_mv_k256 / mul_mm_k256: in_dim (32 lanes x 8 elements)
+#define K256_NR 4      // output rows per SIMD-group
+#define K256_TT 8      // tokens per mul_mm_k256 threadgroup
+#define S8_NSG 8       // SIMD-groups per mul_mv_s8 threadgroup (256 threads)
+#define S8_NR 2        // output rows per mul_mv_s8 threadgroup
+#define SG_BM 32       // mul_mm_sg: output rows per threadgroup
+#define SG_BN 32       // mul_mm_sg: tokens per threadgroup
+#define SG_BK 32       // mul_mm_sg: K step (two 16-weight units)
+#define SG_MID 8       // mul_mm_sg: K steps per mid-level partial sum
+
+// ---- Full-SIMD Narrow-K (in_dim == 256, float formats) --------------------
+// Lane l owns elements [8l, 8l + 8) of the row: x once in two float4
+// registers, each row's 8 weights as two coalesced packed 4-vectors.
+template <int FMT>
+inline void k256_w8(device const uchar* row, uint e, thread float4& w0, thread float4& w1);
+
+template <>
+inline void k256_w8<FMT_F32>(device const uchar* row, uint e, thread float4& w0, thread float4& w1) {
+    device const float* f = (device const float*)row + e;
+    w0 = float4(*((device const packed_float4*)f));
+    w1 = float4(*((device const packed_float4*)(f + 4)));
+}
+
+template <>
+inline void k256_w8<FMT_F16>(device const uchar* row, uint e, thread float4& w0, thread float4& w1) {
+    device const half* f = (device const half*)row + e;
+    w0 = float4(half4(*((device const packed_half4*)f)));
+    w1 = float4(half4(*((device const packed_half4*)(f + 4))));
+}
+
+template <>
+inline void k256_w8<FMT_BF16>(device const uchar* row, uint e, thread float4& w0, thread float4& w1) {
+    device const ushort* f = (device const ushort*)row + e;
+    const ushort4 a = ushort4(*((device const packed_ushort4*)f));
+    const ushort4 b = ushort4(*((device const packed_ushort4*)(f + 4)));
+    w0 = float4(bf16_bits_to_f32(a.x), bf16_bits_to_f32(a.y), bf16_bits_to_f32(a.z), bf16_bits_to_f32(a.w));
+    w1 = float4(bf16_bits_to_f32(b.x), bf16_bits_to_f32(b.y), bf16_bits_to_f32(b.z), bf16_bits_to_f32(b.w));
+}
+
+// One lane's 8-element partial dot product: two explicit fma chains.
+// mul_mv_k256 and mul_mm_k256 share it, so a token's GEMM output equals its
+// GEMV output bit for bit (same lane partials, same simd_sum).
+inline float k256_dot8(float4 w0, float4 w1, float4 a0, float4 a1) {
+    float s0 = w0.x * a0.x, s1 = w1.x * a1.x;
+    s0 = fma(w0.y, a0.y, s0); s1 = fma(w1.y, a1.y, s1);
+    s0 = fma(w0.z, a0.z, s0); s1 = fma(w1.z, a1.z, s1);
+    s0 = fma(w0.w, a0.w, s0); s1 = fma(w1.w, a1.w, s1);
+    return s0 + s1;
+}
+
+// GEMV, T == 1: MAT_NSG SIMD-groups x K256_NR rows per threadgroup.
+// Grid: ceil(out_dim / (MAT_NSG * K256_NR)) threadgroups of 128 threads.
+// No threadgroup memory, no barrier; rows >= out_dim load a clamped row and
+// are never stored.
+template <int FMT>
+kernel void kernel_mul_mv_k256(device const uchar* W [[buffer(0)]],
+                               device const float* x [[buffer(1)]],
+                               device float* y [[buffer(2)]],
+                               constant MulMatParams& p [[buffer(3)]],
+                               uint tgid [[threadgroup_position_in_grid]],
+                               ushort sgid [[simdgroup_index_in_threadgroup]],
+                               ushort lane [[thread_index_in_simdgroup]]) {
+    const uint r0 = (tgid * MAT_NSG + uint(sgid)) * K256_NR;
+    if (r0 >= p.out_dim) return;  // uniform per SIMD-group
+    const uint e = uint(lane) * 8u;
+    const float4 a0 = ld4(x + e), a1 = ld4(x + e + 4);
+    for (uint r = 0; r < K256_NR; ++r) {
+        const uint row = r0 + r;
+        float4 w0, w1;
+        k256_w8<FMT>(W + ulong(min(row, p.out_dim - 1u)) * p.row_bytes, e, w0, w1);
+        const float s = simd_sum(k256_dot8(w0, w1, a0, a1));
+        if (lane == 0 && row < p.out_dim) y[row] = s;
+    }
+}
+
+// GEMM twin of mul_mv_k256 (T > 1, in_dim == 256): K256_NR rows' weights
+// held in registers and reused for K256_TT tokens.
+// Grid: (ceil(out_dim / (MAT_NSG * K256_NR)), ceil(n_tok / K256_TT)).
+template <int FMT>
+kernel void kernel_mul_mm_k256(device const uchar* W [[buffer(0)]],
+                               device const float* x [[buffer(1)]],
+                               device float* y [[buffer(2)]],
+                               constant MulMatParams& p [[buffer(3)]],
+                               uint2 tgid [[threadgroup_position_in_grid]],
+                               ushort sgid [[simdgroup_index_in_threadgroup]],
+                               ushort lane [[thread_index_in_simdgroup]]) {
+    const uint r0 = (tgid.x * MAT_NSG + uint(sgid)) * K256_NR;
+    const uint t0 = tgid.y * K256_TT;
+    if (r0 >= p.out_dim || t0 >= p.n_tok) return;  // uniform per SIMD-group
+    const uint nt = min(uint(K256_TT), p.n_tok - t0);
+    const uint e = uint(lane) * 8u;
+    float4 w[K256_NR][2];
+    for (uint r = 0; r < K256_NR; ++r) {
+        k256_w8<FMT>(W + ulong(min(r0 + r, p.out_dim - 1u)) * p.row_bytes, e, w[r][0], w[r][1]);
+    }
+    for (uint t = 0; t < nt; ++t) {  // uniform trip count
+        device const float* xt = x + ulong(t0 + t) * K256_DIM + e;
+        const float4 a0 = ld4(xt), a1 = ld4(xt + 4);
+        for (uint r = 0; r < K256_NR; ++r) {
+            const float s = simd_sum(k256_dot8(w[r][0], w[r][1], a0, a1));
+            if (lane == 0 && r0 + r < p.out_dim) y[ulong(t0 + t) * p.out_dim + r0 + r] = s;
+        }
+    }
+}
+
+// ---- Split-8 Wide-K GEMV (T == 1, in_dim >= 8192, every format) ------------
+// All S8_NSG SIMD-groups of a threadgroup walk disjoint unit strides of the
+// same S8_NR rows (unit u = sgid * 32 + lane, step 256); the 8 partials of
+// each row are added in fixed s = 0..7 order through threadgroup memory.
+// Grid: ceil(out_dim / S8_NR) threadgroups of 256 threads.
+template <int FMT>
+kernel void kernel_mul_mv_s8(device const uchar* W [[buffer(0)]],
+                             device const float* x [[buffer(1)]],
+                             device float* y [[buffer(2)]],
+                             constant MulMatParams& p [[buffer(3)]],
+                             uint tgid [[threadgroup_position_in_grid]],
+                             ushort sgid [[simdgroup_index_in_threadgroup]],
+                             ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float red[S8_NSG * S8_NR];
+    const uint r0 = tgid * S8_NR;  // < out_dim by construction of the grid
+    float acc[S8_NR];
+    rows_dot<FMT, S8_NR, 1>(W, p.row_bytes, r0, p.out_dim, x, p.in_dim, p.n_chunks, 1u,
+                            uint(sgid) * SIMD_W + uint(lane), S8_NSG * SIMD_W, acc);
+    for (uint r = 0; r < S8_NR; ++r) {
+        const float s = simd_sum(acc[r]);
+        if (lane == 0) red[uint(sgid) * S8_NR + r] = s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sgid == 0 && uint(lane) < S8_NR) {
+        const uint row = r0 + uint(lane);
+        if (row < p.out_dim) {
+            float out = 0.0f;
+            for (uint s = 0; s < S8_NSG; ++s) out += red[s * S8_NR + uint(lane)];
+            y[row] = out;
+        }
+    }
+}
+
+// ---- simdgroup_float8x8 tiled prefill GEMM (T > 1) -------------------------
+// One threadgroup = SG_BM rows x SG_BN tokens; 4 SIMD-groups in a 2 x 2
+// grid, each owning a 16 x 16 output sub-tile as 2 x 2 FP32 8x8 tiles. Every
+// K step stages two 16-weight units: threads 0..63 decode one (row, unit)
+// each into sm_w[row][16 du + j] and threads 64..127 copy the SAME elements
+// of x (unit_x offsets xa.., xb.., identical for all rows and tokens) into
+// sm_x[16 du + j][token], so column j of sm_w and row j of sm_x always hold
+// the same K index -- exact for every format, including the non-contiguous
+// K-quant / IQ4_XS units. Rows >= out_dim and tokens >= n_tok are
+// zero-filled (never read out of range, never stored).
+//
+// Accumulation is hierarchical FP32 (the MMA chains its 8 products onto its
+// accumulator, so a single accumulator over K would be a K-long FMA chain):
+// each 8-wide product starts a fresh tile (simdgroup_multiply), a K step's
+// four tiles are added pairwise, SG_MID steps accumulate in a mid-level tile
+// that is flushed into the total every SG_MID steps. Element-wise adds use
+// thread_elements(), so a non-finite value never leaks across rows or
+// tokens. The structure depends only on in_dim: each output accumulates the
+// same K tiles in the same order whatever T, out_dim or its tile position,
+// so chunked prefill and merged / separate matrices agree bit for bit.
+// The simdgroup matrices are named variables (never arrays indexed in loops,
+// which spill them out of registers).
+// Grid: (ceil(out_dim / SG_BM), ceil(n_tok / SG_BN)), 128 threads.
+#define SG_TILE(I, J, MID)                                                                        \
+    {                                                                                             \
+        threadgroup const float* wa = sm_w + (sr * 16u + 8u * (I)) * SG_BK;                       \
+        threadgroup const float* xs = sm_x + st * 16u + 8u * (J);                                 \
+        simdgroup_float8x8 a, b, q0, q1, q2, q3;                                                  \
+        simdgroup_load(a, wa + 0, SG_BK);                                                         \
+        simdgroup_load(b, xs + 0 * SG_BN, SG_BN);                                                 \
+        simdgroup_multiply(q0, a, b);                                                             \
+        simdgroup_load(a, wa + 8, SG_BK);                                                         \
+        simdgroup_load(b, xs + 8 * SG_BN, SG_BN);                                                 \
+        simdgroup_multiply(q1, a, b);                                                             \
+        simdgroup_load(a, wa + 16, SG_BK);                                                        \
+        simdgroup_load(b, xs + 16 * SG_BN, SG_BN);                                                \
+        simdgroup_multiply(q2, a, b);                                                             \
+        simdgroup_load(a, wa + 24, SG_BK);                                                        \
+        simdgroup_load(b, xs + 24 * SG_BN, SG_BN);                                                \
+        simdgroup_multiply(q3, a, b);                                                             \
+        MID.thread_elements() +=                                                                  \
+            (q0.thread_elements() + q1.thread_elements()) + (q2.thread_elements() + q3.thread_elements()); \
+    }
+
+template <int FMT>
+kernel void kernel_mul_mm_sg(device const uchar* W [[buffer(0)]],
+                             device const float* x [[buffer(1)]],
+                             device float* y [[buffer(2)]],
+                             constant MulMatParams& p [[buffer(3)]],
+                             uint2 tgid [[threadgroup_position_in_grid]],
+                             ushort tid [[thread_index_in_threadgroup]],
+                             ushort sgid [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sm_w[SG_BM * SG_BK];  // [row][k]
+    threadgroup float sm_x[SG_BK * SG_BN];  // [k][token]
+    const uint r0 = tgid.x * SG_BM, t0 = tgid.y * SG_BN;
+    const uint sr = uint(sgid) >> 1, st = uint(sgid) & 1u;
+    const simdgroup_float8x8 zero = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 c00 = zero, c01 = zero, c10 = zero, c11 = zero;  // totals
+    simdgroup_float8x8 m00 = zero, m01 = zero, m10 = zero, m11 = zero;  // mid-level partials
+    const uint n_steps = p.n_chunks / 2u;  // in_dim % 32 == 0
+    for (uint ks = 0; ks < n_steps; ++ks) {
+        if (tid < 64) {
+            const uint r = uint(tid) >> 1, du = uint(tid) & 1u, row = r0 + r;
+            threadgroup float* dst = sm_w + r * SG_BK + du * 16u;
+            if (row < p.out_dim) {
+                float w[CHUNK];
+                unit_w<FMT>(W + ulong(row) * p.row_bytes, 2u * ks + du, w);
+                for (uint j = 0; j < CHUNK; ++j) dst[j] = w[j];
+            } else {
+                for (uint j = 0; j < CHUNK; ++j) dst[j] = 0.0f;
+            }
+        } else {
+            const uint q = uint(tid) - 64u, du = q >> 5, t = q & 31u;
+            threadgroup float* dst = sm_x + (du * 16u) * SG_BN + t;
+            if (t0 + t < p.n_tok) {
+                uint xa, xb;
+                unit_x<FMT>(2u * ks + du, xa, xb);
+                device const float* xt = x + ulong(t0 + t) * p.in_dim;
+                const float4 v0 = ld4(xt + xa), v1 = ld4(xt + xa + 4), v2 = ld4(xt + xb), v3 = ld4(xt + xb + 4);
+                dst[0 * SG_BN] = v0.x; dst[1 * SG_BN] = v0.y; dst[2 * SG_BN] = v0.z; dst[3 * SG_BN] = v0.w;
+                dst[4 * SG_BN] = v1.x; dst[5 * SG_BN] = v1.y; dst[6 * SG_BN] = v1.z; dst[7 * SG_BN] = v1.w;
+                dst[8 * SG_BN] = v2.x; dst[9 * SG_BN] = v2.y; dst[10 * SG_BN] = v2.z; dst[11 * SG_BN] = v2.w;
+                dst[12 * SG_BN] = v3.x; dst[13 * SG_BN] = v3.y; dst[14 * SG_BN] = v3.z; dst[15 * SG_BN] = v3.w;
+            } else {
+                for (uint j = 0; j < CHUNK; ++j) dst[j * SG_BN] = 0.0f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        SG_TILE(0u, 0u, m00)
+        SG_TILE(0u, 1u, m01)
+        SG_TILE(1u, 0u, m10)
+        SG_TILE(1u, 1u, m11)
+        if ((ks + 1u) % SG_MID == 0u || ks + 1u == n_steps) {  // uniform
+            c00.thread_elements() += m00.thread_elements();
+            c01.thread_elements() += m01.thread_elements();
+            c10.thread_elements() += m10.thread_elements();
+            c11.thread_elements() += m11.thread_elements();
+            m00 = zero;
+            m01 = zero;
+            m10 = zero;
+            m11 = zero;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    // Stage the 32 x 32 result transposed ([token][row]) in sm_w, then write
+    // y[t * out_dim + r] with consecutive threads on consecutive rows.
+    threadgroup float* cs = sm_w;
+    simdgroup_store(c00, cs + (st * 16u + 0u) * SG_BM + sr * 16u + 0u, SG_BM, ulong2(0, 0), true);
+    simdgroup_store(c01, cs + (st * 16u + 8u) * SG_BM + sr * 16u + 0u, SG_BM, ulong2(0, 0), true);
+    simdgroup_store(c10, cs + (st * 16u + 0u) * SG_BM + sr * 16u + 8u, SG_BM, ulong2(0, 0), true);
+    simdgroup_store(c11, cs + (st * 16u + 8u) * SG_BM + sr * 16u + 8u, SG_BM, ulong2(0, 0), true);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = uint(tid); i < SG_BM * SG_BN; i += 128u) {
+        const uint t = i / SG_BM, r = i % SG_BM;
+        if (r0 + r < p.out_dim && t0 + t < p.n_tok) y[ulong(t0 + t) * p.out_dim + r0 + r] = cs[t * SG_BM + r];
+    }
+}
+
+typedef decltype(kernel_mul_mv_k256<FMT_F32>) mul_k256_mv_t;
+typedef decltype(kernel_mul_mm_k256<FMT_F32>) mul_k256_mm_t;
+typedef decltype(kernel_mul_mv_s8<FMT_F32>) mul_s8_t;
+typedef decltype(kernel_mul_mm_sg<FMT_F32>) mul_sg_t;
+
+#define Q4M_INST_K256(SFX, FMT)                                                                  \
+    template [[host_name("mul_mv_k256_" #SFX)]] kernel mul_k256_mv_t kernel_mul_mv_k256<FMT>;    \
+    template [[host_name("mul_mm_k256_" #SFX)]] kernel mul_k256_mm_t kernel_mul_mm_k256<FMT>;
+#define Q4M_INST_S8(SFX, FMT) template [[host_name("mul_mv_s8_" #SFX)]] kernel mul_s8_t kernel_mul_mv_s8<FMT>;
+#define Q4M_INST_SG(SFX, FMT) template [[host_name("mul_mm_sg_" #SFX)]] kernel mul_sg_t kernel_mul_mm_sg<FMT>;
+
+Q4M_INST_K256(f32, FMT_F32)
+Q4M_INST_K256(f16, FMT_F16)
+Q4M_INST_K256(bf16, FMT_BF16)
+
+Q4M_INST_S8(f32, FMT_F32)
+Q4M_INST_S8(f16, FMT_F16)
+Q4M_INST_S8(bf16, FMT_BF16)
+Q4M_INST_S8(q4_0, FMT_Q4_0)
+Q4M_INST_S8(q5_0, FMT_Q5_0)
+Q4M_INST_S8(q8_0, FMT_Q8_0)
+Q4M_INST_S8(q4_k, FMT_Q4_K)
+Q4M_INST_S8(q5_k, FMT_Q5_K)
+Q4M_INST_S8(q6_k, FMT_Q6_K)
+Q4M_INST_S8(iq4_nl, FMT_IQ4_NL)
+Q4M_INST_S8(iq4_xs, FMT_IQ4_XS)
+
+Q4M_INST_SG(f32, FMT_F32)
+Q4M_INST_SG(f16, FMT_F16)
+Q4M_INST_SG(bf16, FMT_BF16)
+Q4M_INST_SG(q8_0, FMT_Q8_0)
+Q4M_INST_SG(q4_k, FMT_Q4_K)
+Q4M_INST_SG(q5_k, FMT_Q5_K)
+Q4M_INST_SG(q6_k, FMT_Q6_K)
+Q4M_INST_SG(iq4_xs, FMT_IQ4_XS)
+)MSL";
+
 }  // namespace
 
 const std::string& metal_shader_source() {
-    static const std::string src = std::string(kSrcPrelude) + kSrcMatmul + kSrcNorm + kSrcMoePle + kSrcForward + kSrcKv;
+    static const std::string src =
+        std::string(kSrcPrelude) + kSrcMatmul + kSrcNorm + kSrcMoePle + kSrcForward + kSrcKv + kSrcOpt;
     return src;
+}
+
+const std::vector<std::string>& metal_opt_kernel_names() {
+    static const std::vector<std::string> names = [] {
+        std::vector<std::string> v;
+        for (const char* sfx : {"f32", "f16", "bf16"}) v.push_back(std::string("mul_mv_k256_") + sfx);
+        for (const char* sfx : {"f32", "f16", "bf16"}) v.push_back(std::string("mul_mm_k256_") + sfx);
+        for (const char* sfx : {"f32", "f16", "bf16", "q4_0", "q5_0", "q8_0", "q4_k", "q5_k", "q6_k", "iq4_nl", "iq4_xs"}) {
+            v.push_back(std::string("mul_mv_s8_") + sfx);
+        }
+        for (const char* sfx : {"f32", "f16", "bf16", "q8_0", "q4_k", "q5_k", "q6_k", "iq4_xs"}) {
+            v.push_back(std::string("mul_mm_sg_") + sfx);
+        }
+        return v;
+    }();
+    return names;
+}
+
+bool metal_mm_sg_supported(GGMLType type) {
+    switch (type) {
+        case GGMLType::F32:
+        case GGMLType::F16:
+        case GGMLType::BF16:
+        case GGMLType::Q8_0:
+        case GGMLType::Q4_K:
+        case GGMLType::Q5_K:
+        case GGMLType::Q6_K:
+        case GGMLType::IQ4_XS: return true;
+        default: return false;
+    }
+}
+
+MetalMatKernel metal_mat_kernel(GGMLType type, uint32_t in_dim, bool single_token) {
+    const bool flt = type == GGMLType::F32 || type == GGMLType::F16 || type == GGMLType::BF16;
+    if (flt && in_dim == kMetalK256Dim) return single_token ? MetalMatKernel::MvK256 : MetalMatKernel::MmK256;
+    if (single_token) return in_dim >= kMetalS8MinK ? MetalMatKernel::MvS8 : MetalMatKernel::Mv;
+    if (metal_mm_sg_supported(type) && in_dim >= kMetalSgMinK && in_dim % kMetalSgBk == 0) return MetalMatKernel::MmSg;
+    return MetalMatKernel::Mm;
 }
 
 const char* metal_type_suffix(GGMLType type) {

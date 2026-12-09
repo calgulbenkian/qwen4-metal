@@ -981,6 +981,14 @@ bool load_qwen4_hparams(const GGUFModel& m, Qwen4HParams* hp, std::string* err) 
     if (!opt_u32("attention.indexer.top_k", &hp->indexer_top_k)) return false;
     if (!m.get_u32_array(p + "attention.compress_ratios", &hp->compress_ratios, false, nullptr, err)) return false;
 
+    // Trailing MTP layers (optional; 0 when absent).
+    if (!opt_u32("nextn_predict_layers", &hp->nextn_predict_layers)) return false;
+    if (hp->nextn_predict_layers >= hp->n_layer) {
+        set_err(err, "qwen4exp nextn_predict_layers " + u64s(hp->nextn_predict_layers) + " must be < block_count " +
+                         u64s(hp->n_layer));
+        return false;
+    }
+
     // Layer schedule.
     bool has_interval = false, has_recr = false;
     if (!m.get_u32(p + "full_attention_interval", &hp->full_attention_interval, false, &has_interval, err)) return false;
@@ -993,8 +1001,10 @@ bool load_qwen4_hparams(const GGUFModel& m, Qwen4HParams* hp, std::string* err) 
     }
     std::vector<uint8_t> from_interval;
     if (has_interval) {
-        from_interval.resize(hp->n_layer);
-        for (uint32_t il = 0; il < hp->n_layer; ++il) {
+        // The interval schedules the base layers only; trailing MTP layers
+        // (il >= base_layers()) are full attention.
+        from_interval.assign(hp->n_layer, 0);
+        for (uint32_t il = 0; il < hp->base_layers(); ++il) {
             from_interval[il] = ((il + 1) % hp->full_attention_interval) != 0 ? 1 : 0;
         }
     }
@@ -1049,6 +1059,11 @@ bool load_qwen4_hparams(const GGUFModel& m, Qwen4HParams* hp, std::string* err) 
     for (size_t k = 0; k < hp->ple_layers.size(); ++k) {
         if (hp->ple_layers[k] >= hp->n_layer) {
             set_err(err, "qwen4exp ple.layers entry " + u64s(hp->ple_layers[k]) + " >= block_count");
+            return false;
+        }
+        if (hp->ple_layers[k] >= hp->base_layers()) {
+            set_err(err, "qwen4exp ple.layers entry " + u64s(hp->ple_layers[k]) + " is a trailing MTP layer (>= " +
+                             u64s(hp->base_layers()) + " base layers)");
             return false;
         }
         for (size_t j = 0; j < k; ++j) {

@@ -6,6 +6,8 @@
 #include <cstring>
 #include <limits>
 #include <new>
+#include <system_error>
+#include <thread>
 
 #include "dequant.hpp"
 #include "engram.hpp"
@@ -209,6 +211,9 @@ struct Layer {
 struct Qwen4Engine::Impl {
     MetalContext ctx;
     GGUFModel model;
+    GGUFModel ple_model;        // --ple-gguf standalone Engram GGUF (empty when embedded)
+    bool external_ple = false;  // engram reads ple_model
+    uint64_t prefetch_overlaps = 0;
     Qwen4HParams hp;
     EngineOptions opt;
     EngineLayout layout;
@@ -528,7 +533,9 @@ struct Qwen4Engine::Impl {
         if (!model.open(path, err)) return false;
         if (!load_qwen4_hparams(model, &hp, err)) return false;
         layout = EngineLayout();
-        layout.n_layer = hp.n_layer;
+        // MTP GGUFs: only the base layers run; trailing nextn layers are ignored.
+        layout.n_layer = hp.base_layers();
+        layout.n_nextn = hp.nextn_predict_layers;
         layout.ple_layers = hp.ple_layers;
         const uint64_t n = hp.n_embd, hc = hp.hc_count;
         if (n * hc > (1u << 28)) {
@@ -553,15 +560,38 @@ struct Qwen4Engine::Impl {
 
         // Engram (NVMe, F_NOCACHE) for the PLE layers; the raw-row cache
         // exists only when explicitly requested (engram_cache_bytes > 0).
-        if (!engram.open(model, hp, err, default_engram_io(), opt.engram_cache_bytes)) return false;
+        // --ple-gguf: the table comes from a standalone GGUF instead.
+        const GGUFModel* engram_src = &model;
+        if (!opt.ple_gguf_path.empty()) {
+            if (!ple_model.open(opt.ple_gguf_path, err)) {
+                set_err(err, "load: --ple-gguf '" + opt.ple_gguf_path + "': " + (err ? *err : std::string()));
+                return false;
+            }
+            const GGUFTensorInfo* pti = ple_model.find_tensor(kEngramTensorName);
+            if (!pti) {
+                set_err(err, "load: --ple-gguf '" + opt.ple_gguf_path + "' has no " + kEngramTensorName);
+                return false;
+            }
+            if (const GGUFTensorInfo* mti = find(kEngramTensorName); mti && mti->ne[0] != pti->ne[0]) {
+                set_err(err, "load: --ple-gguf row_elems " + std::to_string(pti->ne[0]) +
+                                 " does not match the model's embedded Engram row_elems " + std::to_string(mti->ne[0]));
+                return false;
+            }
+            engram_src = &ple_model;
+            external_ple = true;
+        }
+        if (!engram.open(*engram_src, hp, err, default_engram_io(), opt.engram_cache_bytes)) {
+            if (external_ple) set_err(err, "load: --ple-gguf: " + (err ? *err : std::string()));
+            return false;
+        }
         ple_dims = PleDims::from_hparams(hp, engram.row_elems());
         if (ple_dims.emb_dim == 0) {
             set_err(err, "load: PLE embedding width overflows");
             return false;
         }
 
-        layers.resize(hp.n_layer);
-        for (uint32_t il = 0; il < hp.n_layer; ++il) {
+        layers.resize(hp.base_layers());
+        for (uint32_t il = 0; il < hp.base_layers(); ++il) {
             Layer& L = layers[il];
             L.recurrent = hp.is_recurrent(il);
             for (size_t s = 0; s < hp.ple_layers.size(); ++s) {
@@ -703,6 +733,9 @@ struct Qwen4Engine::Impl {
         output = Mat();
         head = HcW();
         engram.close();
+        ple_model = GGUFModel();
+        external_ple = false;
+        prefetch_overlaps = 0;
         is_loaded = state_ok = tied = false;
         n_vocab = n_past = 0;
         history.clear();
@@ -814,6 +847,14 @@ struct Qwen4Engine::Impl {
             bytes(sh.path.data(), sh.path.size());
             u64(sh.file_size);
         }
+        // Engram source: a snapshot never crosses PLE tables (--ple-gguf).
+        u64(external_ple ? 1 : 0);
+        for (const GGUFShard& sh : ple_model.shards()) {
+            u64(sh.path.size());
+            bytes(sh.path.data(), sh.path.size());
+            u64(sh.file_size);
+        }
+        u64(static_cast<uint64_t>(engram.type()));
         u64(layout.weight_bytes);
         u64(n_vocab);
         u64(hp.n_layer);
@@ -997,19 +1038,26 @@ struct Qwen4Engine::Impl {
         return true;
     }
 
-    // One micro-batch (one command buffer).
+    // One micro-batch (one command buffer; two when the T == 1 Engram gather
+    // overlaps layer 0, specs/SLICE-9-PLE-ROOFLINE.md §3.4.5).
     bool forward_chunk(const int32_t* toks, uint32_t T, bool all_logits, float* logits_out, std::string* err) {
         const uint32_t n = hp.n_embd, hc = hp.hc_count;
         const uint64_t C = static_cast<uint64_t>(n) * hc;
-        // Host side: PLE n-gram rows + F_NOCACHE gathers for every PLE layer.
+        // Host side: PLE n-gram rows for every PLE layer (fail-closed row
+        // validation before anything touches the GPU), then the F_NOCACHE
+        // gathers -- synchronously, or on a worker thread overlapped with the
+        // GPU's layer 0 for a single-token decode whose layer 0 has no PLE.
+        const bool overlap = opt.overlap_engram_prefetch && T == 1 && !hp.ple_layers.empty() && !layers.empty() &&
+                             layers[0].ple_slot < 0 && T <= arena_tokens;
+        std::vector<std::vector<uint32_t>> ple_rows(hp.ple_layers.size());
         std::vector<std::vector<float>> ple_emb(hp.ple_layers.size());
         for (size_t s = 0; s < hp.ple_layers.size(); ++s) {
-            std::vector<uint32_t> rows;
-            if (!compute_ple_rows(std::span<const int32_t>(toks, T), history, hp, engram.n_rows(), &rows, err, s)) {
+            if (!compute_ple_rows(std::span<const int32_t>(toks, T), history, hp, engram.n_rows(), &ple_rows[s], err,
+                                  s)) {
                 return false;
             }
             ple_emb[s].resize(static_cast<size_t>(T) * ple_dims.emb_dim);
-            if (!engram.gather_rows(rows, ple_emb[s].data(), err)) return false;
+            if (!overlap && !engram.gather_rows(ple_rows[s], ple_emb[s].data(), err)) return false;
         }
         const uint32_t n_out = all_logits ? T : 1;
         // Last-token logits land in the persistent lbuf; all-token logits need
@@ -1020,19 +1068,42 @@ struct Qwen4Engine::Impl {
             if (!ctx.alloc(static_cast<uint64_t>(n_out) * n_vocab * kF, &lbuf_all, err)) return false;
             lout = &lbuf_all;
         }
+        // Engram worker (overlap only). Declared after ple_rows / ple_emb, so
+        // its destructor joins the thread on every exit path before the
+        // buffers it writes are freed.
+        struct Prefetch {
+            std::thread th;
+            bool ok = true;
+            std::string err;
+            void join() {
+                if (th.joinable()) th.join();
+            }
+            ~Prefetch() { join(); }
+        } pf;
+        auto gather_all = [this, &ple_rows, &ple_emb, &pf]() {
+            for (size_t s = 0; s < ple_rows.size(); ++s) {
+                if (!engram.gather_rows(ple_rows[s], ple_emb[s].data(), &pf.err)) {
+                    pf.ok = false;
+                    return;
+                }
+            }
+        };
+        bool committed = false;  // a command buffer of this batch already reached the GPU
         if (!ctx.begin_batch(err)) return false;  // restarts the arena cursor
         bool ok = [&]() -> bool {
             // Host-written inputs (token ids, PLE rows) are staged in per-batch
             // buffers, so every micro-batch still passes the max_gpu_bytes
             // check before anything is committed (fails closed with state
             // intact, as tests/test_slice3.mm's mid-prefill guard requires).
+            // With the overlap the PLE staging buffers are allocated here too,
+            // before the layer-0 command buffer is committed.
             const MetalBuffer* ids = nullptr;
             if (!ctx.alloc_scratch(static_cast<uint64_t>(T) * 4, &ids, err, false)) return false;
             std::memcpy(ids->data(), toks, static_cast<size_t>(T) * 4);
             std::vector<const MetalBuffer*> emb(ple_emb.size(), nullptr);
             for (size_t s = 0; s < ple_emb.size(); ++s) {
                 if (!ctx.alloc_scratch(ple_emb[s].size() * kF, &emb[s], err, false)) return false;
-                std::memcpy(emb[s]->data(), ple_emb[s].data(), ple_emb[s].size() * kF);
+                if (!overlap) std::memcpy(emb[s]->data(), ple_emb[s].data(), ple_emb[s].size() * kF);
             }
             // Large prefill chunks (T > persistent arena) get one batch-scoped
             // arena so arena_rewind recycles per-layer temporaries across all
@@ -1056,9 +1127,34 @@ struct Qwen4Engine::Impl {
                 return false;
             }
             const uint64_t layer_mark = ctx.arena_mark();
+            if (overlap) {
+                // Every GPU allocation of this step is done: start the NVMe
+                // gather while layer 0 is encoded and executed.
+                try {
+                    pf.th = std::thread(gather_all);
+                } catch (const std::system_error&) {
+                    gather_all();  // no thread available: gather inline (same bits)
+                }
+            }
             if (!mtl::get_rows(ctx, tok_embd.type, tok_embd.buf, n, n_vocab, *ids, T, hc, res, err)) return false;
-            for (uint32_t il = 0; il < hp.n_layer; ++il) {
+            for (uint32_t il = 0; il < layers.size(); ++il) {
                 Layer& L = layers[il];
+                if (overlap && il == 1) {
+                    // Layer 0 runs on the GPU while the worker finishes its preads.
+                    if (!ctx.commit_and_continue_batch(err)) return false;
+                    committed = true;
+                    pf.join();
+                    if (!pf.ok) {
+                        set_err(err, pf.err);
+                        return false;
+                    }
+                    // Safe: the committed command buffer never reads emb[s] and
+                    // the one that does has not been committed yet.
+                    for (size_t s = 0; s < ple_emb.size(); ++s) {
+                        std::memcpy(emb[s]->data(), ple_emb[s].data(), ple_emb[s].size() * kF);
+                    }
+                    ++prefetch_overlaps;
+                }
                 if (L.ple_slot >= 0 &&
                     !mtl::ple_metal_forward(ctx, ple_dims, L.ple_w(), res, *emb[static_cast<size_t>(L.ple_slot)], T,
                                             &L.ple_state, res, err)) {
@@ -1092,7 +1188,8 @@ struct Qwen4Engine::Impl {
                 }
                 if (!mtl::hc_post_combine(ctx, res, blk_out, inj, n, hc, T, res, err)) return false;
                 // Layer temporaries are dead: the next layer reuses the region
-                // (the serial encoder orders every later dispatch after them).
+                // (the serial encoder -- and, across a commit_and_continue
+                // split, the serial queue -- orders every later dispatch after them).
                 ctx.arena_rewind(layer_mark);
             }
             // Final head: hc_mix over the trunk streams (no inject), then output.weight.
@@ -1102,8 +1199,17 @@ struct Qwen4Engine::Impl {
                    mtl::mul_mat(ctx, out_w.type, out_w.buf, n, n_vocab, mixed, n_out, *lout, err);
         }();
         if (!ok) {
-            // Host-side validation failed: nothing was committed, state intact.
-            if (ctx.in_batch()) ctx.abort_batch();
+            // Before any commit: host-side validation failed, nothing reached
+            // the GPU, state intact. After the layer-0 commit (Engram failure
+            // or a later validation error): layer 0 already advanced its
+            // recurrent / KV state, so the sequence state is invalid.
+            std::string keep = err ? *err : std::string();
+            if (ctx.in_batch()) ctx.abort_batch();  // waits for the committed prefix
+            pf.join();
+            if (committed) {
+                state_ok = false;
+                if (err) *err = keep + " (layer 0 already committed; call reset_state())";
+            }
             return false;
         }
         if (!ctx.end_batch_and_wait(err)) {
@@ -1201,5 +1307,10 @@ uint64_t Qwen4Engine::engram_bytes_read() const { return impl_->engram.bytes_rea
 uint64_t Qwen4Engine::engram_cache_hits() const { return impl_->engram.cache_hits(); }
 uint64_t Qwen4Engine::engram_cache_misses() const { return impl_->engram.cache_misses(); }
 uint64_t Qwen4Engine::engram_cache_bytes() const { return impl_->engram.cache_bytes(); }
+GGMLType Qwen4Engine::engram_type() const {
+    return impl_->is_loaded ? impl_->engram.type() : GGMLType::F32;
+}
+bool Qwen4Engine::external_ple() const { return impl_->is_loaded && impl_->external_ple; }
+uint64_t Qwen4Engine::engram_prefetch_overlaps() const { return impl_->prefetch_overlaps; }
 
 }  // namespace q4m

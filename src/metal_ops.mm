@@ -117,9 +117,28 @@ bool mul_mat(MetalContext& ctx, GGMLType wtype, MetalBinding W, uint32_t in_dim,
     p.k = 1;
     p.split = metal_mat_split(in_dim);
     const MetalGrid tg{kMetalMatSimdGroups * kMetalSimdWidth, 1, 1};
-    if (T == 1) {  // decode GEMV
-        return ctx.encode(std::string("mul_mv_") + sfx, {W, x, y}, &p, sizeof(p),
-                          MetalGrid{ceil_div(out_dim, kMetalMvRowsPerTG / p.split), 1, 1}, tg, err);
+    // Kernel choice: (type, in_dim, T == 1) only (metal_shaders.hpp).
+    switch (metal_mat_kernel(wtype, in_dim, T == 1)) {
+        case MetalMatKernel::MvK256:
+            return ctx.encode(std::string("mul_mv_k256_") + sfx, {W, x, y}, &p, sizeof(p),
+                              MetalGrid{ceil_div(out_dim, kMetalMatSimdGroups * kMetalK256Rows), 1, 1}, tg, err);
+        case MetalMatKernel::MmK256:
+            return ctx.encode(std::string("mul_mm_k256_") + sfx, {W, x, y}, &p, sizeof(p),
+                              MetalGrid{ceil_div(out_dim, kMetalMatSimdGroups * kMetalK256Rows),
+                                        ceil_div(T, kMetalK256TokTile), 1},
+                              tg, err);
+        case MetalMatKernel::MvS8:
+            return ctx.encode(std::string("mul_mv_s8_") + sfx, {W, x, y}, &p, sizeof(p),
+                              MetalGrid{ceil_div(out_dim, kMetalS8Rows), 1, 1},
+                              MetalGrid{kMetalS8SimdGroups * kMetalSimdWidth, 1, 1}, err);
+        case MetalMatKernel::MmSg:
+            return ctx.encode(std::string("mul_mm_sg_") + sfx, {W, x, y}, &p, sizeof(p),
+                              MetalGrid{ceil_div(out_dim, kMetalSgBm), ceil_div(T, kMetalSgBn), 1}, tg, err);
+        case MetalMatKernel::Mv:  // decode GEMV (Slice 5)
+            return ctx.encode(std::string("mul_mv_") + sfx, {W, x, y}, &p, sizeof(p),
+                              MetalGrid{ceil_div(out_dim, kMetalMvRowsPerTG / p.split), 1, 1}, tg, err);
+        case MetalMatKernel::Mm:
+            break;
     }
     return ctx.encode(std::string("mul_mm_") + sfx, {W, x, y}, &p, sizeof(p),
                       MetalGrid{ceil_div(out_dim, kMetalMmRowsPerTG / p.split), ceil_div(T, kMetalMatTokTile), 1}, tg,
