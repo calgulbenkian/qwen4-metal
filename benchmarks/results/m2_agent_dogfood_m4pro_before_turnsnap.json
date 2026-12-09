@@ -1,0 +1,37 @@
+{
+  "git_sha": "377e035",
+  "host_label": "m4-pro",
+  "tasks_total": 3,
+  "tasks_completed": 1,
+  "total_turns": 32,
+  "total_tool_calls": 28,
+  "total_prompt_tokens": 134259,
+  "total_completion_tokens": 9791,
+  "total_cached_tokens": 18180,
+  "cache_hit_ratio": 0.1354,
+  "compactions": 0,
+  "continuations": 0,
+  "max_ctx": 32768,
+  "elapsed_s": 1491.69,
+  "final_verify_ok": true,
+  "task_results": [
+    {
+      "id": "T1",
+      "title": "Create raw socket HTTP probe",
+      "ok": true,
+      "summary": "<tool_call>\n{\"name\": \"finish_task\", \"arguments\": {\"summary\": \"T1 complete: created http_probe.py (stdlib-only raw socket HTTP probe) with HOST/PORT constants for 127.0.0.1:8485, ProbeResult class (status_code/headers/body with .json()/.text"
+    },
+    {
+      "id": "T2",
+      "title": "Implement DNS rebinding and origin tests",
+      "ok": false,
+      "summary": "Reached max_steps_per_task (12) without verification."
+    },
+    {
+      "id": "T3",
+      "title": "Implement input hardening tests",
+      "ok": false,
+      "summary": "Reached max_steps_per_task (12) without verification."
+    }
+  ]
+}

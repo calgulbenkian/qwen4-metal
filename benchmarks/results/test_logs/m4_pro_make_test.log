@@ -1,0 +1,247 @@
+check-no-mmap: PASS
+check-headers: PASS
+python3 -m unittest -v tests/test_q4m_agent.py
+test_auto_continue_on_length_and_cmd_timeout (tests.test_q4m_agent.TestAgentEndToEndMock) ... ok
+test_plan_verify_repair_and_auto_compact_loop (tests.test_q4m_agent.TestAgentEndToEndMock) ... ok
+test_extract_fallback_tool_calls_recovers_unclosed_tag (tests.test_q4m_agent.TestSandboxAndURL) ... ok
+test_extract_plan_tasks_strips_think_and_parses_json (tests.test_q4m_agent.TestSandboxAndURL) ... ok
+test_loopback_enforced_by_default (tests.test_q4m_agent.TestSandboxAndURL) ... ok
+test_workspace_sandbox_blocks_traversal_symlinks_and_git (tests.test_q4m_agent.TestSandboxAndURL) ... ok
+
+----------------------------------------------------------------------
+Ran 6 tests in 2.125s
+
+OK
+./build/test_smoke
+test_smoke: PASS on Apple M4 Pro (64 elements)
+./build/test_slice1 ./build/qwen4-metal
+test_slice1 (tmp <tmp>)
+  gguf: type traits                            ok
+  gguf: valid single file + accessors          ok
+  gguf: alignment                              ok
+  gguf: malformed / overflow headers           ok
+  gguf: every-prefix truncation + fuzz         ok
+  gguf: split shards                           ok
+  hparams: qwen4exp load + validation          ok
+  dequant: f16/bf16 exhaustive                 ok
+  dequant: F32/F16/BF16 rows                   ok
+  dequant: Q4_0/Q5_0/Q8_0/IQ4_NL               ok
+  dequant: Q4_K/Q5_K/Q6_K/IQ4_XS               ok
+  dequant: fail closed                         ok
+  ple: n-gram hash + EOS cut                   ok
+  engram: F_NOCACHE pread gather (11 types)    ok
+  engram: fail closed + partial I/O            ok
+  engram: scale + split shard                  ok
+  ple: signed-sqrt gate                        ok
+  ple: forward, dilation, chunk == step        ok
+  ple: real dims + fail closed                 ok
+  tokenizer: unicode + utf8                    ok
+  tokenizer: qwen2/qwen35 pre-tokenizer        ok
+  tokenizer: BPE, specials, round trip         ok
+  tokenizer: Qwen4 ChatML                      ok
+  cli: --inspect smoke                         ok
+test_slice1: PASS (1528 checks)
+./build/test_slice2
+test_slice2
+  metal: command buffer status mapping                 ok
+  device: Apple M4 Pro
+  metal: runtime init + kernel inventory               ok
+  metal: batch validation + poisoning                  ok
+  dequant: Metal bit-exact vs dequant_row (11 types)   ok
+  matmul: GEMV/GEMM 11 types, T=1/5/13, unaligned      ok
+  matmul: weight offset + GEMM tile crossing           ok
+  matmul: >65535-threadgroup grids (head, pairs)       ok
+  moe: mul_mat_id 11 types, broadcast/per-expert       ok
+  moe: router softmax top-k + renorm + ties            ok
+  moe: swiglu/combine/silu/scale/vec_add               ok
+  moe: 256-expert top-8 + shared expert                ok
+  hc: grouped rms norm, pre_mix, post_combine          ok
+  hc: hc_mix + hc_combine composite                    ok
+  ple: Metal vs ple_layer_forward (small)              ok
+  ple: Metal vs ple_layer_forward (real dims)          ok
+  guard: upload_tensor + Zero-RAM Engram               ok
+  guard: max_gpu_bytes                                 ok
+  guard: min_free_ram_bytes                            ok
+test_slice2: PASS (655 checks)
+./build/test_slice3 ./build/qwen4-metal
+test_slice3
+  w1: block_count cap (4096)                               ok
+  w2: mixed-length PLE offsets/vocab + checked rows        ok
+  sampler: greedy/temp/top_k/top_p/min_p/seed              ok
+  sampler: UTF-8 boundary-safe streaming                   ok
+  device: Apple M4 Pro
+  metal: forward kernel inventory                          ok
+  gather: get_rows bit-exact + hc broadcast                ok
+  hc: hc_mix merged down_inject == separate == FP64        ok
+  moe: merged gate_up_exps + routed-only                   ok
+  gdn: small (modulo map, sigmoid gate, chunks)            ok
+  gdn: real dims 16->32 heads, 128x128 state               ok
+  gdn: fail-closed validation                              ok
+  qsa: sparse block-4 indexer + tail + causal              ok
+  qsa: dense equivalence (seq <= top_k), no indexer        ok
+  qsa: real dims (16/2 heads, hd 256, rope 64)             ok
+  qsa: fail-closed validation                              ok
+    full model: max |logit err| = 4.63e-07 over 16 positions x 271 vocab (max |logit| 2.02)
+  model: Metal logits vs FP64 full-model reference         ok
+  model: merged layout == separate layout                  ok
+  model: prefill+decode == step-by-step, ubatch            ok
+  model: unload frees all, reload, guards                  ok
+  cli: --prompt / --chat / sampling / guardrails           ok
+test_slice3: PASS (380 checks)
+./build/test_slice4 ./build/qwen4-metal
+test_slice4
+  profiles: macbook / m1-32gb / studio + fail closed           ok
+  cli: --profile precedence (any order) + usage errors         ok
+  json: strict RFC 8259 parser (surrogates, depth, size)       ok
+  json: escaping writer + UTF-8 safety + round trip            ok
+  ui: self-contained, zero external URLs, no HTML sinks        ok
+  http: Host / Origin validation (rebinding, CSRF)             ok
+  serve: GET / (CSP, nosniff, no-store) + GET /health          ok
+    greedy parity: 5 bytes, valid UTF-8 no, 3 raw_hex token event(s)
+  serve: /api/chat SSE == greedy, multi-turn == CLI, reset     ok
+  serve: context-full auto-reset + oversized turn              ok
+  serve: /api/unload -> 0 GPU bytes, auto-reload               ok
+  serve: idle watchdog unload + reload + prompt stop()         ok
+  serve: RAM-floor refusal on lazy reload -> 503               ok
+    loopback-only bind: 2 non-loopback IPv4 address(es) probed, all refused
+  serve: 403/404/405/408/413/415/431/501 + loopback only       ok
+  serve: 409 single-flight, /health + /api/stop never block    ok
+  serve: /v1/chat/completions stream false / true              ok
+  serve: zero prompt logging (canary)                          ok
+  serve: no prompt text in captured stderr                     ok
+  cli: --serve SIGTERM / SIGINT clean exit + precedence        ok
+test_slice4: PASS (616 checks)
+./build/test_slice5 ./build/qwen4-metal
+test_slice5
+  device: Apple M4 Pro
+  perf: 22 mul_mv / mul_mv_id kernels, pinned lists        ok
+    mul_mat: worst |err| vs FP64 = 8.77e-07
+  matmul: 11 types, T=1/5/13/32, offsets, tails            ok
+  matmul: GEMM token == per-token GEMV                     ok
+  matmul: split-K policy, merged == separate bits          ok
+    mul_mat_id: worst |err| vs FP64 = 7.06e-07
+  moe: mul_mat_id 11 types, T=1/5, OOB -> NaN              ok
+  arena: align, mark/rewind, fallback, cap, release        ok
+    attention kernel: max |err| vs FP64 = 1.69e-07
+  qsa: FlashDecoding kernel, edges, masks, hd 64-512       ok
+    hd64 sparse: max |y| 0.118
+    hd256 real dims: max |y| 0.0968
+    hd256 pos 520: max |y| 0.0772
+    hd512: max |y| 0.149
+    qsa_forward: max |err| vs FP64 = 4.48e-08
+  qsa: FlashDecoding qsa_forward vs FP64 (pos 520)         ok
+  model: 4-layer parity on arena + fast kernels            ok
+  model: slice 3 mid-prefill budget guard                  ok
+  profiles: calibrated floors + host RAM probe             ok
+  ui: max_tokens 4096 default, selector, cutoff            ok
+test_slice5: PASS (3082 checks)
+./build/test_slice7 ./build/qwen4-metal
+test_slice7
+    UI behavior under JavaScriptCore: 26 checks
+  ui: audit + auto-reset/80%/Continue/Handoff (jsc)        ok
+  tools: format_chat_with_tools template                   ok
+  tools: parse_assistant_output JSON/XML/malformed         ok
+  profiles: macbook/studio 32768, m1 4096, explicit wins   ok
+    snapshot: 66144 floats (258.4 KiB) at n_past 12; single-chunk diff 3.28e-07
+  engine: snapshot save/restore bit-exact + fail closed    ok
+    parallel gather: 256 rows over 8 threads (hardware_concurrency 14)
+  engram: parallel gather_rows + opt-in row cache          ok
+  serve: /v1/models, tools, prefix reuse, cache            ok
+test_slice7: PASS (469 checks)
+./build/test_slice8 ./build/qwen4-metal
+test_slice8
+  types: KvCacheType names / parse / bytes, FP16 + E2M1 reference ok
+  device: Apple M4 Pro
+  1 inventory: pinned lists unchanged + 5 KV kernels       ok
+  2 ring: idx_tail O(1) bytes at max_ctx 64 / 32768        ok
+    worst |GPU - FP64| over 1/3/5/7 chunked prefill: 3.170e-08
+  2 ring: 1/3/5/7 chunked == steps == FP64 (masks exact)   ok
+  3 pack: kv_pack f16 / nvfp4 bit-exact vs CPU             ok
+    worst |GPU - CPU quantized-KV FP64| (kernel level): f32 3.110e-07  f16 2.728e-07  nvfp4 3.729e-07
+  3 attn: f16 / nvfp4 vs quantized-KV FP64, hd 64..512     ok
+  3 attn: NaN propagation + masked NaN never leaks         ok
+  3 fail-closed: nvfp4 head_dim % 16, kv type mismatch     ok
+    selection margin (min over 4101 positions): 2.109e-02
+    f32   pos 2100..4100: max |GPU - quantized-KV FP64| 2.404e-08 (max |y| 1.069e-01), cosine vs unquantized FP64 min 1.0000000 mean 1.0000000
+    f16   pos 2100..4100: max |GPU - quantized-KV FP64| 2.527e-08 (max |y| 1.069e-01), cosine vs unquantized FP64 min 1.0000000 mean 1.0000000
+    nvfp4 pos 2100..4100: max |GPU - quantized-KV FP64| 2.749e-08 (max |y| 1.076e-01), cosine vs unquantized FP64 min 0.9981249 mean 0.9993147
+  4 long: top-2048 sparse parity pos 2100..4100            ok
+  5 engine: f16 / nvfp4 snapshots exact, cross-type closed ok
+    10 QSA layers @32K: Slice 7 F32 (with idx_raw) 1480.02 MiB, F32 + ring 1320.02 MiB, F16 660.02 MiB, NVFP4 220.02 MiB; NVFP4 @128K 880.02 MiB
+    ratios vs Slice 7 F32: F16 2.242x, NVFP4 6.727x; vs F32 + ring: F16 2.000x, NVFP4 6.000x
+  6 ram: 10 real-dim QSA layers @32K / @128K               ok
+  7 cli: --kv-cache + /health kv_cache                     ok
+test_slice8: PASS (1586 checks)
+./build/test_slice9 ./build/qwen4-metal
+test_slice9
+  device: Apple M4 Pro
+  1 inventory: pinned lists + 25 opt kernels + policy      ok
+    narrow-K (k256 GEMV + twin): worst |err| vs FP64 = 7.61e-08
+  2 narrow-K k256 GEMV / GEMM twin vs FP64 + bits          ok
+    split-8 GEMV (11 types): worst |err| vs FP64 = 1.04e-06
+  2 split-8 wide-K GEMV, 11 types vs FP64                  ok
+    Q6_K vectorized unit loads: worst |err| vs FP64 = 1.36e-06
+  2 Q6_K vectorized unit loads vs FP64 + bits              ok
+    simdgroup_float8x8 GEMM: worst |err| vs FP64 = 8.12e-07 (direct sub-threshold launches 2.09e-07)
+  2 simdgroup_float8x8 GEMM, 8 types vs FP64               ok
+  2 NaN propagation / isolation, every new kernel          ok
+  2 merged == separate bits (k256, s8, mm_sg)              ok
+  2 chunked 4+9+32 == single 45 launch bits                ok
+    --ple-gguf: worst |logit err| vs FP64 (external Q8_0 / F32) = 4.59e-07
+  3 --ple-gguf: external Q8_0 / F32 Engram tables          ok
+  4 MTP: nextn_predict_layers 5-block == 4-layer bits      ok
+    overlapped decode: max |logit err| vs FP64 = 4.63e-07, 16 overlapped steps
+  5 overlapped Engram prefetch: bits + fail-closed         ok
+    --ppl: worst |nll - independent FP64 cross-entropy| = 4.26e-07 over 5 modes (60 tokens)
+    --ppl: nll 5.734763 (FP64 model 5.734763), ppl 309.4397
+  6 --ppl CLI vs FP64 cross-entropy + fail-closed          ok
+  6 --ple-gguf CLI / --inspect / /health                   ok
+    bench narrow-K BF16 256->8192 (T=1)          before      7.78 us  after      7.67 us  speedup  1.01x  (weights 547.1 GB/s after)
+    bench split-8 BF16 8192->260 (T=1)           before      7.19 us  after      6.46 us  speedup  1.11x  (weights 659.0 GB/s after)
+    bench split-8 Q4_K 8192->260 (T=1)           before     13.72 us  after      9.35 us  speedup  1.47x  (weights 128.2 GB/s after)
+    bench Q6_K vectorized 2048->248320 (T=1)     before   1869.70 us  after   1844.58 us  speedup  1.01x  (weights 226.2 GB/s after)
+    bench mm_sg Q4_K 2048->8192 (T=64)           before   1648.82 us  after    489.82 us  speedup  3.37x  (weights 19.3 GB/s after)
+    bench mm_sg Q4_K 2048->8192 (T=256)          before   6529.34 us  after   1871.06 us  speedup  3.49x  (weights 5.0 GB/s after)
+  bench: new kernels vs the kernels they replace           ok
+test_slice9: PASS (3122 checks)
+./build/test_slice10 ./build/qwen4-metal
+test_slice10
+    NgramDrafter at 16K+ tokens: 0.030 us per push + draft(8), 0.001 us per push, 2.3 MB fixed
+  3 NgramDrafter: longest / recent / periodic / window / us ok
+  4 spec_verify_step greedy == Sampler + fail-closed       ok
+    MC delta draft (top-1)                      TV 0.00592 (N=50000)
+    MC delta draft (rank-3)                     TV 0.00607 (N=50000)
+    MC delta draft (filtered-out)               TV 0.00710 (N=50000)
+    MC MTP draft q skewed (T=0.6)               TV 0.00578 (N=50000)
+    MC delta chain token 1                      TV 0.00202 (N=50000)
+    MC delta chain token 2 | token 1 accepted   TV 0.00710 (N=50000)
+    MC MTP chain token 1                        TV 0.00598 (N=50000)
+    MC Sampler::sample reference                TV 0.00615 (N=50000)
+  4 spec_verify_step 50K-trial Monte Carlo TV < 0.015      ok
+  device: Apple M4 Pro
+  1 inventory: 5 pinned lists + 4 spec kernels             ok
+    kernel_gdn_recurrence_snap: snapshots == plain-kernel bits, FP64 max_abs_err 3.736e-08
+  1 kernel_gdn_recurrence_snap vs plain bits + FP64        ok
+  1 conv / PLE snapshot + eh_concat kernels vs CPU         ok
+    default 11404380 GPU bytes (VerifyStepCache 0, MTP 0); spec_max_draft 4 adds 1038636 bytes
+  1 zero overhead: EngineOptions{} allocates 0 spec bytes  ok
+    f32   rollback: a>=1 max diff 0.000e+00 (bit-identical), a=0 max diff 0.000e+00
+    f16   rollback: a>=1 max diff 0.000e+00 (bit-identical), a=0 max diff 0.000e+00
+    nvfp4 rollback: a>=1 max diff 0.000e+00 (bit-identical), a=0 max diff 0.000e+00
+  2 rollback a=0..4 x n_past%4=0..3, F32/F16/NVFP4         ok
+  2 verify_pending fail-closed guards                      ok
+    --spec-ngram 4 (in process, 32 tokens): drafted=23 accepted=4 rate=17.4% verify_steps=6, 0 token diffs
+    CLI --spec-ngram 4: 145 identical stdout bytes, drafted=26 accepted=5
+  5 e2e greedy 0-diff --spec-ngram (engine + CLI)          ok
+  6 MTP load / unload / fail-closed                        ok
+    MTP blk.4 vs FP64: step0 4.030e-07, chained step1 2.620e-07, after commit 1.828e-07 / 2.209e-07 (base hidden 1.192e-06)
+  6 MTP draft step vs FP64 reference + rollback            ok
+    --spec-mtp 2: drafted=59 accepted=0 rate=0.0% verify_steps=30
+    hybrid --spec-ngram 4 --spec-mtp 2: drafted=64 accepted=3 rate=4.7% verify_steps=27 (ngram steps 7, mtp steps 20)
+  6 MTP e2e greedy 0-diff --spec-mtp 2 + hybrid            ok
+  7 CLI --spec-ngram / --spec-mtp validation               ok
+    /health: spec_drafted 53 (ngram) / 325 (hybrid); replies byte-identical
+  7 /health spec fields + server parity                    ok
+  7 --ppl out-of-vocabulary target fails closed            ok
+  report: MC TV max 0.00710 | MTP vs FP64 max 4.030e-07 | rollback a>=1 max 0.000e+00, a=0 max 0.000e+00 over 60 cases (a=0 compact KV byte diffs 0) | ngram 0.030 us
+test_slice10: PASS (1506 checks)

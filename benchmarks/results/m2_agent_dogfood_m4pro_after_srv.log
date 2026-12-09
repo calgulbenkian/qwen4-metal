@@ -1,0 +1,26 @@
+profile: macbook (max_gpu 38.00 GiB, min_free 2.00 GiB, max_ctx 32768, ubatch 256, idle_unload 0 s)
+load: Qwen4-35B-A3B-OBLITERATED.i1-Q4_K_M.gguf in 7.56 s (gpu resident 22454.8 MB, max_ctx 32768, ubatch 256)
+serve: listening on 127.0.0.1:8485 (profile macbook, idle-unload 0 s, eager-load, max_ctx 32768)
+serve: open http://127.0.0.1:8485/ (127.0.0.1 only, zero logging; Ctrl-C stops)
+completions: prefix snapshot 118 tok (68.4 MB host RAM)
+completions: prefill 384 tok in 5.267 s (72.91 tok/s) | cached 0 | decode 1399 tok in 57.115 s (24.49 tok/s) | ctx 1783/32768 | gpu resident 22454.8 MB | engram rows 28528 | engram cache 0 hit / 0 miss | finish stop
+completions: prefix snapshot 606 tok (90.5 MB host RAM)
+completions: prefill 998 tok in 7.874 s (126.74 tok/s) | cached 0 | decode 32 tok in 1.360 s (23.52 tok/s) | ctx 1030/32768 | gpu resident 22454.8 MB | engram rows 45008 | engram cache 0 hit / 0 miss | finish stop
+completions: prefill 66 tok in 0.570 s (115.79 tok/s) | cached 991 | decode 50 tok in 2.115 s (23.64 tok/s) | ctx 1107/32768 | gpu resident 22454.8 MB | engram rows 46864 | engram cache 0 hit / 0 miss | finish stop
+completions: prefill 860 tok in 7.007 s (122.74 tok/s) | cached 1050 | decode 89 tok in 3.841 s (23.17 tok/s) | ctx 1999/32768 | gpu resident 22454.8 MB | engram rows 62048 | engram cache 0 hit / 0 miss | finish stop
+completions: prefill 584 tok in 4.869 s (119.94 tok/s) | cached 1903 | decode 1161 tok in 50.193 s (23.13 tok/s) | ctx 3648/32768 | gpu resident 22454.8 MB | engram rows 89968 | engram cache 0 hit / 0 miss | finish stop
+completions: prefill 1291 tok in 10.727 s (120.35 tok/s) | cached 2480 | decode 359 tok in 15.652 s (22.94 tok/s) | ctx 4130/32768 | gpu resident 22454.8 MB | engram rows 116368 | engram cache 0 hit / 0 miss | finish stop
+completions: prefill 471 tok in 3.947 s (119.34 tok/s) | cached 3764 | decode 132 tok in 5.788 s (22.80 tok/s) | ctx 4367/32768 | gpu resident 22454.8 MB | engram rows 126016 | engram cache 0 hit / 0 miss | finish stop
+completions: prefill 168 tok in 1.446 s (116.21 tok/s) | cached 4228 | decode 163 tok in 7.159 s (22.77 tok/s) | ctx 4559/32768 | gpu resident 22454.8 MB | engram rows 131312 | engram cache 0 hit / 0 miss | finish stop
+completions: prefill 551 tok in 4.425 s (124.52 tok/s) | cached 606 | decode 51 tok in 2.170 s (23.50 tok/s) | ctx 1208/32768 | gpu resident 22454.8 MB | engram rows 140944 | engram cache 0 hit / 0 miss | finish stop
+completions: prefill 1503 tok in 12.324 s (121.95 tok/s) | cached 1150 | decode 633 tok in 27.538 s (22.99 tok/s) | ctx 3286/32768 | gpu resident 22454.8 MB | engram rows 175120 | engram cache 0 hit / 0 miss | finish stop
+completions: prefill 731 tok in 6.061 s (120.61 tok/s) | cached 2646 | decode 26 tok in 1.149 s (22.62 tok/s) | ctx 3403/32768 | gpu resident 22454.8 MB | engram rows 187232 | engram cache 0 hit / 0 miss | finish stop
+completions: prefill 78 tok in 0.681 s (114.46 tok/s) | cached 3370 | decode 139 tok in 6.032 s (23.04 tok/s) | ctx 3587/32768 | gpu resident 22454.8 MB | engram rows 190704 | engram cache 0 hit / 0 miss | finish stop
+completions: prefill 656 tok in 5.263 s (124.65 tok/s) | cached 606 | decode 54 tok in 2.315 s (23.33 tok/s) | ctx 1316/32768 | gpu resident 22454.8 MB | engram rows 202064 | engram cache 0 hit / 0 miss | finish stop
+completions: prefill 1322 tok in 10.856 s (121.77 tok/s) | cached 1255 | decode 506 tok in 22.022 s (22.98 tok/s) | ctx 3083/32768 | gpu resident 22454.8 MB | engram rows 231312 | engram cache 0 hit / 0 miss | finish stop
+completions: prefill 598 tok in 4.971 s (120.30 tok/s) | cached 2570 | decode 26 tok in 1.127 s (23.06 tok/s) | ctx 3194/32768 | gpu resident 22454.8 MB | engram rows 241296 | engram cache 0 hit / 0 miss | finish stop
+completions: prefill 78 tok in 0.680 s (114.71 tok/s) | cached 3161 | decode 44 tok in 1.932 s (22.77 tok/s) | ctx 3283/32768 | gpu resident 22454.8 MB | engram rows 243248 | engram cache 0 hit / 0 miss | finish stop
+completions: prefill 90 tok in 0.787 s (114.29 tok/s) | cached 3232 | decode 138 tok in 6.031 s (22.88 tok/s) | ctx 3460/32768 | gpu resident 22454.8 MB | engram rows 246896 | engram cache 0 hit / 0 miss | finish stop
+serve: SIGTERM received; shutting down
+unload: shutdown (gpu resident now 0.0 MB)
+serve: stopped

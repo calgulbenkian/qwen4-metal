@@ -1,0 +1,82 @@
+{
+  "git_sha": "eefad24",
+  "host_label": "m3-ultra",
+  "host": "m3-ultra",
+  "chip": "Apple M3 Ultra",
+  "model": "Qwen4-35B-A3B-OBLITERATED.i1-Q4_K_M.gguf",
+  "slice": "S7",
+  "runs": [
+    {
+      "cache_mb": 0,
+      "ctx_bucket": "short",
+      "prompt_tokens": 39,
+      "completion_tokens": 64,
+      "prefill_tps": 13.498,
+      "decode_tps": 50.918,
+      "gpu_mb": 22454.8,
+      "engram_rows_read": 1632,
+      "engram_cache_hits": 0,
+      "engram_cache_misses": 0
+    },
+    {
+      "cache_mb": 0,
+      "ctx_bucket": "1k",
+      "prompt_tokens": 1445,
+      "completion_tokens": 64,
+      "prefill_tps": 294.747,
+      "decode_tps": 47.694,
+      "gpu_mb": 22454.8,
+      "engram_rows_read": 25760,
+      "engram_cache_hits": 0,
+      "engram_cache_misses": 0
+    },
+    {
+      "cache_mb": 0,
+      "ctx_bucket": "4k",
+      "prompt_tokens": 5910,
+      "completion_tokens": 64,
+      "prefill_tps": 286.54,
+      "decode_tps": 43.934,
+      "gpu_mb": 22454.8,
+      "engram_rows_read": 121328,
+      "engram_cache_hits": 0,
+      "engram_cache_misses": 0
+    },
+    {
+      "cache_mb": 64,
+      "ctx_bucket": "short",
+      "prompt_tokens": 39,
+      "completion_tokens": 64,
+      "prefill_tps": 12.528,
+      "decode_tps": 51.382,
+      "gpu_mb": 22454.8,
+      "engram_rows_read": 1608,
+      "engram_cache_hits": 24,
+      "engram_cache_misses": 1608
+    },
+    {
+      "cache_mb": 64,
+      "ctx_bucket": "1k",
+      "prompt_tokens": 1445,
+      "completion_tokens": 64,
+      "prefill_tps": 324.069,
+      "decode_tps": 48.678,
+      "gpu_mb": 22454.8,
+      "engram_rows_read": 2600,
+      "engram_cache_hits": 23160,
+      "engram_cache_misses": 2600
+    },
+    {
+      "cache_mb": 64,
+      "ctx_bucket": "4k",
+      "prompt_tokens": 5910,
+      "completion_tokens": 64,
+      "prefill_tps": 313.657,
+      "decode_tps": 45.091,
+      "gpu_mb": 22454.8,
+      "engram_rows_read": 3408,
+      "engram_cache_hits": 117920,
+      "engram_cache_misses": 3408
+    }
+  ]
+}
