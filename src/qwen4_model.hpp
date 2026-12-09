@@ -17,6 +17,18 @@
 //    when T == 1), splitting into micro-batches of max_ubatch tokens; every
 //    micro-batch is one Metal command buffer. Chunked prefill produces the
 //    same logits as token-by-token decode.
+//  * --ple-gguf (specs/SLICE-9-PLE-ROOFLINE.md §3.1): with
+//    EngineOptions::ple_gguf_path set, the Engram table comes from that
+//    standalone GGUF (fail closed when it is missing / malformed, lacks
+//    per_layer_token_embd.weight, its row width differs from the main
+//    model's embedded table, or its rows do not cover every PLE head range);
+//    the snapshot fingerprint covers its shards and the table type.
+//  * MTP GGUFs (§3.2): only the hp.base_layers() base layers are loaded and
+//    run; trailing qwen4exp.nextn_predict_layers blocks are ignored.
+//  * T == 1 decode with no PLE at layer 0 (§3.4.5): layer 0 is committed to
+//    the GPU in its own command buffer while a worker thread preads the
+//    Engram rows; bit-identical to the synchronous path. An Engram failure
+//    after that commit leaves the state invalid (reset_state() required).
 //  * reset_state() clears every recurrent / conv / KV / PLE state.
 //  * save_snapshot() / restore_snapshot() copy the complete sequence state
 //    to / from host RAM (specs/SLICE-7-USABILITY-TOOLS-PREFILL.md §3.2):
@@ -63,6 +75,16 @@ struct EngineOptions {
     // QSA KV cache storage (--kv-cache f32 | f16 | nvfp4). F32 keeps the
     // Slice 3 numerics bit for bit.
     KvCacheType kv_cache = KvCacheType::F32;
+    // Split-precision Engram (--ple-gguf, specs/SLICE-9-PLE-ROOFLINE.md
+    // §3.1): a standalone GGUF (single or split) whose
+    // per_layer_token_embd.weight (and optional per_layer_token_embd.scale)
+    // replaces the main model's table. Streamed with F_NOCACHE + pread like
+    // the embedded table. Empty = use the main model's embedded table.
+    std::string ple_gguf_path;
+    // Overlap the single-token (T == 1) decode's Engram NVMe gather with the
+    // GPU's layer-0 work (§3.4.5). Bit-identical either way; false runs the
+    // synchronous gather (ablation / tests).
+    bool overlap_engram_prefetch = true;
 };
 
 // Host-RAM copy of an engine's complete sequence state (see the contract
@@ -91,7 +113,10 @@ struct EngineSnapshot {
 
 // Which tensor layouts load() found (for diagnostics and tests).
 struct EngineLayout {
+    // n_layer = executed base layers (hp.base_layers()); n_nextn = trailing
+    // MTP layers present in the GGUF but not run by the base forward pass.
     uint32_t n_layer = 0, n_recurrent = 0, n_attention = 0, n_indexer = 0, n_moe = 0, n_dense_ffn = 0;
+    uint32_t n_nextn = 0;
     uint32_t merged_hc = 0, merged_qkv_gate = 0, merged_beta_alpha = 0, merged_attn_qkv = 0, merged_gate_up = 0;
     uint32_t ssm_a_plain = 0;  // layers whose ssm_a tensor has no ".weight" suffix
     std::vector<uint32_t> ple_layers;
@@ -154,6 +179,13 @@ public:
     uint64_t engram_cache_hits() const;
     uint64_t engram_cache_misses() const;
     uint64_t engram_cache_bytes() const;
+    // Engram table format (GGMLType::F32 when unloaded) and whether it came
+    // from EngineOptions::ple_gguf_path (false when unloaded).
+    GGMLType engram_type() const;
+    bool external_ple() const;
+    // T == 1 decode steps that overlapped the Engram gather with layer 0
+    // since load (diagnostics / tests).
+    uint64_t engram_prefetch_overlaps() const;
 
 private:
     struct Impl;

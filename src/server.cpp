@@ -703,6 +703,8 @@ struct Server::Impl {
     std::atomic<bool> s_loaded{false}, s_busy{false}, cancel{false};
     std::atomic<uint64_t> s_gpu{0}, s_rows{0}, s_bytes{0};
     std::atomic<uint64_t> s_cache_hits{0}, s_cache_misses{0}, s_cache_bytes{0};
+    std::atomic<bool> s_ple_external{false};
+    std::atomic<uint32_t> s_engram_type{0};  // GGMLType; meaningful only while s_loaded
     std::atomic<uint32_t> s_n_past{0};
     std::atomic<double> s_prefill_tps{0.0}, s_decode_tps{0.0};
     std::atomic<int64_t> last_activity_ns{0};
@@ -749,6 +751,8 @@ struct Server::Impl {
         s_cache_hits.store(ld ? eng.engram_cache_hits() : 0);
         s_cache_misses.store(ld ? eng.engram_cache_misses() : 0);
         s_cache_bytes.store(ld ? eng.engram_cache_bytes() : 0);
+        s_ple_external.store(ld && eng.external_ple());
+        s_engram_type.store(ld ? static_cast<uint32_t>(eng.engram_type()) : 0);
     }
 
     // gen_mu held. The engine's sequence no longer matches live_ids; with
@@ -795,10 +799,12 @@ struct Server::Impl {
         conv = Conv();
         update_snapshot();
         touch();
-        char buf[256];
-        std::snprintf(buf, sizeof(buf), "load: %s in %.2f s (gpu resident %.1f MB, max_ctx %u, ubatch %u, kv_cache %s)",
+        char buf[320];
+        std::snprintf(buf, sizeof(buf),
+                      "load: %s in %.2f s (gpu resident %.1f MB, max_ctx %u, ubatch %u, engram=%s%s, kv_cache %s)",
                       model_name.c_str(), secs_since(t0), static_cast<double>(eng.allocated_bytes()) / 1048576.0,
-                      eng.max_ctx(), opt.engine.max_ubatch, kv_cache_type_name(opt.engine.kv_cache));
+                      eng.max_ctx(), opt.engine.max_ubatch, ggml_type_name(eng.engram_type()),
+                      eng.external_ple() ? " (external)" : "", kv_cache_type_name(opt.engine.kv_cache));
         log(buf);
         kick_watchdog();
         return true;
@@ -1240,6 +1246,11 @@ struct Server::Impl {
         v.set("engram_cache_hits", s_cache_hits.load());
         v.set("engram_cache_misses", s_cache_misses.load());
         v.set("engram_cache_bytes", s_cache_bytes.load());
+        // Engram table format and source (--ple-gguf); "none" / false unloaded.
+        const bool ld = s_loaded.load();
+        v.set("engram_type", ld ? std::string(ggml_type_name(static_cast<GGMLType>(s_engram_type.load())))
+                                : std::string("none"));
+        v.set("ple_external", ld && s_ple_external.load());
         v.set("n_past", s_n_past.load());
         v.set("max_ctx", opt.engine.max_ctx);
         v.set("kv_cache", kv_cache_type_name(opt.engine.kv_cache));

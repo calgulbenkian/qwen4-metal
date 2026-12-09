@@ -211,6 +211,12 @@ struct Qwen4HParams {
 
     uint32_t full_attention_interval = 0;   // 0 when absent (then recurrent_layers is authoritative)
     std::vector<uint8_t> recurrent;         // per layer: 1 = Gated DeltaNet, 0 = QSA
+    // MTP GGUFs (specs/SLICE-9-PLE-ROOFLINE.md §3.2): the last
+    // nextn_predict_layers blocks (blk.<base_layers()>.. ) are trailing
+    // full-attention multi-token-prediction layers, not part of the base
+    // forward pass. 0 when qwen4exp.nextn_predict_layers is absent.
+    uint32_t nextn_predict_layers = 0;
+    uint32_t base_layers() const { return n_layer - nextn_predict_layers; }
 
     // PLE / Engram
     std::vector<uint32_t> ple_layers;       // ple.layers
@@ -238,7 +244,9 @@ struct Qwen4HParams {
 
 // Loads and validates qwen4exp hparams. Fails closed on a wrong architecture,
 // a missing required key, a zero dimension, hc_count <= 1, inconsistent PLE
-// array lengths, or out-of-range layer ids.
+// array lengths, out-of-range layer ids, nextn_predict_layers >= block_count,
+// or a PLE layer among the trailing MTP layers. full_attention_interval
+// schedules only the base layers; trailing MTP layers are full attention.
 bool load_qwen4_hparams(const GGUFModel& model, Qwen4HParams* hp, std::string* err);
 
 }  // namespace q4m

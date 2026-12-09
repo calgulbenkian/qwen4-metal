@@ -63,6 +63,27 @@ struct MetalImpl {
     std::string poison_msg;
     std::vector<std::unique_ptr<MetalBuffer>> scratch;
     const MetalBuffer* batch_arena = nullptr;  // non-owning view into scratch; cleared by drop_batch()
+    // Command buffers of the active batch already committed by
+    // commit_and_continue_batch (in commit order). end_batch_and_wait /
+    // abort_batch wait for every one before the batch scratch is released.
+    std::vector<id<MTLCommandBuffer>> pending;
+
+    // Waits for every committed prefix command buffer; returns the first
+    // failure (status / GPU error) in commit order.
+    bool wait_pending(std::string* err) {
+        bool ok = true;
+        for (id<MTLCommandBuffer> pcb : pending) {
+            [pcb waitUntilCompleted];
+            std::string e;
+            if (!metal_command_status_ok(static_cast<int64_t>(pcb.status), pcb.error ? ns_err(pcb.error) : std::string(),
+                                         &e) &&
+                ok) {
+                ok = false;
+                set_err(err, e);
+            }
+        }
+        return ok;
+    }
 
     bool charge(uint64_t n, std::string* err) {
         std::lock_guard<std::mutex> lk(mu);
@@ -92,6 +113,7 @@ struct MetalImpl {
         poisoned = false;
         poison_msg.clear();
         batch_arena = nullptr;
+        pending.clear();
         scratch.clear();
     }
 };
@@ -298,6 +320,8 @@ bool MetalContext::init(std::string* err, uint64_t max_gpu_bytes, uint64_t min_f
         all_names.insert(all_names.end(), metal_perf_kernel_names().begin(), metal_perf_kernel_names().end());
         // Slice 8 compact KV cache kernels (their own list; the three above stay pinned).
         all_names.insert(all_names.end(), metal_kv_kernel_names().begin(), metal_kv_kernel_names().end());
+        // Slice 9 roofline matmul kernels (their own list; the four above stay pinned).
+        all_names.insert(all_names.end(), metal_opt_kernel_names().begin(), metal_opt_kernel_names().end());
         for (const std::string& name : all_names) {
             NSString* nsname = [NSString stringWithUTF8String:name.c_str()];
             id<MTLFunction> fn = [impl->library newFunctionWithName:nsname];
@@ -314,6 +338,13 @@ bool MetalContext::init(std::string* err, uint64_t max_gpu_bytes, uint64_t min_f
             if (pso.threadExecutionWidth != kMetalSimdWidth) {
                 set_err(err, "metal: kernel '" + name + "' has SIMD width " + u64s(pso.threadExecutionWidth) +
                                  " (kernels require 32)");
+                return false;
+            }
+            // mul_mv_s8_* launch 256 threads (8 SIMD-groups) per threadgroup.
+            if (name.rfind("mul_mv_s8_", 0) == 0 &&
+                pso.maxTotalThreadsPerThreadgroup < kMetalS8SimdGroups * kMetalSimdWidth) {
+                set_err(err, "metal: kernel '" + name + "' supports only " + u64s(pso.maxTotalThreadsPerThreadgroup) +
+                                 " threads per threadgroup (needs 256)");
                 return false;
             }
             impl->pipelines.emplace(name, pso);
@@ -639,18 +670,8 @@ bool MetalContext::begin_batch(std::string* err) {
         return false;
     }
     @autoreleasepool {
-        MTLCommandBufferDescriptor* desc = [MTLCommandBufferDescriptor new];
-        desc.retainedReferences = YES;
-        desc.errorOptions = MTLCommandBufferErrorOptionEncoderExecutionStatus;
-        impl_->cb = [impl_->queue commandBufferWithDescriptor:desc];
-        if (!impl_->cb) {
-            set_err(err, "metal: commandBufferWithDescriptor failed");
-            return false;
-        }
-        impl_->enc = [impl_->cb computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
-        if (!impl_->enc) {
+        if (!open_command_buffer(err)) {
             impl_->drop_batch();
-            set_err(err, "metal: computeCommandEncoder failed");
             return false;
         }
     }
@@ -660,6 +681,51 @@ bool MetalContext::begin_batch(std::string* err) {
     arena_cursor_ = 0;  // the previous batch has completed or was never committed
     return true;
 }
+
+bool MetalContext::open_command_buffer(std::string* err) {
+    MTLCommandBufferDescriptor* desc = [MTLCommandBufferDescriptor new];
+    desc.retainedReferences = YES;
+    desc.errorOptions = MTLCommandBufferErrorOptionEncoderExecutionStatus;
+    impl_->cb = [impl_->queue commandBufferWithDescriptor:desc];
+    impl_->enc = nil;
+    if (!impl_->cb) {
+        set_err(err, "metal: commandBufferWithDescriptor failed");
+        return false;
+    }
+    impl_->enc = [impl_->cb computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
+    if (!impl_->enc) {
+        set_err(err, "metal: computeCommandEncoder failed");
+        return false;
+    }
+    return true;
+}
+
+bool MetalContext::commit_and_continue_batch(std::string* err) {
+    if (!impl_ || !impl_->in_batch) {
+        set_err(err, "metal: commit_and_continue_batch without an active batch");
+        return false;
+    }
+    if (impl_->poisoned) {
+        // Nothing of a poisoned batch reaches the GPU.
+        set_err(err, impl_->poison_msg);
+        return false;
+    }
+    @autoreleasepool {
+        [impl_->enc endEncoding];
+        id<MTLCommandBuffer> cb = impl_->cb;
+        [cb commit];  // same serial queue: runs before every later command buffer
+        impl_->pending.push_back(cb);
+        std::string e;
+        if (!open_command_buffer(&e)) {
+            poison_batch(e);  // the committed prefix is still waited on by end / abort
+            set_err(err, e);
+            return false;
+        }
+    }
+    return true;
+}
+
+uint64_t MetalContext::batch_commits() const { return impl_ ? impl_->pending.size() : 0; }
 
 bool MetalContext::in_batch() const { return impl_ && impl_->in_batch; }
 
@@ -732,6 +798,9 @@ void MetalContext::abort_batch() {
     if (!impl_ || !impl_->in_batch) return;
     @autoreleasepool {
         if (impl_->enc) [impl_->enc endEncoding];
+        // Command buffers already committed by commit_and_continue_batch may
+        // still read the batch scratch: wait for them before releasing it.
+        impl_->wait_pending(nullptr);
         impl_->drop_batch();
     }
 }
@@ -743,17 +812,26 @@ bool MetalContext::end_batch_and_wait(std::string* err) {
     }
     bool ok = true;
     @autoreleasepool {
-        [impl_->enc endEncoding];
+        if (impl_->enc) [impl_->enc endEncoding];
         if (impl_->poisoned) {
-            // Nothing from a poisoned batch reaches the GPU.
+            // Nothing more from a poisoned batch reaches the GPU (an already
+            // committed prefix is still waited on before scratch is freed).
+            impl_->wait_pending(nullptr);
             set_err(err, impl_->poison_msg);
             ok = false;
         } else {
             id<MTLCommandBuffer> cb = impl_->cb;
             [cb commit];
             [cb waitUntilCompleted];
-            ok = metal_command_status_ok(static_cast<int64_t>(cb.status), cb.error ? ns_err(cb.error) : std::string(),
-                                         err);
+            // Every committed command buffer of the batch must have completed.
+            ok = impl_->wait_pending(err);
+            std::string e;
+            if (!metal_command_status_ok(static_cast<int64_t>(cb.status), cb.error ? ns_err(cb.error) : std::string(),
+                                         &e) &&
+                ok) {
+                ok = false;
+                set_err(err, e);
+            }
         }
         impl_->drop_batch();
     }

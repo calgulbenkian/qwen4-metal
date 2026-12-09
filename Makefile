@@ -16,6 +16,7 @@ TEST_SLICE4 := $(BUILD_DIR)/test_slice4
 TEST_SLICE5 := $(BUILD_DIR)/test_slice5
 TEST_SLICE7 := $(BUILD_DIR)/test_slice7
 TEST_SLICE8 := $(BUILD_DIR)/test_slice8
+TEST_SLICE9 := $(BUILD_DIR)/test_slice9
 
 # Plain C++ objects (no Objective-C, no framework references) and the
 # Objective-C++ Metal runtime objects, kept apart so C++-only tests never need
@@ -85,6 +86,11 @@ $(TEST_SLICE7): tests/test_slice7.mm tests/test_slice3.mm $(ALL_OBJS) $(SERVER_O
 $(TEST_SLICE8): tests/test_slice8.mm tests/test_slice3.mm $(ALL_OBJS) $(SERVER_OBJS) | $(BUILD_DIR)
 	$(CXX) $(OBJCXXFLAGS) $(DEPFLAGS) -MF $(BUILD_DIR)/test_slice8.d $< $(ALL_OBJS) $(SERVER_OBJS) $(LDFLAGS) -o $@
 
+# Slice 9 (--ple-gguf, --ppl, MTP nextn_predict_layers, roofline kernels):
+# reuses the Slice 3 synthetic-model fixtures the same way.
+$(TEST_SLICE9): tests/test_slice9.mm tests/test_slice3.mm $(ALL_OBJS) $(SERVER_OBJS) | $(BUILD_DIR)
+	$(CXX) $(OBJCXXFLAGS) $(DEPFLAGS) -MF $(BUILD_DIR)/test_slice9.d $< $(ALL_OBJS) $(SERVER_OBJS) $(LDFLAGS) -o $@
+
 # Static guard for the zero-RAM Engram invariant: the GGUF parser, the Engram
 # gatherer and the Metal runtime / ops (GPU weight uploads) must not reference
 # mmap; the gatherer must use pread + fcntl (F_NOCACHE) and the Metal weight
@@ -107,7 +113,8 @@ check-headers:
 test-agent:
 	python3 -m unittest -v tests/test_q4m_agent.py
 
-test: $(TEST_SMOKE) $(TEST_SLICE1) $(TEST_SLICE2) $(TEST_SLICE3) $(TEST_SLICE4) $(TEST_SLICE5) $(TEST_SLICE7) $(TEST_SLICE8) $(BIN) \
+test: $(TEST_SMOKE) $(TEST_SLICE1) $(TEST_SLICE2) $(TEST_SLICE3) $(TEST_SLICE4) $(TEST_SLICE5) $(TEST_SLICE7) $(TEST_SLICE8) \
+		$(TEST_SLICE9) $(BIN) \
 		check-no-mmap check-headers test-agent
 	./$(TEST_SMOKE)
 	./$(TEST_SLICE1) ./$(BIN)
@@ -117,6 +124,7 @@ test: $(TEST_SMOKE) $(TEST_SLICE1) $(TEST_SLICE2) $(TEST_SLICE3) $(TEST_SLICE4) 
 	./$(TEST_SLICE5) ./$(BIN)
 	./$(TEST_SLICE7) ./$(BIN)
 	./$(TEST_SLICE8) ./$(BIN)
+	./$(TEST_SLICE9) ./$(BIN)
 
 clean:
 	rm -rf $(BUILD_DIR)

@@ -20,7 +20,7 @@ Hard-coding this exact graph in C++20 + fused Metal shaders gives us:
 
 ### What runs today
 
-`qwen4-metal` currently runs **text-only, single-token decode** (one token per step after a batched prefill). The Vision tower and the MTP (multi-token prediction) head are not part of the standard `i1-Q4_K_M` / `i1-IQ4_XS` GGUFs and are **not wired** into the engine yet. The O(1) flat-memory property applies to the 30 Gated DeltaNet layers only; the 10 QSA layers keep a KV + indexer cache that scales linearly with context length.
+`qwen4-metal` currently runs **text-only, single-token decode** (one token per step after a batched prefill). The Vision tower is not wired into the engine. MTP GGUFs (`qwen4exp.nextn_predict_layers`, e.g. a 41-block file with one trailing full-attention `blk.40.*` layer) load and run their base layers; the MTP head itself is not executed yet (drafting is a later slice). The O(1) flat-memory property applies to the 30 Gated DeltaNet layers only; the 10 QSA layers keep a KV + indexer cache that scales linearly with context length.
 
 ## Host targets & recommended quants
 
@@ -34,11 +34,17 @@ Built-in `--profile` guardrails: `macbook` and `studio` default to `max_ctx = 32
 
 `--kv-cache f32|f16|nvfp4` (default `f32`, numerically identical to earlier slices) selects the QSA KV cache storage: `f16` stores IEEE half K/V rows, `nvfp4` stores FP4 E2M1 nibbles with one FP16 scale per 16 elements (both keep FP16 pooled indexer keys and run fused Metal pack / attention kernels). The Block-4 indexer keeps only a 4-slot raw-key tail (2 KiB per layer) instead of a full-context raw-key cache. Measured for the 10 QSA layers (`tests/test_slice8.mm`): 1320 MiB (`f32`), 660 MiB (`f16`), 220 MiB (`nvfp4`) at 32K, and 880 MiB (`nvfp4`) at 128K. `GET /health` reports the active `kv_cache`.
 
+`--ple-gguf PATH` streams the Engram table (`per_layer_token_embd.weight`, plus an optional `per_layer_token_embd.scale`) from a standalone single or split GGUF instead of the model's own, still through `F_NOCACHE` + `pread()` at 0 MB RAM: a compact `IQ4_XS` / `Q4_K_M` core can run with a higher-precision `Q8_0` table. Loading fails closed when the file is missing or malformed, lacks the tensor, has a different row width than the model's embedded table, or does not cover every PLE head's rows; snapshots never cross tables. The load banner and `GET /health` (`engram_type`, `ple_external`) report the table in use.
+
+`--ppl FILE` prints one deterministic perplexity line (`ppl: tokens=… scored=… nll=… ppl=… prefill_tok_s=… kv=… engram=… elapsed_s=…`, never the text): exact FP64 log-sum-exp cross-entropy over the tokenized file in windows of `--ppl-ctx` tokens (default `min(max_ctx, 2048)`), non-overlapping or sliding by `--ppl-stride` (only new targets scored), optionally capped by `--ppl-max-tokens`. Use it for `--ple-gguf` / `--kv-cache` / quantization ablations.
+
+Matmul kernels are chosen from `(type, in_dim, T == 1)` only (never `out_dim` or the prefill length), so merged / separate tensors and every prefill chunking agree bit for bit: a full-SIMD GEMV for `in_dim == 256` float weights (`hc_*_up`), an 8-SIMD-group split-K GEMV for `in_dim >= 8192` (`hc_*_down_inject`), and a hierarchical-FP32 `simdgroup_float8x8` tiled GEMM for prefill at `in_dim >= 512` (8 formats). Single-token decode overlaps the layer-1 Engram NVMe reads with layer 0 on the GPU (bit-identical to the synchronous path).
+
 ## Private server (`--serve`, 127.0.0.1 only)
 
 - `GET /` Private Chat UI (zero external URLs): persistent "Context limit reached" banner after an automatic history reset, amber context meter + hint at 80% full, one-click **Continue** (after a `length` cutoff, thinking off) and **Handoff** (a ≤20-line Handoff Spec with an **Apply to System & Reset** button that loads it as the system prompt on a clean context).
 - `GET /v1/models`, `POST /v1/chat/completions` (OpenAI-compatible): `tools` / `tool_choice`, `role: "tool"` messages and assistant `tool_calls` (Qwen's official tool template; replies parsed into `message.tool_calls` / streamed `delta.tool_calls` with `finish_reason: "tool_calls"`), plus exact-prefix reuse — an append-only follow-up continues the live KV / GDN state, and a leading system (+ tools) block of 64–4096 tokens is snapshotted to host RAM and restored for later requests (`usage.prompt_tokens_details.cached_tokens`).
-- `GET /health` also reports `engram_cache_hits` / `engram_cache_misses` / `engram_cache_bytes`.
+- `GET /health` also reports `engram_cache_hits` / `engram_cache_misses` / `engram_cache_bytes`, `engram_type` and `ple_external` (`"none"` / `false` while unloaded).
 
 ## Local autonomous harness (`tools/q4m_agent.py`)
 

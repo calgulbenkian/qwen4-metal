@@ -44,6 +44,13 @@ const std::vector<std::string>& metal_perf_kernel_names();
 // kernel_qsa_attn_f16, kernel_qsa_attn_nvfp4). A separate list so the three
 // lists above keep their pinned contents and counts; init loads all four.
 const std::vector<std::string>& metal_kv_kernel_names();
+// Slice 9 (specs/SLICE-9-PLE-ROOFLINE.md §3.4): bandwidth-roofline matmul
+// kernels -- mul_mv_k256_{f32,f16,bf16} (full-SIMD narrow-K GEMV),
+// mul_mm_k256_{f32,f16,bf16} (its bit-identical T > 1 twin),
+// mul_mv_s8_<11 types> (split-8 wide-K GEMV) and mul_mm_sg_<8 types>
+// (simdgroup_float8x8 tiled prefill GEMM). Its own list so the four lists
+// above keep their pinned contents and counts; init loads all five.
+const std::vector<std::string>& metal_opt_kernel_names();
 
 // Kernel-name suffix for a weight format ("f32", "q4_k", ...), or nullptr if
 // the Metal matmul / dequant kernels do not support that format.
@@ -97,6 +104,38 @@ inline uint32_t metal_mat_split(uint32_t in_dim) {
     return units >= 8 * kMetalSimdWidth ? 4u : (units >= 4 * kMetalSimdWidth ? 2u : 1u);
 }
 static_assert(sizeof(MetalMulMatParams) == 48);
+
+// ---------------------------------------------------------------------------
+// Slice 9 matmul dispatch policy (specs/SLICE-9-PLE-ROOFLINE.md §2, §3.4).
+// metal_mat_kernel() is a pure function of (type, in_dim, T == 1): never of
+// out_dim and never of T's magnitude when T > 1, so a merged matrix and its
+// separate halves, and every chunking of a prefill, run the same kernel and
+// agree bit for bit.
+//  * MvK256 / MmK256: float formats with in_dim == 256 (T == 1 / T > 1). The
+//    two share one per-lane arithmetic, so a token's prefill output equals
+//    its decode output bit for bit (tests/test_slice8.mm ring parity).
+//  * MvS8: T == 1, in_dim >= kMetalS8MinK, every format.
+//  * MmSg: T > 1, in_dim >= kMetalSgMinK and in_dim % 32 == 0, for the 8
+//    formats metal_mm_sg_supported() lists.
+//  * Mv / Mm: the Slice 5 kernels otherwise (unchanged).
+// ---------------------------------------------------------------------------
+enum class MetalMatKernel : uint32_t { Mv = 0, Mm = 1, MvK256 = 2, MmK256 = 3, MvS8 = 4, MmSg = 5 };
+inline constexpr uint32_t kMetalK256Dim = 256;     // narrow-K in_dim (32 lanes x 8 elements)
+inline constexpr uint32_t kMetalK256Rows = 4;      // rows per SIMD-group (16 rows per threadgroup)
+inline constexpr uint32_t kMetalK256TokTile = 8;   // tokens per mul_mm_k256 threadgroup
+inline constexpr uint32_t kMetalS8MinK = 8192;     // split-8 threshold (T == 1)
+inline constexpr uint32_t kMetalS8SimdGroups = 8;  // 256 threads per mul_mv_s8 threadgroup
+inline constexpr uint32_t kMetalS8Rows = 2;        // rows per mul_mv_s8 threadgroup
+// simdgroup_float8x8 GEMM threshold (T > 1). The tile kernel accepts any
+// in_dim % 32 == 0; below 512 the Slice 5 GEMM stays, so the small QSA / GDN
+// layers whose existing tests pin prefill == token-by-token bits (F32
+// in_dim 128) or <= 1e-6 (in_dim 256) keep their Slice 5 kernels.
+inline constexpr uint32_t kMetalSgMinK = 512;
+inline constexpr uint32_t kMetalSgBm = 32;  // output rows per threadgroup
+inline constexpr uint32_t kMetalSgBn = 32;  // tokens per threadgroup
+inline constexpr uint32_t kMetalSgBk = 32;  // K step
+bool metal_mm_sg_supported(GGMLType type);
+MetalMatKernel metal_mat_kernel(GGMLType type, uint32_t in_dim, bool single_token);
 
 struct MetalRmsParams {
     uint32_t n;       // row width
