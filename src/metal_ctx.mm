@@ -62,6 +62,7 @@ struct MetalImpl {
     bool poisoned = false;
     std::string poison_msg;
     std::vector<std::unique_ptr<MetalBuffer>> scratch;
+    const MetalBuffer* batch_arena = nullptr;  // non-owning view into scratch; cleared by drop_batch()
 
     bool charge(uint64_t n, std::string* err) {
         std::lock_guard<std::mutex> lk(mu);
@@ -90,6 +91,7 @@ struct MetalImpl {
         in_batch = false;
         poisoned = false;
         poison_msg.clear();
+        batch_arena = nullptr;
         scratch.clear();
     }
 };
@@ -479,6 +481,34 @@ void MetalContext::arena_rewind(uint64_t mark) {
 }
 
 uint64_t MetalContext::arena_fallbacks() const { return arena_fallbacks_; }
+uint64_t MetalContext::batch_arena_uses() const { return batch_arena_uses_; }
+
+bool MetalContext::use_batch_arena(uint64_t bytes, std::string* err) {
+    if (!impl_ || !impl_->in_batch) {
+        set_err(err, "metal: use_batch_arena requires an active batch");
+        return false;
+    }
+    if (impl_->batch_arena != nullptr || arena_cursor_ != 0) {
+        set_err(err, "metal: use_batch_arena must be called before any arena allocations in the batch");
+        return false;
+    }
+    if (bytes == 0) {
+        set_err(err, "metal: use_batch_arena: zero bytes");
+        return false;
+    }
+    uint64_t rounded = 0;
+    if (!checked_add_u64(bytes, kArenaAlign - 1, &rounded)) {
+        set_err(err, "metal: use_batch_arena: size overflow");
+        return false;
+    }
+    rounded -= rounded % kArenaAlign;
+    const MetalBuffer* buf = nullptr;
+    if (!alloc_scratch(rounded, &buf, err, false)) return false;
+    impl_->batch_arena = buf;
+    arena_cursor_ = 0;
+    ++batch_arena_uses_;
+    return true;
+}
 
 bool MetalContext::alloc_arena_scratch(uint64_t bytes, MetalBinding* out, std::string* err) {
     if (!out) {
@@ -494,11 +524,12 @@ bool MetalContext::alloc_arena_scratch(uint64_t bytes, MetalBinding* out, std::s
         set_err(err, "metal: zero-byte allocation");
         return false;
     }
-    if (arena_.valid()) {
-        const uint64_t cap = arena_.bytes();
+    const MetalBuffer* active = impl_->batch_arena ? impl_->batch_arena : (arena_.valid() ? &arena_ : nullptr);
+    if (active && active->valid()) {
+        const uint64_t cap = active->bytes();
         const uint64_t start = (arena_cursor_ + kArenaAlign - 1) / kArenaAlign * kArenaAlign;  // cursor <= cap
         if (start <= cap && bytes <= cap - start) {
-            *out = MetalBinding(arena_, start, bytes);
+            *out = MetalBinding(*active, start, bytes);
             arena_cursor_ = start + bytes;
             return true;
         }

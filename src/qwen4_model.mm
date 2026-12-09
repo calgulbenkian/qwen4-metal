@@ -18,17 +18,32 @@ namespace {
 constexpr uint64_t kF = sizeof(float);
 constexpr uint32_t kIndexerDefaultRatio = 4;  // ARCHITECTURE.md §2.1 indexer_kpool
 // Micro-batch size the persistent scratch arena is sized for: decode (T = 1)
-// and small prefill chunks run entirely inside it; larger chunks overflow
-// into per-batch scratch (specs/SLICE-5-PERF-PROFILES.md §2).
+// and small prefill chunks run inside it; larger prefill chunks acquire one
+// batch-scoped arena for arena_bytes(T) so layers still recycle temporaries
+// instead of accumulating per-layer fallback buffers across all 40 layers.
 constexpr uint32_t kArenaMaxTokens = 16;
 
-// Sum of arena sub-allocations, each rounded up to the arena alignment.
+// Sum of arena sub-allocations, each rounded up to the arena alignment
+// (overflow-checked).
 struct ArenaSize {
     uint64_t T = 1;
     uint64_t total = 0;
+    bool overflow = false;
     void f32(uint64_t elems_per_tok) {
+        if (overflow) return;
         const uint64_t a = MetalContext::kArenaAlign;
-        total += (elems_per_tok * T * kF + a - 1) / a * a;
+        uint64_t elems = 0, bytes = 0, rounded = 0, next = 0;
+        if (!checked_mul_u64(elems_per_tok, T, &elems) || !checked_mul_u64(elems, kF, &bytes) ||
+            !checked_add_u64(bytes, a - 1, &rounded)) {
+            overflow = true;
+            return;
+        }
+        rounded -= rounded % a;
+        if (!checked_add_u64(total, rounded, &next)) {
+            overflow = true;
+            return;
+        }
+        total = next;
     }
 };
 
@@ -544,8 +559,13 @@ struct Qwen4Engine::Impl {
         }
         // Persistent decode working set: last-token logits + scratch arena.
         arena_tokens = std::min(opt.max_ubatch, kArenaMaxTokens);
+        const uint64_t init_arena = arena_bytes(arena_tokens);
+        if (init_arena == 0) {
+            set_err(err, "load: scratch arena size overflow");
+            return false;
+        }
         if (!ctx.alloc(static_cast<uint64_t>(n_vocab) * kF, &lbuf, err) ||
-            !ctx.reserve_scratch_arena(arena_bytes(arena_tokens), err)) {
+            !ctx.reserve_scratch_arena(init_arena, err)) {
             return false;
         }
         is_loaded = true;
@@ -637,9 +657,12 @@ struct Qwen4Engine::Impl {
                 a.f32(L.n_ff_dense);
                 a.f32(L.n_ff_dense);
             }
+            if (a.overflow) return 0;
             peak = std::max(peak, a.total);
         }
-        return trunk.total + peak;
+        uint64_t sum = 0;
+        if (trunk.overflow || fin.overflow || !checked_add_u64(trunk.total, peak, &sum)) return 0;
+        return sum;
     }
 
     void release() {
@@ -711,6 +734,17 @@ struct Qwen4Engine::Impl {
             for (size_t s = 0; s < ple_emb.size(); ++s) {
                 if (!ctx.alloc_scratch(ple_emb[s].size() * kF, &emb[s], err, false)) return false;
                 std::memcpy(emb[s]->data(), ple_emb[s].data(), ple_emb[s].size() * kF);
+            }
+            // Large prefill chunks (T > persistent arena) get one batch-scoped
+            // arena so arena_rewind recycles per-layer temporaries across all
+            // layers instead of accumulating 40 layers of fallback buffers.
+            if (T > arena_tokens) {
+                const uint64_t need = arena_bytes(T);
+                if (need == 0) {
+                    set_err(err, "engine: prefill scratch arena size overflow");
+                    return false;
+                }
+                if (need > ctx.scratch_arena_bytes() && !ctx.use_batch_arena(need, err)) return false;
             }
             // Trunk buffers live for the whole batch (allocated before the
             // layer mark, never rewound); every op temporary of a layer is

@@ -94,15 +94,16 @@ struct MetalBinding {
         const uint64_t rem = buf->bytes() - offset;
         return (length != 0 && length < rem) ? length : rem;
     }
-    // The view `off` bytes further in, keeping the length cap (a view past
-    // the cap is empty: avail() == 0).
+    // The view `off` bytes further in, keeping the length cap (a view at or
+    // past avail() is empty: avail() == 0; overflow-safe for any off).
     MetalBinding at(uint64_t off) const {
         MetalBinding b = *this;
-        if (length != 0 && off >= length) {
+        const uint64_t av = avail();
+        if (off >= av) {
             b.offset = buf && buf->valid() ? buf->bytes() : offset;
             b.length = 0;
         } else {
-            b.offset = offset + off;
+            b.offset = offset + off;  // off < av <= buf->bytes() - offset
             if (length != 0) b.length = length - off;
         }
         return b;
@@ -179,6 +180,16 @@ public:
     bool alloc_arena_scratch(uint64_t bytes, MetalBinding* out, std::string* err);
     // Requests served by the fallback since init (diagnostics / tests).
     uint64_t arena_fallbacks() const;
+    // Batch-scoped arena override for large prefill chunks (T > persistent
+    // arena): allocates one 256-byte-aligned non-zeroed batch buffer (charged
+    // against max_gpu_bytes and released when the batch ends) and directs
+    // alloc_arena_scratch / arena_mark / arena_rewind into it for this batch,
+    // so per-layer temporaries are recycled instead of accumulating across all
+    // layers. Must be called inside an active batch before any arena
+    // allocations in that batch.
+    bool use_batch_arena(uint64_t bytes, std::string* err);
+    // Number of batches that activated a batch-scoped arena (diagnostics / tests).
+    uint64_t batch_arena_uses() const;
 
     // Uploads one GGUF tensor's exact bytes (nbytes at abs_offset of its
     // shard) through pread. Refuses kEngramTensorName and any tensor whose
@@ -224,6 +235,7 @@ private:
     MetalBuffer arena_;            // declared after impl_: released first
     uint64_t arena_cursor_ = 0;
     uint64_t arena_fallbacks_ = 0;
+    uint64_t batch_arena_uses_ = 0;
 };
 
 }  // namespace q4m
