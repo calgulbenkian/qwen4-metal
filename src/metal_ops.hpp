@@ -17,6 +17,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 #include "engram.hpp"
 #include "gguf.hpp"
@@ -246,6 +247,25 @@ bool gdn_forward(MetalContext& ctx, const GdnDims& d, const GdnWeights& w, Metal
 // ---------------------------------------------------------------------------
 // Qwen Sparse Attention + Block-4 indexer (ARCHITECTURE.md §2.5).
 // ---------------------------------------------------------------------------
+
+// QSA KV cache storage (specs/SLICE-8-KV-NVFP4-RING.md §3.1). F32 is the
+// Slice 3 layout (bit-identical numerics); F16 stores IEEE half K / V rows
+// and FP16 pooled indexer keys; NVFP4 stores FP4 E2M1 nibbles with one FP16
+// scale per 16-element group (head_dim % 16 == 0) and FP16 pooled keys.
+enum class KvCacheType : uint8_t { F32 = 0, F16 = 1, NVFP4 = 2 };
+// "f32", "f16", "nvfp4" ("invalid" for any other value).
+const char* kv_cache_type_name(KvCacheType t);
+// Exact lowercase "f32" | "f16" | "nvfp4"; anything else returns false and
+// leaves *out untouched.
+bool parse_kv_cache_type(std::string_view s, KvCacheType* out);
+// Bytes of one cached head: F32 head_dim * 4, F16 head_dim * 2, NVFP4
+// (head_dim / 16) * 8 nibble bytes + the FP16 group scales padded to a
+// 4-byte multiple (160 for head_dim 256). 0 for an invalid type, head_dim 0,
+// or NVFP4 with head_dim % 16 != 0.
+uint64_t qsa_kv_head_bytes(KvCacheType t, uint32_t head_dim);
+// n_kv * qsa_kv_head_bytes (64-bit; 0 when invalid). Always a multiple of 4.
+uint64_t qsa_kv_row_bytes(KvCacheType t, uint32_t n_kv, uint32_t head_dim);
+
 struct QsaDims {
     uint32_t n_embd = 0, n_head = 0, n_kv = 0, head_dim = 0;
     uint32_t rope_dim = 0;      // rotated dims (NeoX half split), <= head_dim, even
@@ -254,6 +274,7 @@ struct QsaDims {
     uint32_t max_ctx = 0;
     // Indexer (active when top_k > 0).
     uint32_t idx_n_head = 0, idx_dim = 0, idx_rope_dim = 0, ratio = 0, top_k = 0;
+    KvCacheType kv_type = KvCacheType::F32;  // K / V (and pooled indexer key) storage
     bool indexer() const { return top_k > 0; }
     uint32_t budget() const { return ratio ? top_k / ratio : 0; }  // blocks kept per query
     bool valid(std::string* err) const;
@@ -270,9 +291,11 @@ struct QsaWeights {
     MatW idx_q, idx_k;     // [n_embd, idx_n_head * idx_dim], [n_embd, idx_dim]
     MetalBinding idx_q_norm, idx_k_norm;  // FP32 [idx_dim]
 };
-// KV cache [max_ctx, n_kv, head_dim] (post-norm, post-RoPE K; raw V), indexer
-// raw key cache [max_ctx, idx_dim], pooled block keys [max_ctx / ratio,
-// idx_dim] and the RoPE inverse-frequency tables.
+// KV cache [max_ctx, n_kv, head_bytes] (post-norm, post-RoPE K; raw V) in the
+// dims' kv_type, the indexer raw-key tail ring [ratio, idx_dim] (FP32 raw
+// keys of the incomplete block: slots [0, n_past % ratio) are live), pooled
+// block keys [max(1, max_ctx / ratio), idx_dim] (FP32 for F32, FP16
+// otherwise) and the RoPE inverse-frequency tables.
 class QsaCache {
 public:
     bool init(MetalContext& ctx, const QsaDims& d, std::string* err);
@@ -281,13 +304,13 @@ public:
     bool ready_for(const QsaDims& d) const;
     const MetalBuffer& k() const { return k_; }
     const MetalBuffer& v() const { return v_; }
-    const MetalBuffer& idx_raw() const { return idx_raw_; }
+    const MetalBuffer& idx_tail() const { return idx_tail_; }
     const MetalBuffer& idx_pool() const { return idx_pool_; }
     const MetalBuffer& freq() const { return freq_; }
     const MetalBuffer& idx_freq() const { return idx_freq_; }
 
 private:
-    MetalBuffer k_, v_, idx_raw_, idx_pool_, freq_, idx_freq_;
+    MetalBuffer k_, v_, idx_tail_, idx_pool_, freq_, idx_freq_;
     QsaDims dims_{};
 };
 // x / out: [n_embd, T] for positions pos0 .. pos0 + T - 1 (pos0 = tokens
@@ -295,5 +318,29 @@ private:
 // block-selection mask [T, nb] with nb = (pos0 + T) / ratio (indexer only).
 bool qsa_forward(MetalContext& ctx, const QsaDims& d, const QsaWeights& w, MetalBinding x, uint32_t T, uint32_t pos0,
                  QsaCache* cache, MetalBinding out, std::string* err, MetalBinding out_mask = MetalBinding());
+
+// Writes T FP32 rows (token t at src[t * src_stride + src_off ..], n_kv heads
+// of head_dim floats) into KV cache rows pos0 .. pos0 + T - 1 of `dst` in
+// format t (row stride qsa_kv_row_bytes): F32 copies, F16 rounds to nearest
+// even half, NVFP4 packs (head_dim % 16 == 0). Also packs FP16 pooled keys
+// (F16 with n_kv = 1, head_dim = idx_dim).
+bool kv_pack(MetalContext& ctx, KvCacheType t, MetalBinding src, uint32_t src_stride, uint32_t src_off, uint32_t n_kv,
+             uint32_t head_dim, uint32_t T, MetalBinding dst, uint32_t pos0, std::string* err);
+
+// QSA attention (the dispatch qsa_forward ends with) over cached K / V in
+// format kv_type: for query t (position pos0 + t) of q [T, n_head, head_dim]
+// out[t, h] = softmax-weighted V over the visited cells c <= pos0 + t,
+// times sigmoid(gate[t * gate_stride + h * gate_head_stride + gate_off ..]).
+// With use_mask, a cell in a complete block (c < ((pos + 1) / ratio) * ratio)
+// is visited only when mask[t * nb + c / ratio] != 0.
+struct QsaAttnJob {
+    KvCacheType kv_type = KvCacheType::F32;
+    uint32_t n_head = 0, n_kv = 0, head_dim = 0, n_tok = 0, pos0 = 0;
+    uint32_t ratio = 1, nb = 1;
+    bool use_mask = false;
+    uint32_t gate_stride = 0, gate_head_stride = 0, gate_off = 0;
+};
+bool qsa_attend(MetalContext& ctx, const QsaAttnJob& j, MetalBinding q, MetalBinding k, MetalBinding v,
+                MetalBinding mask, MetalBinding gate, MetalBinding out, std::string* err);
 
 }  // namespace q4m::mtl

@@ -39,6 +39,11 @@ const std::string& metal_shader_source();
 const std::vector<std::string>& metal_kernel_names();
 const std::vector<std::string>& metal_forward_kernel_names();
 const std::vector<std::string>& metal_perf_kernel_names();
+// Slice 8 (specs/SLICE-8-KV-NVFP4-RING.md §3.3): compact QSA KV cache
+// kernels (kernel_kv_pack_f16, kernel_kv_pack_nvfp4, kernel_index_score_f16,
+// kernel_qsa_attn_f16, kernel_qsa_attn_nvfp4). A separate list so the three
+// lists above keep their pinned contents and counts; init loads all four.
+const std::vector<std::string>& metal_kv_kernel_names();
 
 // Kernel-name suffix for a weight format ("f32", "q4_k", ...), or nullptr if
 // the Metal matmul / dequant kernels do not support that format.
@@ -274,6 +279,24 @@ struct MetalAttnParams {
     float scale;
 };
 static_assert(sizeof(MetalAttnParams) == 48);
+
+// Slice 8 KV packing (kernel_kv_pack_f16 / kernel_kv_pack_nvfp4): token t of
+// src (row t * src_stride + src_off) is written to destination row pos0 + t.
+//  * f16: n_cols halfs per destination row.
+//  * nvfp4: n_kv heads of head_dim elements (head_dim % 16 == 0), each packed
+//    into head_bytes = (head_dim / 16) * 8 nibble bytes followed by the FP16
+//    group scales padded to a 4-byte multiple; row = n_kv * head_bytes.
+struct MetalKvPackParams {
+    uint32_t n_tok;
+    uint32_t src_stride;
+    uint32_t src_off;
+    uint32_t pos0;
+    uint32_t n_cols;
+    uint32_t n_kv;
+    uint32_t head_dim;
+    uint32_t head_bytes;
+};
+static_assert(sizeof(MetalKvPackParams) == 32);
 
 struct MetalSplitParams {
     uint32_t n;       // half width (n_ff)

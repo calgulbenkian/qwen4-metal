@@ -46,6 +46,22 @@ struct ArenaSize {
         }
         total = next;
     }
+    // One allocation of (T + extra_tok) * elems_per_tok floats.
+    void f32_plus(uint64_t elems_per_tok, uint64_t extra_tok) {
+        if (overflow) return;
+        ArenaSize one{0, 0, false};
+        if (!checked_add_u64(T, extra_tok, &one.T)) {
+            overflow = true;
+            return;
+        }
+        one.f32(elems_per_tok);
+        uint64_t next = 0;
+        if (one.overflow || !checked_add_u64(total, one.total, &next)) {
+            overflow = true;
+            return;
+        }
+        total = next;
+    }
 };
 
 void set_err(std::string* err, const std::string& msg) {
@@ -364,6 +380,7 @@ struct Qwen4Engine::Impl {
         d.rope_base = hp.rope_freq_base;
         d.eps = hp.rms_eps;
         d.max_ctx = opt.max_ctx;
+        d.kv_type = opt.kv_cache;
         if (hp.head_dim_v != hp.head_dim_k) {
             set_err(err, "load: QSA requires attention.key_length == attention.value_length");
             return false;
@@ -503,6 +520,10 @@ struct Qwen4Engine::Impl {
             set_err(err, "load: max_ctx must be in [1, 2^24] and max_ubatch >= 1");
             return false;
         }
+        if (std::string(mtl::kv_cache_type_name(opt.kv_cache)) == "invalid") {
+            set_err(err, "load: unknown kv_cache type");
+            return false;
+        }
         if (!ctx.initialized() && !ctx.init(err, opt.max_gpu_bytes, opt.min_free_ram_bytes)) return false;
         if (!model.open(path, err)) return false;
         if (!load_qwen4_hparams(model, &hp, err)) return false;
@@ -629,9 +650,14 @@ struct Qwen4Engine::Impl {
                 }
                 a.f32(QH);  // q
                 a.f32(QH);  // att
+                const bool compact = L.qsa.kv_type != mtl::KvCacheType::F32;
+                if (compact) a.f32(KV);  // k_tmp
                 if (L.qsa.indexer()) {
                     a.f32(uint64_t(L.qsa.idx_n_head) * L.qsa.idx_dim);  // qi_raw
                     a.f32(uint64_t(L.qsa.idx_n_head) * L.qsa.idx_dim);  // qi
+                    a.f32_plus(L.qsa.idx_dim, L.qsa.ratio - 1);         // idx_chunk: (tail + T) rows, tail < ratio
+                    // idx_pool_tmp: b_hi - b_lo <= (ratio - 1 + T) / ratio <= T blocks.
+                    if (compact) a.f32(L.qsa.idx_dim);
                 }
             }
             mix_temps(a, L.hc_ffn);
@@ -701,25 +727,43 @@ struct Qwen4Engine::Impl {
     }
 
     // ---- host-RAM sequence snapshots ----------------------------------------
-    // One contiguous run of state floats at the start of a state buffer.
+    // One contiguous run of state bytes at the start of a state buffer, held
+    // in EngineSnapshot::data (FP32, kv == false) or ::kv_bytes (compact
+    // F16 / NVFP4 QSA k / v / idx_pool, kv == true).
     struct StateSeg {
         const MetalBuffer* buf = nullptr;
-        uint64_t floats = 0;
+        uint64_t bytes = 0;
+        bool kv = false;
     };
+    struct StateTotals {
+        uint64_t data_floats = 0, kv_bytes = 0;
+    };
+    static StateTotals state_totals(const std::vector<StateSeg>& segs) {
+        StateTotals t;
+        for (const StateSeg& s : segs) {
+            if (s.kv) {
+                t.kv_bytes += s.bytes;
+            } else {
+                t.data_floats += s.bytes / kF;
+            }
+        }
+        return t;
+    }
 
     // Every state segment a snapshot of `np` tokens holds, in canonical
     // order: per layer, the PLE rolling conv history (whole buffer), the GDN
     // conv history + ssm state (whole buffers), or the QSA k / v rows
-    // [0, np), idx_raw rows [0, np) and idx_pool blocks [0, np / ratio).
+    // [0, np), the live indexer tail slots [0, np % ratio) and idx_pool
+    // blocks [0, np / ratio).
     bool state_segments(uint32_t np, std::vector<StateSeg>* segs, std::string* err) const {
         segs->clear();
         auto whole = [&](const MetalBuffer& b) {
-            segs->push_back(StateSeg{&b, b.bytes() / kF});
+            segs->push_back(StateSeg{&b, b.bytes() - b.bytes() % kF, false});
             return b.valid() && b.bytes() % kF == 0;
         };
-        auto rows = [&](const MetalBuffer& b, uint64_t n_floats) {
-            segs->push_back(StateSeg{&b, n_floats});
-            return b.valid() && n_floats * kF <= b.bytes();
+        auto rows = [&](const MetalBuffer& b, uint64_t n_bytes, bool kv) {
+            segs->push_back(StateSeg{&b, n_bytes, kv});
+            return b.valid() && n_bytes <= b.bytes() && (kv || n_bytes % kF == 0);
         };
         for (const Layer& L : layers) {
             bool ok = true;
@@ -727,11 +771,14 @@ struct Qwen4Engine::Impl {
             if (L.recurrent) {
                 ok = ok && whole(L.gdn_state.conv()) && whole(L.gdn_state.ssm());
             } else {
-                const uint64_t kv = static_cast<uint64_t>(np) * L.qsa.n_kv * L.qsa.head_dim;
-                ok = ok && rows(L.qsa_cache.k(), kv) && rows(L.qsa_cache.v(), kv);
+                const bool compact = L.qsa.kv_type != mtl::KvCacheType::F32;
+                const uint64_t kv = static_cast<uint64_t>(np) * mtl::qsa_kv_row_bytes(L.qsa.kv_type, L.qsa.n_kv,
+                                                                                      L.qsa.head_dim);
+                ok = ok && rows(L.qsa_cache.k(), kv, compact) && rows(L.qsa_cache.v(), kv, compact);
                 if (ok && L.qsa.indexer()) {
-                    ok = rows(L.qsa_cache.idx_raw(), static_cast<uint64_t>(np) * L.qsa.idx_dim) &&
-                         rows(L.qsa_cache.idx_pool(), static_cast<uint64_t>(np / L.qsa.ratio) * L.qsa.idx_dim);
+                    const uint64_t I = L.qsa.idx_dim, R = L.qsa.ratio, pool_elem = compact ? 2 : kF;
+                    ok = rows(L.qsa_cache.idx_tail(), (np % R) * I * kF, false) &&
+                         rows(L.qsa_cache.idx_pool(), (np / R) * I * pool_elem, compact);
                 }
             }
             if (!ok) {
@@ -798,6 +845,7 @@ struct Qwen4Engine::Impl {
                 u64(L.qsa.idx_rope_dim);
                 u64(L.qsa.ratio);
                 u64(L.qsa.top_k);
+                u64(static_cast<uint64_t>(L.qsa.kv_type));
             }
         }
         return h == 0 ? 1 : h;  // 0 is reserved for "empty snapshot"
@@ -807,12 +855,14 @@ struct Qwen4Engine::Impl {
         if (!is_loaded || ctx.in_batch() || !state_ok) return 0;
         std::vector<StateSeg> segs;
         if (!state_segments(n_past, &segs, nullptr)) return 0;
-        uint64_t total = 0;
-        for (const StateSeg& s : segs) total += s.floats;
-        if (total > UINT64_MAX / kF) return UINT64_MAX;
-        const uint64_t data_b = total * kF;
+        const StateTotals t = state_totals(segs);
+        if (t.data_floats > UINT64_MAX / kF) return UINT64_MAX;
         const uint64_t hist_b = static_cast<uint64_t>(history.size()) * sizeof(int32_t);
-        return (data_b > UINT64_MAX - hist_b) ? UINT64_MAX : data_b + hist_b;
+        uint64_t sum = 0, all = 0;
+        if (!checked_add_u64(t.data_floats * kF, t.kv_bytes, &sum) || !checked_add_u64(sum, hist_b, &all)) {
+            return UINT64_MAX;
+        }
+        return all;
     }
 
     bool save_snapshot(EngineSnapshot* out, std::string* err) const {
@@ -834,20 +884,23 @@ struct Qwen4Engine::Impl {
         }
         std::vector<StateSeg> segs;
         if (!state_segments(n_past, &segs, err)) return false;
-        uint64_t total = 0;
-        for (const StateSeg& s : segs) total += s.floats;
+        const StateTotals t = state_totals(segs);
         EngineSnapshot snap;
         try {
-            snap.data.resize(static_cast<size_t>(total));
+            snap.data.resize(static_cast<size_t>(t.data_floats));
+            snap.kv_bytes.resize(static_cast<size_t>(t.kv_bytes));
             snap.history = history;
         } catch (const std::bad_alloc&) {
-            set_err(err, "engine: cannot allocate " + std::to_string(total * kF) + " host bytes for a snapshot");
+            set_err(err, "engine: cannot allocate " + std::to_string(t.data_floats * kF + t.kv_bytes) +
+                             " host bytes for a snapshot");
             return false;
         }
-        float* p = snap.data.data();
+        uint8_t* pd = reinterpret_cast<uint8_t*>(snap.data.data());
+        uint8_t* pk = snap.kv_bytes.data();
         for (const StateSeg& s : segs) {
-            std::memcpy(p, s.buf->data(), static_cast<size_t>(s.floats * kF));
-            p += s.floats;
+            uint8_t*& p = s.kv ? pk : pd;
+            if (s.bytes) std::memcpy(p, s.buf->data(), static_cast<size_t>(s.bytes));
+            p += s.bytes;
         }
         snap.n_past = n_past;
         snap.fingerprint = fingerprint();
@@ -890,11 +943,15 @@ struct Qwen4Engine::Impl {
         }
         std::vector<StateSeg> segs;
         if (!state_segments(snap.n_past, &segs, err)) return false;
-        uint64_t total = 0;
-        for (const StateSeg& s : segs) total += s.floats;
-        if (total != snap.data.size()) {
+        const StateTotals t = state_totals(segs);
+        if (t.data_floats != snap.data.size()) {
             set_err(err, "engine: snapshot holds " + std::to_string(snap.data.size()) + " state floats, expected " +
-                             std::to_string(total));
+                             std::to_string(t.data_floats));
+            return false;
+        }
+        if (t.kv_bytes != snap.kv_bytes.size()) {
+            set_err(err, "engine: snapshot holds " + std::to_string(snap.kv_bytes.size()) +
+                             " compact KV bytes, expected " + std::to_string(t.kv_bytes));
             return false;
         }
         // From here on nothing can fail. Cells past snap.n_past must read as
@@ -907,28 +964,32 @@ struct Qwen4Engine::Impl {
                 L.qsa_cache.reset();
                 L.ple_state.reset();
             }
-        } else if (n_past > snap.n_past) {
+        } else {
             for (const Layer& L : layers) {
                 if (L.recurrent) continue;
+                // Byte range [from, to) of b.
                 auto zero = [](const MetalBuffer& b, uint64_t from, uint64_t to) {
-                    if (b.valid() && to > from) {
-                        std::memset(static_cast<uint8_t*>(b.data()) + from * kF, 0, static_cast<size_t>((to - from) * kF));
+                    if (b.valid() && to > from && to <= b.bytes()) {
+                        std::memset(static_cast<uint8_t*>(b.data()) + from, 0, static_cast<size_t>(to - from));
                     }
                 };
-                const uint64_t row = static_cast<uint64_t>(L.qsa.n_kv) * L.qsa.head_dim;
+                const bool compact = L.qsa.kv_type != mtl::KvCacheType::F32;
+                const uint64_t row = mtl::qsa_kv_row_bytes(L.qsa.kv_type, L.qsa.n_kv, L.qsa.head_dim);
                 zero(L.qsa_cache.k(), snap.n_past * row, static_cast<uint64_t>(n_past) * row);
                 zero(L.qsa_cache.v(), snap.n_past * row, static_cast<uint64_t>(n_past) * row);
                 if (L.qsa.indexer()) {
-                    const uint64_t I = L.qsa.idx_dim, R = L.qsa.ratio;
-                    zero(L.qsa_cache.idx_raw(), snap.n_past * I, static_cast<uint64_t>(n_past) * I);
-                    zero(L.qsa_cache.idx_pool(), (snap.n_past / R) * I, (n_past / R) * I);
+                    const uint64_t I = L.qsa.idx_dim, R = L.qsa.ratio, pool_elem = compact ? 2 : kF;
+                    zero(L.qsa_cache.idx_pool(), (snap.n_past / R) * I * pool_elem, (n_past / R) * I * pool_elem);
+                    zero(L.qsa_cache.idx_tail(), (snap.n_past % R) * I * kF, R * I * kF);
                 }
             }
         }
-        const float* p = snap.data.data();
+        const uint8_t* pd = reinterpret_cast<const uint8_t*>(snap.data.data());
+        const uint8_t* pk = snap.kv_bytes.data();
         for (const StateSeg& s : segs) {
-            std::memcpy(s.buf->data(), p, static_cast<size_t>(s.floats * kF));
-            p += s.floats;
+            const uint8_t*& p = s.kv ? pk : pd;
+            if (s.bytes) std::memcpy(s.buf->data(), p, static_cast<size_t>(s.bytes));
+            p += s.bytes;
         }
         n_past = snap.n_past;
         history = snap.history;

@@ -177,6 +177,7 @@ void usage(FILE* f) {
                  "  --min-free-gb F     refuse to load unless this much host RAM stays free\n"
                  "  --engram-cache-mb N opt-in RAM cache of raw Engram rows, 0..4096 MiB\n"
                  "                      (default 0: zero-RAM Engram, every row a direct NVMe read)\n"
+                 "  --kv-cache TYPE     QSA KV cache storage: f32 | f16 | nvfp4 (default f32)\n"
                  "server (--serve; binds 127.0.0.1 only, never another interface):\n"
                  "  --port N            TCP port on 127.0.0.1 (default 8484; 0 = ephemeral)\n"
                  "  --idle-unload-sec N release the GPU after N idle seconds (0 = never)\n"
@@ -272,6 +273,12 @@ int parse_gen_args(int argc, char** argv, GenOptions* o) {
         } else if (a == "--engram-cache-mb") {
             if (!parse_u64_arg(val(), &u) || u > (q4m::kEngramMaxCacheBytes >> 20)) return bad("--engram-cache-mb");
             o->engine.engram_cache_bytes = u << 20;
+        } else if (a == "--kv-cache") {
+            const char* v = val();
+            if (!v || !q4m::parse_kv_cache_type(v, &o->engine.kv_cache)) {
+                std::fprintf(stderr, "qwen4-metal: invalid or missing value for --kv-cache (expected f32, f16 or nvfp4)\n");
+                return 2;
+            }
         } else if (a == "--profile") {
             const char* v = val();
             if (!v || !*v) return bad("--profile");
@@ -446,8 +453,8 @@ int run_serve(const GenOptions& o) {
     q4m::Server srv(so);
     std::string err;
     if (!srv.start(&err)) return gen_fail("serve: " + err);
-    std::fprintf(stderr, "serve: open http://127.0.0.1:%u/ (127.0.0.1 only, zero logging; Ctrl-C stops)\n",
-                 static_cast<unsigned>(srv.bound_port()));
+    std::fprintf(stderr, "serve: open http://127.0.0.1:%u/ (127.0.0.1 only, zero logging, kv_cache %s; Ctrl-C stops)\n",
+                 static_cast<unsigned>(srv.bound_port()), q4m::kv_cache_type_name(o.engine.kv_cache));
     int sig = 0;
     while (sigwait(&sigs, &sig) != 0) {
     }
@@ -465,9 +472,10 @@ int run_generate(int argc, char** argv) {
     q4m::Qwen4Engine eng;
     const auto tl = std::chrono::steady_clock::now();
     if (!eng.load(o.model, o.engine, &err)) return gen_fail("load failed: " + err);
-    std::fprintf(stderr, "load: %s in %.2f s (%u layers, vocab %u, gpu resident %.1f MB)\n", o.model.c_str(),
-                 secs_since(tl), eng.hparams().n_layer, eng.n_vocab(),
-                 static_cast<double>(eng.allocated_bytes()) / (1024.0 * 1024.0));
+    std::fprintf(stderr, "load: %s in %.2f s (%u layers, vocab %u, gpu resident %.1f MB, kv_cache %s)\n",
+                 o.model.c_str(), secs_since(tl), eng.hparams().n_layer, eng.n_vocab(),
+                 static_cast<double>(eng.allocated_bytes()) / (1024.0 * 1024.0),
+                 q4m::kv_cache_type_name(o.engine.kv_cache));
     q4m::Tokenizer tok;
     if (!tok.load(eng.model(), &err)) return gen_fail("tokenizer: " + err);
     Generator g{eng, tok, q4m::Sampler(o.sampling), {}, {}};

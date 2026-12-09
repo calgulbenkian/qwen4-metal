@@ -920,6 +920,54 @@ bool gdn_forward(MetalContext& ctx, const GdnDims& d, const GdnWeights& w, Metal
 // ---------------------------------------------------------------------------
 // QSA + Block-4 indexer
 // ---------------------------------------------------------------------------
+const char* kv_cache_type_name(KvCacheType t) {
+    switch (t) {
+        case KvCacheType::F32: return "f32";
+        case KvCacheType::F16: return "f16";
+        case KvCacheType::NVFP4: return "nvfp4";
+    }
+    return "invalid";
+}
+
+bool parse_kv_cache_type(std::string_view s, KvCacheType* out) {
+    KvCacheType t;
+    if (s == "f32") {
+        t = KvCacheType::F32;
+    } else if (s == "f16") {
+        t = KvCacheType::F16;
+    } else if (s == "nvfp4") {
+        t = KvCacheType::NVFP4;
+    } else {
+        return false;
+    }
+    if (out) *out = t;
+    return true;
+}
+
+uint64_t qsa_kv_head_bytes(KvCacheType t, uint32_t head_dim) {
+    if (head_dim == 0) return 0;
+    switch (t) {
+        case KvCacheType::F32: return static_cast<uint64_t>(head_dim) * 4;
+        case KvCacheType::F16: return static_cast<uint64_t>(head_dim) * 2;
+        case KvCacheType::NVFP4: {
+            if (head_dim % 16 != 0) return 0;
+            const uint64_t n_grp = head_dim / 16;
+            return n_grp * 8 + ((n_grp * 2 + 3) / 4) * 4;
+        }
+    }
+    return 0;
+}
+
+uint64_t qsa_kv_row_bytes(KvCacheType t, uint32_t n_kv, uint32_t head_dim) {
+    return static_cast<uint64_t>(n_kv) * qsa_kv_head_bytes(t, head_dim);  // < 2^32 * 2^12: no overflow
+}
+
+namespace {
+bool kv_type_known(KvCacheType t) {
+    return t == KvCacheType::F32 || t == KvCacheType::F16 || t == KvCacheType::NVFP4;
+}
+}  // namespace
+
 bool QsaDims::valid(std::string* err) const {
     auto bad = [&](const std::string& m) {
         if (err) *err = "qsa: " + m;
@@ -934,6 +982,10 @@ bool QsaDims::valid(std::string* err) const {
     if (max_ctx > (1u << 24)) return bad("max_ctx exceeds 2^24");
     if (static_cast<uint64_t>(max_ctx) * n_kv * head_dim > (1ull << 31)) return bad("KV cache too large");
     if (static_cast<uint64_t>(n_head) * 2 * head_dim + 2ull * n_kv * head_dim > kU32Max) return bad("dims too large");
+    if (!kv_type_known(kv_type)) return bad("unknown kv cache type");
+    if (kv_type == KvCacheType::NVFP4 && head_dim % 16 != 0) {
+        return bad("nvfp4 kv cache requires head_dim % 16 == 0 (16-element quantization groups)");
+    }
     if (top_k > 0) {
         if (idx_n_head == 0 || idx_dim == 0 || ratio == 0) return bad("indexer dims must be > 0");
         if (idx_dim > kMetalHeadMaxDim) return bad("indexer key_length exceeds 1024");
@@ -947,15 +999,18 @@ bool QsaDims::valid(std::string* err) const {
 bool QsaCache::init(MetalContext& ctx, const QsaDims& d, std::string* err) {
     release();
     if (!d.valid(err)) return false;
-    const uint64_t kv = static_cast<uint64_t>(d.max_ctx) * d.n_kv * d.head_dim * kF;
+    const uint64_t kv = static_cast<uint64_t>(d.max_ctx) * qsa_kv_row_bytes(d.kv_type, d.n_kv, d.head_dim);
     const std::vector<float> f = rope_inv_freq(d.rope_base, d.rope_dim);
     bool ok = ctx.alloc(kv, &k_, err) && ctx.alloc(kv, &v_, err) &&
               ctx.upload(f.data(), f.size() * kF, &freq_, err);
     if (ok && d.indexer()) {
         const std::vector<float> fi = rope_inv_freq(d.rope_base, d.idx_rope_dim);
         const uint64_t nb = std::max<uint64_t>(1, d.max_ctx / d.ratio);
-        ok = ctx.alloc(static_cast<uint64_t>(d.max_ctx) * d.idx_dim * kF, &idx_raw_, err) &&
-             ctx.alloc(nb * d.idx_dim * kF, &idx_pool_, err) && ctx.upload(fi.data(), fi.size() * kF, &idx_freq_, err);
+        const uint64_t pool_elem = d.kv_type == KvCacheType::F32 ? kF : 2;
+        // O(1) tail: only the raw keys of the incomplete block are kept.
+        ok = ctx.alloc(static_cast<uint64_t>(d.ratio) * d.idx_dim * kF, &idx_tail_, err) &&
+             ctx.alloc(nb * d.idx_dim * pool_elem, &idx_pool_, err) &&
+             ctx.upload(fi.data(), fi.size() * kF, &idx_freq_, err);
     }
     if (!ok) {
         release();
@@ -966,13 +1021,13 @@ bool QsaCache::init(MetalContext& ctx, const QsaDims& d, std::string* err) {
 }
 
 void QsaCache::reset() {
-    for (MetalBuffer* b : {&k_, &v_, &idx_raw_, &idx_pool_}) {
+    for (MetalBuffer* b : {&k_, &v_, &idx_tail_, &idx_pool_}) {
         if (b->valid()) std::memset(b->data(), 0, static_cast<size_t>(b->bytes()));
     }
 }
 
 void QsaCache::release() {
-    for (MetalBuffer* b : {&k_, &v_, &idx_raw_, &idx_pool_, &freq_, &idx_freq_}) b->release();
+    for (MetalBuffer* b : {&k_, &v_, &idx_tail_, &idx_pool_, &freq_, &idx_freq_}) b->release();
     dims_ = QsaDims();
 }
 
@@ -980,9 +1035,86 @@ bool QsaCache::ready_for(const QsaDims& d) const {
     const QsaDims& c = dims_;
     return k_.valid() && v_.valid() && freq_.valid() && c.n_kv == d.n_kv && c.head_dim == d.head_dim &&
            c.max_ctx == d.max_ctx && c.rope_dim == d.rope_dim && c.rope_base == d.rope_base &&
-           c.top_k == d.top_k && (!d.indexer() || (idx_raw_.valid() && idx_pool_.valid() && idx_freq_.valid() &&
+           c.kv_type == d.kv_type &&
+           c.top_k == d.top_k && (!d.indexer() || (idx_tail_.valid() && idx_pool_.valid() && idx_freq_.valid() &&
                                                     c.idx_dim == d.idx_dim && c.ratio == d.ratio &&
                                                     c.idx_rope_dim == d.idx_rope_dim));
+}
+
+bool kv_pack(MetalContext& ctx, KvCacheType t, MetalBinding src, uint32_t src_stride, uint32_t src_off, uint32_t n_kv,
+             uint32_t head_dim, uint32_t T, MetalBinding dst, uint32_t pos0, std::string* err) {
+    const char* op = "kv_pack";
+    if (!kv_type_known(t)) return fail(ctx, err, "kv_pack: unknown kv cache type");
+    if (n_kv == 0 || head_dim == 0 || T == 0) return fail(ctx, err, "kv_pack: invalid dims");
+    if (t == KvCacheType::NVFP4 && head_dim % 16 != 0) {
+        return fail(ctx, err, "kv_pack: nvfp4 requires head_dim % 16 == 0");
+    }
+    const uint64_t cols = static_cast<uint64_t>(n_kv) * head_dim;
+    if (cols > kU32Max || static_cast<uint64_t>(src_off) + cols > src_stride) {
+        return fail(ctx, err, "kv_pack: column range exceeds the source row stride");
+    }
+    if (t == KvCacheType::F32) {
+        const MetalBinding d0 = dst.at(static_cast<uint64_t>(pos0) * cols * kF);
+        if (!need(ctx, err, dst, (static_cast<uint64_t>(pos0) + T) * cols * kF, op, "dst")) return false;
+        return slice_cols(ctx, src, src_stride, src_off, static_cast<uint32_t>(cols), T, d0,
+                          static_cast<uint32_t>(cols), 0, err);
+    }
+    const uint64_t head_b = qsa_kv_head_bytes(t, head_dim);
+    const uint64_t row_b = qsa_kv_row_bytes(t, n_kv, head_dim);
+    const uint64_t threads = t == KvCacheType::F16 ? cols * T : (cols / 16) * T;
+    if (head_b == 0 || head_b > kU32Max || threads > kU32Max) return fail(ctx, err, "kv_pack: dims too large");
+    const uint64_t s_need = (static_cast<uint64_t>(T - 1) * src_stride + src_off + cols) * kF;
+    if (!need(ctx, err, src, s_need, op, "src") ||
+        !need(ctx, err, dst, (static_cast<uint64_t>(pos0) + T) * row_b, op, "dst")) {
+        return false;
+    }
+    const MetalKvPackParams p{T, src_stride, src_off, pos0, static_cast<uint32_t>(cols), n_kv, head_dim,
+                              static_cast<uint32_t>(head_b)};
+    return ctx.encode(t == KvCacheType::F16 ? "kernel_kv_pack_f16" : "kernel_kv_pack_nvfp4", {src, dst}, &p, sizeof(p),
+                      MetalGrid{ceil_div(threads, kMetalEltThreads), 1, 1}, MetalGrid{kMetalEltThreads, 1, 1}, err);
+}
+
+bool qsa_attend(MetalContext& ctx, const QsaAttnJob& j, MetalBinding q, MetalBinding k, MetalBinding v,
+                MetalBinding mask, MetalBinding gate, MetalBinding out, std::string* err) {
+    const char* op = "qsa_attend";
+    if (!kv_type_known(j.kv_type)) return fail(ctx, err, "qsa_attend: unknown kv cache type");
+    if (j.n_head == 0 || j.n_kv == 0 || j.head_dim == 0 || j.n_tok == 0 || j.n_head % j.n_kv != 0 ||
+        j.head_dim > kMetalAttnMaxHeadDim || j.ratio == 0 || j.nb == 0) {
+        return fail(ctx, err, "qsa_attend: invalid dims");
+    }
+    if (j.kv_type == KvCacheType::NVFP4 && j.head_dim % 16 != 0) {
+        return fail(ctx, err, "qsa_attend: nvfp4 requires head_dim % 16 == 0");
+    }
+    const uint64_t last = static_cast<uint64_t>(j.pos0) + j.n_tok;  // cells [0, last) are read
+    if (last > (1ull << 24)) return fail(ctx, err, "qsa_attend: position exceeds 2^24");
+    const uint64_t qh = static_cast<uint64_t>(j.n_tok) * j.n_head * j.head_dim;
+    const uint64_t g_need = static_cast<uint64_t>(j.n_tok - 1) * j.gate_stride +
+                            static_cast<uint64_t>(j.n_head - 1) * j.gate_head_stride + j.gate_off + j.head_dim;
+    const uint64_t kv_need = last * qsa_kv_row_bytes(j.kv_type, j.n_kv, j.head_dim);
+    if (qh > kU32Max || !need(ctx, err, q, qh * kF, op, "q") || !need(ctx, err, out, qh * kF, op, "out") ||
+        !need(ctx, err, gate, g_need * kF, op, "gate") || !need(ctx, err, k, kv_need, op, "k") ||
+        !need(ctx, err, v, kv_need, op, "v") ||
+        !need(ctx, err, mask, j.use_mask ? static_cast<uint64_t>(j.n_tok) * j.nb * 4 : 4, op, "mask")) {
+        return false;
+    }
+    MetalAttnParams ap{};
+    ap.n_head = j.n_head;
+    ap.n_kv = j.n_kv;
+    ap.hd = j.head_dim;
+    ap.n_tok = j.n_tok;
+    ap.pos0 = j.pos0;
+    ap.ratio = j.ratio;
+    ap.nb = j.nb;
+    ap.use_mask = j.use_mask ? 1u : 0u;
+    ap.gate_stride = j.gate_stride;
+    ap.gate_head_stride = j.gate_head_stride;
+    ap.gate_off = j.gate_off;
+    ap.scale = static_cast<float>(1.0 / std::sqrt(static_cast<double>(j.head_dim)));
+    const char* kernel = j.kv_type == KvCacheType::F32   ? "kernel_qsa_attn"
+                         : j.kv_type == KvCacheType::F16 ? "kernel_qsa_attn_f16"
+                                                         : "kernel_qsa_attn_nvfp4";
+    return ctx.encode(kernel, {q, k, v, mask, gate, out}, &ap, sizeof(ap), MetalGrid{j.n_head, j.n_tok, 1},
+                      MetalGrid{kMetalQsaSimdGroups * kMetalSimdWidth, 1, 1}, err);
 }
 
 bool qsa_forward(MetalContext& ctx, const QsaDims& d, const QsaWeights& w, MetalBinding x, uint32_t T, uint32_t pos0,
@@ -1053,12 +1185,25 @@ bool qsa_forward(MetalContext& ctx, const QsaDims& d, const QsaWeights& w, Metal
     const HeadJob jq{d.n_head, hd, d.rope_dim, T, pos0, 1, 1, true, qstride, 2 * hd, qoff, QH, hd, d.eps};
     // K: per-head RMSNorm + RoPE written straight into the cache rows pos0..
     const HeadJob jk{d.n_kv, hd, d.rope_dim, T, pos0, 1, 1, true, kstride, hd, koff, KV, hd, d.eps};
-    const MetalBinding kdst(cache->k(), static_cast<uint64_t>(pos0) * KV * kF);
-    const MetalBinding vdst(cache->v(), static_cast<uint64_t>(pos0) * KV * kF);
-    if (!(head_norm_rope(ctx, jq, qsrc, w.q_norm, freq, q, err) &&
-          head_norm_rope(ctx, jk, ksrc, w.k_norm, freq, kdst, err) &&
-          slice_cols(ctx, vsrc, vstride, voff, KV, T, vdst, KV, 0, err))) {
-        return false;
+    if (d.kv_type == KvCacheType::F32) {
+        const MetalBinding kdst(cache->k(), static_cast<uint64_t>(pos0) * KV * kF);
+        const MetalBinding vdst(cache->v(), static_cast<uint64_t>(pos0) * KV * kF);
+        if (!(head_norm_rope(ctx, jq, qsrc, w.q_norm, freq, q, err) &&
+              head_norm_rope(ctx, jk, ksrc, w.k_norm, freq, kdst, err) &&
+              slice_cols(ctx, vsrc, vstride, voff, KV, T, vdst, KV, 0, err))) {
+            return false;
+        }
+    } else {
+        // Compact cache: K is normalized + rotated in FP32 scratch, then K and
+        // V (straight from the projection) are packed into rows pos0..
+        MetalBinding k_tmp;
+        if (!scratch(ctx, err, kv_b, &k_tmp)) return false;
+        if (!(head_norm_rope(ctx, jq, qsrc, w.q_norm, freq, q, err) &&
+              head_norm_rope(ctx, jk, ksrc, w.k_norm, freq, k_tmp, err) &&
+              kv_pack(ctx, d.kv_type, k_tmp, KV, 0, d.n_kv, hd, T, MetalBinding(cache->k()), pos0, err) &&
+              kv_pack(ctx, d.kv_type, vsrc, vstride, voff, d.n_kv, hd, T, MetalBinding(cache->v()), pos0, err))) {
+            return false;
+        }
     }
 
     // Block-4 indexer.
@@ -1070,16 +1215,43 @@ bool qsa_forward(MetalContext& ctx, const QsaDims& d, const QsaWeights& w, Metal
         if (!f32_bytes(ctx, err, IH, T, op, &qi_b)) return false;
         MetalBinding qi_raw, qi;
         if (!scratch(ctx, err, qi_b, &qi_raw) || !scratch(ctx, err, qi_b, &qi)) return false;
-        const MetalBinding raw_dst(cache->idx_raw(), static_cast<uint64_t>(pos0) * I * kF);
-        if (!mul_mat(ctx, w.idx_k.type, w.idx_k.w, d.n_embd, I, x, T, raw_dst, err)) return false;
+        // 4-slot tail ring: idx_chunk = [tail raw keys of the incomplete block
+        // | the T new raw keys]; b_lo * R == pos0 - tail, so its first
+        // (b_hi - b_lo) * R rows are exactly the raw keys of the newly
+        // completed blocks and the last new_tail rows become the next tail.
+        const uint32_t tail = pos0 % R, b_lo = pos0 / R, b_hi = (pos0 + T) / R, new_tail = (pos0 + T) % R;
+        uint64_t chunk_b = 0;
+        if (!f32_bytes(ctx, err, static_cast<uint64_t>(tail) + T, I, op, &chunk_b)) return false;
+        MetalBinding idx_chunk;
+        if (!scratch(ctx, err, chunk_b, &idx_chunk)) return false;
+        const MetalBinding tail_buf(cache->idx_tail());
+        if (tail > 0 && !slice_cols(ctx, tail_buf, I, 0, I, tail, idx_chunk, I, 0, err)) return false;
+        if (!mul_mat(ctx, w.idx_k.type, w.idx_k.w, d.n_embd, I, x, T, idx_chunk.at(static_cast<uint64_t>(tail) * I * kF),
+                     err)) {
+            return false;
+        }
         // Pool every block completed by this chunk: mean of R raw keys ->
         // index_k_norm -> RoPE at the block's first position.
-        const uint32_t b_lo = pos0 / R, b_hi = (pos0 + T) / R;
         if (b_hi > b_lo) {
             const HeadJob jp{1, I, d.idx_rope_dim, b_hi - b_lo, b_lo * R, R, R, true, I, 0, 0, I, 0, d.eps};
-            const MetalBinding psrc(cache->idx_raw(), static_cast<uint64_t>(b_lo) * R * I * kF);
-            const MetalBinding pdst(cache->idx_pool(), static_cast<uint64_t>(b_lo) * I * kF);
-            if (!head_norm_rope(ctx, jp, psrc, w.idx_k_norm, MetalBinding(cache->idx_freq()), pdst, err)) return false;
+            const MetalBinding ifreq(cache->idx_freq());
+            if (d.kv_type == KvCacheType::F32) {
+                const MetalBinding pdst(cache->idx_pool(), static_cast<uint64_t>(b_lo) * I * kF);
+                if (!head_norm_rope(ctx, jp, idx_chunk, w.idx_k_norm, ifreq, pdst, err)) return false;
+            } else {
+                MetalBinding idx_pool_tmp;
+                if (!scratch(ctx, err, static_cast<uint64_t>(b_hi - b_lo) * I * kF, &idx_pool_tmp) ||
+                    !head_norm_rope(ctx, jp, idx_chunk, w.idx_k_norm, ifreq, idx_pool_tmp, err) ||
+                    !kv_pack(ctx, KvCacheType::F16, idx_pool_tmp, I, 0, 1, I, b_hi - b_lo,
+                             MetalBinding(cache->idx_pool()), b_lo, err)) {
+                    return false;
+                }
+            }
+        }
+        if (new_tail > 0 &&
+            !slice_cols(ctx, idx_chunk.at(static_cast<uint64_t>(b_hi - b_lo) * R * I * kF), I, 0, I, new_tail,
+                        tail_buf, I, 0, err)) {
+            return false;
         }
         const HeadJob jqi{d.idx_n_head, I, d.idx_rope_dim, T, pos0, 1, 1, true, IH, I, 0, IH, I, d.eps};
         if (!(mul_mat(ctx, w.idx_q.type, w.idx_q.w, d.n_embd, IH, x, T, qi_raw, err) &&
@@ -1102,7 +1274,8 @@ bool qsa_forward(MetalContext& ctx, const QsaDims& d, const QsaWeights& w, Metal
             const MetalScoreParams sp{T, pos0, R, nb, d.idx_n_head, I,
                                       static_cast<float>(1.0 / std::sqrt(static_cast<double>(I))), 0};
             const MetalSelectParams selp{T, pos0, R, nb, d.budget(), 0, 0, 0};
-            if (!(ctx.encode("kernel_index_score", {qi, MetalBinding(cache->idx_pool()), *sc}, &sp, sizeof(sp),
+            const char* score_kernel = d.kv_type == KvCacheType::F32 ? "kernel_index_score" : "kernel_index_score_f16";
+            if (!(ctx.encode(score_kernel, {qi, MetalBinding(cache->idx_pool()), *sc}, &sp, sizeof(sp),
                              MetalGrid{ceil_div(nb, 64), T, 1}, MetalGrid{64, 1, 1}, err) &&
                   ctx.encode("kernel_index_select", {*sc, mask}, &selp, sizeof(selp), MetalGrid{T, 1, 1},
                              MetalGrid{kMetalReduceThreads, 1, 1}, err))) {
@@ -1111,22 +1284,20 @@ bool qsa_forward(MetalContext& ctx, const QsaDims& d, const QsaWeights& w, Metal
         }
     }
 
-    MetalAttnParams ap{};
-    ap.n_head = d.n_head;
-    ap.n_kv = d.n_kv;
-    ap.hd = hd;
-    ap.n_tok = T;
-    ap.pos0 = pos0;
-    ap.ratio = d.indexer() ? d.ratio : 1;
-    ap.nb = std::max<uint32_t>(nb, 1);
-    ap.use_mask = (d.indexer() && nb > 0) ? 1u : 0u;
-    ap.gate_stride = qstride;
-    ap.gate_head_stride = 2 * hd;
-    ap.gate_off = qoff + hd;
-    ap.scale = static_cast<float>(1.0 / std::sqrt(static_cast<double>(hd)));
-    return ctx.encode("kernel_qsa_attn", {q, MetalBinding(cache->k()), MetalBinding(cache->v()), mask, qsrc, att},
-                      &ap, sizeof(ap), MetalGrid{d.n_head, T, 1},
-                      MetalGrid{kMetalQsaSimdGroups * kMetalSimdWidth, 1, 1}, err) &&
+    QsaAttnJob aj;
+    aj.kv_type = d.kv_type;
+    aj.n_head = d.n_head;
+    aj.n_kv = d.n_kv;
+    aj.head_dim = hd;
+    aj.n_tok = T;
+    aj.pos0 = pos0;
+    aj.ratio = d.indexer() ? d.ratio : 1;
+    aj.nb = std::max<uint32_t>(nb, 1);
+    aj.use_mask = d.indexer() && nb > 0;
+    aj.gate_stride = qstride;
+    aj.gate_head_stride = 2 * hd;
+    aj.gate_off = qoff + hd;
+    return qsa_attend(ctx, aj, q, MetalBinding(cache->k()), MetalBinding(cache->v()), mask, qsrc, att, err) &&
            mul_mat(ctx, w.o.type, w.o.w, QH, d.n_embd, att, T, out, err);
 }
 

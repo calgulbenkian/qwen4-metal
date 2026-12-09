@@ -636,7 +636,7 @@ static void test_s7_snapshot() {
     const uint64_t C_gdn = 2 * kNk * kDk + kNv * kDv;
     const uint64_t gdn = (kConvK - 1) * C_gdn + uint64_t(kNv) * kDv * kDk;
     const uint64_t ple = uint64_t(4 - 1) * 3 * kHD;
-    auto qsa = [&](uint64_t np) { return 2 * np * kKv * kHdim + np * kIdxD + (np / kRatio) * kIdxD; };
+    auto qsa = [&](uint64_t np) { return 2 * np * kKv * kHdim + (np % kRatio) * kIdxD + (np / kRatio) * kIdxD; };
     CHECK_MSG(snap.data.size() == 3 * gdn + ple + qsa(12), std::to_string(snap.data.size()));
     CHECK(s_ref.data.size() == 3 * gdn + ple + qsa(21));
     CHECK(snap.history.size() == 2 && snap.history[0] == A[10] && snap.history[1] == A[11]);

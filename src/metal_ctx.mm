@@ -296,6 +296,8 @@ bool MetalContext::init(std::string* err, uint64_t max_gpu_bytes, uint64_t min_f
         std::vector<std::string> all_names = metal_kernel_names();
         all_names.insert(all_names.end(), metal_forward_kernel_names().begin(), metal_forward_kernel_names().end());
         all_names.insert(all_names.end(), metal_perf_kernel_names().begin(), metal_perf_kernel_names().end());
+        // Slice 8 compact KV cache kernels (their own list; the three above stay pinned).
+        all_names.insert(all_names.end(), metal_kv_kernel_names().begin(), metal_kv_kernel_names().end());
         for (const std::string& name : all_names) {
             NSString* nsname = [NSString stringWithUTF8String:name.c_str()];
             id<MTLFunction> fn = [impl->library newFunctionWithName:nsname];
