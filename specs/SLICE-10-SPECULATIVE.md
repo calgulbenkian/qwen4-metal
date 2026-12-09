@@ -33,6 +33,7 @@ Slice 10 solves this cleanly with **Zero-Replay Per-Step Hybrid State Rollback**
 2. **`kernel_ssm_conv_state_snap`:** Writes all `T - 1` intermediate conv histories (`t = 0 .. T - 2`, each `hist * C` floats) from `[old_state | src[0..t]]` into `snap_conv` (run BEFORE `kernel_ssm_conv_state_update` mutates `state`).
 3. **`kernel_ple_conv_state_snap`:** Identical for PLE's rolling conv buffer (`t = 0 .. T - 2`, each `hist * C` floats from `[old_ple_state | hidden[0..t]]` into `snap_ple`).
 4. **`kernel_mtp_eh_concat`:** Given `enorm_e` (`[n_embd, T]`, post-RMSNorm next-token embedding) and `hnorm_h` (`[n_embd, hc, T]`, post-per-stream-RMSNorm 4-stream base hidden state), writes `out[(t * hc + s) * (2 * n_embd) + d]` = `enorm_e[t * n_embd + d]` for `d < n_embd` and `hnorm_h[(t * hc + s) * n_embd + (d - n_embd)]` for `n_embd <= d < 2 * n_embd` (exact `cat([enorm(e), hnorm(h)], dim=-1)` per stream!).
+5. **Small-batch verify GEMM hint (`MetalContext::prefer_small_mm()`):** Default `false` (leaving Slice 9's `metal_mat_kernel()` untouched for all direct `mtl::mul_mat` callers and prefill chunks `T > 17`). Inside `Qwen4Engine::forward_chunk` and `mtp_run`, an RAII guard sets `prefer_small_mm(T >= 2 && T <= 17)` so speculative verify bursts (`T = K + 1 <= 17`) route `MmSg` (32×32 prefill MMA) to `Mm` (Slice 5 Split-K 8-token GEMM), eliminating 9-threadgroup under-occupancy on `hc_*_down_inject` (`8192 -> 260`, 80 calls/step) and zero-padded 32-column MMA tiles on small `T`.
 
 ### 3.2 Zero-Replay Verify Rollback API (`src/qwen4_model.{hpp,mm}`)
 
@@ -80,7 +81,7 @@ Pure C++20 header (`src/speculative.hpp`, added to `PURE_CXX_HEADERS` in `Makefi
     - **Stochastic (`sp.temperature > 0.0f`):** Computes exact filtered probability vector `p_i` matching `Sampler` (`temp`, `top_k`, `top_p`, `min_p`, deterministic tie-breaking). For each `i = 0..K-1`:
       - Let `u ∈ [0, 1)` from `xorshift64*` (`rng_state`).
       - If delta draft (`draft_probs[i]` empty): `alpha = p_i[d_i]`. If `u < alpha`, accept `d_i`; else sample from residual `p_res[v] = (v == d_i ? 0.0 : p_i[v])` normalized (if `1 - p_i[d_i] <= 1e-12`, accept `d_i`), emit it, and stop!
-      - If probabilistic draft (`q_i = draft_probs[i]`): `alpha = (q_i[d_i] > 0.0f) ? min(1.0, p_i[d_i] / q_i[d_i]) : 1.0`. If `u < alpha`, accept `d_i`; else sample from residual `r[v] = max(0.0, p_i[v] - q_i[v])` normalized, emit it, and stop!
+      - If `draft_probs[i]` is non-empty (`q_i = draft_probs[i]`): `alpha = (q_i[d_i] > 0.0f) ? min(1.0, p_i[d_i] / q_i[d_i]) : 0.0`. If `u < alpha`, accept `d_i`; else sample from residual `r[v] = max(0.0, p_i[v] - q_i[v])` normalized, emit it, and stop!
       - If all `K` accepted: sample bonus token directly from `p_K`!
     - Fails closed on any non-finite logit or invalid token id.
 - **Helper `sampler_filtered_probs(std::span<const float> logits, const SamplerParams& sp, std::vector<float>* probs, std::string* err)`** in `src/sampler.{hpp,cpp}` (shared by `Sampler::sample` and `spec_verify_step` so stochastic filtering is 100% consistent!).

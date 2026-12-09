@@ -1207,6 +1207,9 @@ struct Qwen4Engine::Impl {
             }
         };
         bool committed = false;  // a command buffer of this batch already reached the GPU
+        // Small multi-token batches (2 <= T <= 17, e.g. speculative verify bursts)
+        // avoid 32x32 MMA under-occupancy on wide-K HC projections (8192 -> 260).
+        const SmallMmGuard small_mm_guard(ctx, T >= 2 && T <= 17);
         if (!ctx.begin_batch(err)) return false;  // restarts the arena cursor
         bool ok = [&]() -> bool {
             // Host-written inputs (token ids, PLE rows) are staged in per-batch
@@ -1567,6 +1570,15 @@ struct Qwen4Engine::Impl {
         }
     }
 
+    struct SmallMmGuard {
+        MetalContext& c;
+        bool prev;
+        SmallMmGuard(MetalContext& ctx_, bool on) : c(ctx_), prev(ctx_.prefer_small_mm()) {
+            c.set_prefer_small_mm(on);
+        }
+        ~SmallMmGuard() { c.set_prefer_small_mm(prev); }
+    };
+
     bool commit_verify(uint32_t a, std::string* err) {
         if (!is_loaded) {
             set_err(err, "engine: not loaded");
@@ -1746,6 +1758,7 @@ struct Qwen4Engine::Impl {
                              " > max_ctx " + std::to_string(opt.max_ctx) + ")");
             return false;
         }
+        const SmallMmGuard small_mm_guard(ctx, T >= 2 && T <= 17);
         if (!ctx.begin_batch(err)) return false;
         const bool ok = [&]() -> bool {
             const MetalBuffer *ids = nullptr, *hb = nullptr;

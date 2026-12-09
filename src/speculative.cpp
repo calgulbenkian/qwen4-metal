@@ -220,7 +220,7 @@ bool spec_verify_step(const SpecDraft& draft, std::span<const float> target_all_
         } else {
             const auto& q = draft.draft_probs[i];
             const double qd = static_cast<double>(q[static_cast<size_t>(d)]);
-            const double alpha = qd > 0.0 ? std::min(1.0, pd / qd) : 1.0;
+            const double alpha = qd > 0.0 ? std::min(1.0, pd / qd) : 0.0;
             if (u < alpha) {
                 em.push_back(d);
                 continue;

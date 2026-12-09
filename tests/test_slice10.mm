@@ -540,6 +540,7 @@ static void test_s10_guards() {
     CHECK_MSG(eng.forward(fill, &l, &err), err);  // n_past 14
     CHECK(!eng.forward_verify({t4, 3}, &all, &err) && s10_has(err, "context overflow"));
     CHECK_MSG(eng.forward_verify({t4, 2}, &all, &err) && eng.commit_verify(1, &err), err);
+    CHECK(!eng.context().prefer_small_mm());
     CHECK(eng.n_past() == 16);
     // Disabled engine.
     Qwen4Engine plain;
@@ -769,6 +770,17 @@ static void test_s10_verify_monte_carlo() {
         }
     }
     CHECK(filtered_out >= 0);
+    // A crafted draft token with q[d] == 0 and p[d] == 0 must never be accepted.
+    {
+        SpecDraft zd;
+        zd.tokens = {filtered_out};
+        zd.draft_probs = {std::vector<float>(V, 0.0f)};
+        zd.draft_probs[0][static_cast<size_t>(rank[0])] = 1.0f;
+        uint64_t zrng = 777;
+        SpecVerifyResult zr;
+        CHECK_MSG(spec_verify_step(zd, std::span<const float>(lg).subspan(0, 2 * V), V, sp, &zrng, &zr, &err), err);
+        CHECK(zr.accepted == 0 && zr.emitted.size() == 1 && zr.emitted[0] != filtered_out);
+    }
     // Skewed / misaligned MTP draft distributions.
     auto skewed = [&](uint64_t seed, float temp) {
         Rng rq(seed);
