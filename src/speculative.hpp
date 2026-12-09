@@ -101,8 +101,12 @@ bool spec_verify_step(const SpecDraft& draft, std::span<const float> target_all_
 // Shared speculative decode loop (CLI Generator and Server::generate).
 // ---------------------------------------------------------------------------
 struct SpecConfig {
-    uint32_t ngram = 0;  // --spec-ngram K (0..16)
-    uint32_t mtp = 0;    // --spec-mtp K (0..8)
+    uint32_t ngram = 0;           // --spec-ngram K (0..16)
+    uint32_t mtp = 0;             // --spec-mtp K (0..8)
+    bool adaptive_ngram = true;   // AIMD + cooldown guard against low-overlap N-gram slowdowns
+    constexpr SpecConfig() noexcept = default;
+    explicit constexpr SpecConfig(uint32_t ng, uint32_t m = 0, bool adapt = true) noexcept
+        : ngram(ng), mtp(m), adaptive_ngram(adapt) {}
     bool enabled() const { return ngram > 0 || mtp > 0; }
 };
 
@@ -147,6 +151,10 @@ bool spec_decode(Engine& eng, Sampler& sampler, NgramDrafter& ng, const SpecConf
     std::vector<int32_t> batch;
     int32_t anchor = -1;
     uint32_t i = 0;
+    const uint32_t ng_floor = std::min(cfg.ngram, 2u);
+    uint32_t ng_k = cfg.ngram;
+    uint32_t ng_miss_streak = 0;
+    uint32_t ng_cooldown = 0;
     while (i < max_tokens) {
         int32_t x0 = anchor;
         anchor = -1;
@@ -165,7 +173,12 @@ bool spec_decode(Engine& eng, Sampler& sampler, NgramDrafter& ng, const SpecConf
         const uint32_t kmax = std::min(remaining > 0 ? remaining - 1 : 0u, room);
         SpecDraft dr;
         bool from_mtp = false;
-        if (kmax > 0 && cfg.ngram > 0) dr.tokens = ng.draft(std::min(cfg.ngram, kmax));
+        const bool in_cooldown = cfg.adaptive_ngram && cfg.ngram > 0 && ng_cooldown > 0;
+        if (kmax > 0 && cfg.ngram > 0 && !in_cooldown) {
+            const uint32_t lim = cfg.adaptive_ngram ? std::min(ng_k, kmax) : std::min(cfg.ngram, kmax);
+            const uint32_t min_m = (cfg.adaptive_ngram && ng_miss_streak >= 2) ? 4u : NgramDrafter::kMinMatch;
+            dr.tokens = ng.draft(lim, min_m);
+        }
         if (dr.tokens.empty() && kmax > 0 && cfg.mtp > 0 && np > 0 && eng.has_mtp() && eng.mtp_draft_ready()) {
             const uint32_t k = std::min(cfg.mtp, kmax);
             int32_t in = x0;
@@ -190,6 +203,7 @@ bool spec_decode(Engine& eng, Sampler& sampler, NgramDrafter& ng, const SpecConf
             from_mtp = true;
         }
         if (dr.tokens.empty()) {
+            if (in_cooldown) --ng_cooldown;
             const int32_t one[1] = {x0};
             if (!eng.forward(one, logits, err)) return false;
             continue;
@@ -206,6 +220,27 @@ bool spec_decode(Engine& eng, Sampler& sampler, NgramDrafter& ng, const SpecConf
         stats->accepted += vr.accepted;
         ++stats->verify_steps;
         ++(from_mtp ? stats->mtp_steps : stats->ngram_steps);
+        if (cfg.adaptive_ngram) {
+            if (from_mtp) {
+                if (in_cooldown) {
+                    const uint32_t emitted_toks = 1u + vr.accepted;
+                    ng_cooldown = ng_cooldown > emitted_toks ? ng_cooldown - emitted_toks : 0u;
+                }
+            } else if (vr.accepted >= 2 || vr.accepted == dr.tokens.size()) {
+                ng_miss_streak = 0;
+                ng_k = std::min(cfg.ngram, ng_k + 2u);
+            } else if (vr.accepted == 1) {
+                ng_miss_streak = 0;
+                ng_k = std::min(ng_k, std::max(ng_floor, cfg.ngram / 2u));
+            } else {
+                ++ng_miss_streak;
+                ng_k = std::max(ng_floor, ng_k / 2u);
+                if (ng_miss_streak >= 3) {
+                    const uint32_t shift = std::min<uint32_t>(ng_miss_streak - 3u, 2u);
+                    ng_cooldown = 4u << shift;
+                }
+            }
+        }
         uint32_t keep = vr.accepted;
         SpecAction end = SpecAction::Continue;
         for (uint32_t j = 0; j < vr.accepted; ++j) {
