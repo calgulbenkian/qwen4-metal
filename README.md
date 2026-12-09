@@ -32,6 +32,8 @@ Hard-coding this exact graph in C++20 + fused Metal shaders gives us:
 
 Built-in `--profile` guardrails: `macbook` and `studio` default to `max_ctx = 32768` (measured on the 48 GB M4 Pro: +1.08 GB GPU RAM, 22.45 GB resident, no decode slowdown); `m1-32gb` stays at `4096`. An explicit `--max-ctx N` always wins.
 
+`--kv-cache f32|f16|nvfp4` (default `f32`, numerically identical to earlier slices) selects the QSA KV cache storage: `f16` stores IEEE half K/V rows, `nvfp4` stores FP4 E2M1 nibbles with one FP16 scale per 16 elements (both keep FP16 pooled indexer keys and run fused Metal pack / attention kernels). The Block-4 indexer keeps only a 4-slot raw-key tail (2 KiB per layer) instead of a full-context raw-key cache. Measured for the 10 QSA layers (`tests/test_slice8.mm`): 1320 MiB (`f32`), 660 MiB (`f16`), 220 MiB (`nvfp4`) at 32K, and 880 MiB (`nvfp4`) at 128K. `GET /health` reports the active `kv_cache`.
+
 ## Private server (`--serve`, 127.0.0.1 only)
 
 - `GET /` Private Chat UI (zero external URLs): persistent "Context limit reached" banner after an automatic history reset, amber context meter + hint at 80% full, one-click **Continue** (after a `length` cutoff, thinking off) and **Handoff** (a ≤20-line Handoff Spec with an **Apply to System & Reset** button that loads it as the system prompt on a clean context).

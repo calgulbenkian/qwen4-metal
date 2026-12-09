@@ -796,9 +796,9 @@ struct Server::Impl {
         update_snapshot();
         touch();
         char buf[256];
-        std::snprintf(buf, sizeof(buf), "load: %s in %.2f s (gpu resident %.1f MB, max_ctx %u, ubatch %u)",
+        std::snprintf(buf, sizeof(buf), "load: %s in %.2f s (gpu resident %.1f MB, max_ctx %u, ubatch %u, kv_cache %s)",
                       model_name.c_str(), secs_since(t0), static_cast<double>(eng.allocated_bytes()) / 1048576.0,
-                      eng.max_ctx(), opt.engine.max_ubatch);
+                      eng.max_ctx(), opt.engine.max_ubatch, kv_cache_type_name(opt.engine.kv_cache));
         log(buf);
         kick_watchdog();
         return true;
@@ -1242,6 +1242,7 @@ struct Server::Impl {
         v.set("engram_cache_bytes", s_cache_bytes.load());
         v.set("n_past", s_n_past.load());
         v.set("max_ctx", opt.engine.max_ctx);
+        v.set("kv_cache", kv_cache_type_name(opt.engine.kv_cache));
         v.set("max_tokens", opt.max_tokens);
         v.set("idle_unload_sec", opt.idle_unload_sec);
         v.set("idle_seconds", s_busy.load() ? 0.0 : round3(idle_seconds()));
@@ -2030,9 +2031,10 @@ struct Server::Impl {
         accept_thread = std::thread([this] { accept_loop(); });
         char buf[256];
         std::snprintf(buf, sizeof(buf),
-                      "serve: listening on 127.0.0.1:%u (profile %s, idle-unload %u s, %s, max_ctx %u)",
+                      "serve: listening on 127.0.0.1:%u (profile %s, idle-unload %u s, %s, max_ctx %u, kv_cache %s)",
                       static_cast<unsigned>(port.load()), opt.profile.empty() ? "custom" : opt.profile.c_str(),
-                      opt.idle_unload_sec, opt.lazy_load ? "lazy-load" : "eager-load", opt.engine.max_ctx);
+                      opt.idle_unload_sec, opt.lazy_load ? "lazy-load" : "eager-load", opt.engine.max_ctx,
+                      kv_cache_type_name(opt.engine.kv_cache));
         log(buf);
         return true;
     }

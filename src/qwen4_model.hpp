@@ -21,8 +21,11 @@
 //  * save_snapshot() / restore_snapshot() copy the complete sequence state
 //    to / from host RAM (specs/SLICE-7-USABILITY-TOOLS-PREFILL.md §3.2):
 //    every GDN ssm + conv state, every PLE rolling conv state, the QSA
-//    k / v / idx_raw rows [0, n_past) and idx_pool blocks [0, n_past / ratio)
-//    (never the unused tail up to max_ctx), n_past and the n-gram history.
+//    k / v rows [0, n_past), the live indexer tail slots [0, n_past % ratio)
+//    and idx_pool blocks [0, n_past / ratio) (never the unused tail up to
+//    max_ctx), n_past and the n-gram history. FP32 segments live in `data`;
+//    the compact F16 / NVFP4 k / v / idx_pool bytes
+//    (specs/SLICE-8-KV-NVFP4-RING.md §3.4) live in `kv_bytes`.
 //    No GPU memory is used; forward(A) -> save -> reset -> restore ->
 //    forward(B) is bit-identical to forward(A) -> forward(B).
 //  * unload() releases every GPU buffer (context().allocated_bytes() == 0)
@@ -40,8 +43,13 @@
 
 #include "gguf.hpp"
 #include "metal_ctx.hpp"
+#include "metal_ops.hpp"
 
 namespace q4m {
+
+using mtl::KvCacheType;
+using mtl::kv_cache_type_name;
+using mtl::parse_kv_cache_type;
 
 struct EngineOptions {
     uint32_t max_ctx = 4096;     // KV / indexer cache capacity (tokens)
@@ -52,6 +60,9 @@ struct EngineOptions {
     // default) keeps the strict zero-RAM Engram: every row is an F_NOCACHE
     // pread and no cache memory exists.
     uint64_t engram_cache_bytes = 0;
+    // QSA KV cache storage (--kv-cache f32 | f16 | nvfp4). F32 keeps the
+    // Slice 3 numerics bit for bit.
+    KvCacheType kv_cache = KvCacheType::F32;
 };
 
 // Host-RAM copy of an engine's complete sequence state (see the contract
@@ -60,17 +71,21 @@ struct EngineSnapshot {
     uint64_t fingerprint = 0;      // model / layout identity (0 = empty snapshot)
     uint32_t n_past = 0;
     std::vector<int32_t> history;  // last (ngram_size - 1) tokens
-    std::vector<float> data;       // every state segment, in layer order
+    std::vector<float> data;       // every FP32 state segment, in layer order
+    std::vector<uint8_t> kv_bytes; // compact (F16 / NVFP4) QSA k / v / idx_pool segments, in layer order
 
     bool empty() const { return fingerprint == 0; }
-    // Host bytes held (data + history).
-    uint64_t host_bytes() const { return data.capacity() * sizeof(float) + history.capacity() * sizeof(int32_t); }
+    // Host bytes held (data + kv_bytes + history).
+    uint64_t host_bytes() const {
+        return data.capacity() * sizeof(float) + kv_bytes.capacity() + history.capacity() * sizeof(int32_t);
+    }
     // Frees all host memory (host_bytes() == 0 afterwards).
     void clear() {
         fingerprint = 0;
         n_past = 0;
         std::vector<int32_t>().swap(history);
         std::vector<float>().swap(data);
+        std::vector<uint8_t>().swap(kv_bytes);
     }
 };
 

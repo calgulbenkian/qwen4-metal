@@ -1599,10 +1599,297 @@ kernel void kernel_qsa_attn(device const float* q [[buffer(0)]],
 }
 )MSL";
 
+// ---------------------------------------------------------------------------
+// Part 6: Slice 8 compact QSA KV cache (specs/SLICE-8-KV-NVFP4-RING.md §3.3).
+// Same safe math mode and fp contract(off) as every kernel above.
+// ---------------------------------------------------------------------------
+const char* const kSrcKv = R"MSL(
+struct KvPackParams {
+    uint n_tok; uint src_stride; uint src_off; uint pos0; uint n_cols; uint n_kv; uint head_dim; uint head_bytes;
+};
+
+// FP4 E2M1 levels: bit 3 = sign, bits 0..2 = magnitude index.
+constant float kFp4E2M1[16] = {
+    0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+};
+
+// Nearest FP4 E2M1 level of a = |x| / scale (midpoint thresholds).
+inline uint fp4_e2m1_code(float x, float scale) {
+    const float a = fabs(x) / scale;
+    const uint m = a < 0.25f ? 0u
+                 : a < 0.75f ? 1u
+                 : a < 1.25f ? 2u
+                 : a < 1.75f ? 3u
+                 : a < 2.5f  ? 4u
+                 : a < 3.5f  ? 5u
+                 : a < 5.0f  ? 6u
+                 : 7u;
+    return (signbit(x) ? 8u : 0u) | m;
+}
+
+// FP32 rows -> FP16 rows: dst[(pos0 + t) * n_cols + i] = half(src[t * src_stride + src_off + i]).
+kernel void kernel_kv_pack_f16(device const float* src [[buffer(0)]],
+                               device half* dst [[buffer(1)]],
+                               constant KvPackParams& p [[buffer(2)]],
+                               uint gid [[thread_position_in_grid]]) {
+    if (gid >= p.n_cols * p.n_tok) return;
+    const uint t = gid / p.n_cols, i = gid % p.n_cols;
+    dst[(ulong(p.pos0) + t) * p.n_cols + i] = half(src[ulong(t) * p.src_stride + p.src_off + i]);
+}
+
+// FP32 rows -> packed NVFP4 heads. One thread per (t, kv head, 16-element
+// group): scale = half(amax / 6) (a non-finite element -> NaN scale and zero
+// nibbles; amax == 0 -> zero scale and nibbles; an underflowing positive
+// scale -> the smallest FP16 subnormal; an overflowing one saturates at the
+// largest finite FP16 so finite inputs never dequantize to NaN). Nibble
+// byte k of a head holds element 2k in bits [3:0] and 2k + 1 in [7:4]; the
+// FP16 scales follow at byte n_grp * 8 and the 4-byte pad is written as zero.
+kernel void kernel_kv_pack_nvfp4(device const float* src [[buffer(0)]],
+                                 device uchar* dst [[buffer(1)]],
+                                 constant KvPackParams& p [[buffer(2)]],
+                                 uint gid [[thread_position_in_grid]]) {
+    const uint n_grp = p.head_dim / 16u;
+    const uint per_tok = p.n_kv * n_grp;
+    if (gid >= per_tok * p.n_tok) return;
+    const uint t = gid / per_tok, r = gid % per_tok, kvh = r / n_grp, g = r % n_grp;
+    device const float* s = src + ulong(t) * p.src_stride + p.src_off + ulong(kvh) * p.head_dim + g * 16u;
+    float x[16];
+    float amax = 0.0f;
+    bool finite = true;
+    for (uint j = 0; j < 16u; ++j) {
+        x[j] = s[j];
+        finite = finite && isfinite(x[j]);
+        amax = max(amax, fabs(x[j]));
+    }
+    half sh = half(0.0f);
+    uint w0 = 0u, w1 = 0u;
+    if (!finite) {
+        sh = as_type<half>(ushort(0x7E00));  // canonical quiet NaN
+    } else if (amax > 0.0f) {
+        sh = half(amax / 6.0f);
+        if (sh == half(0.0f)) sh = as_type<half>(ushort(1));        // smallest FP16 subnormal
+        if (isinf(sh)) sh = as_type<half>(ushort(0x7BFF));           // largest finite FP16
+        const float sc = float(sh);
+        for (uint j = 0; j < 8u; ++j) w0 |= fp4_e2m1_code(x[j], sc) << (4u * j);
+        for (uint j = 0; j < 8u; ++j) w1 |= fp4_e2m1_code(x[8u + j], sc) << (4u * j);
+    }
+    device uchar* hb = dst + (ulong(p.pos0) + t) * (ulong(p.n_kv) * p.head_bytes) + ulong(kvh) * p.head_bytes;
+    device uint* nw = (device uint*)(hb + g * 8u);
+    nw[0] = w0;
+    nw[1] = w1;
+    device half* scales = (device half*)(hb + n_grp * 8u);
+    scales[g] = sh;
+    if (g + 1u == n_grp && (n_grp & 1u) != 0u) scales[n_grp] = as_type<half>(ushort(0));
+}
+
+// kernel_index_score over an FP16 pooled-key cache (each key element widened
+// to float before the FP32 dot product).
+kernel void kernel_index_score_f16(device const float* q [[buffer(0)]],
+                                   device const half* kp [[buffer(1)]],
+                                   device float* scores [[buffer(2)]],
+                                   constant ScoreParams& p [[buffer(3)]],
+                                   uint2 gid [[thread_position_in_grid]]) {
+    const uint b = gid.x, t = gid.y;
+    if (b >= p.nb || t >= p.n_tok) return;
+    const uint n_pool = (p.pos0 + t + 1) / p.ratio;
+    device float* so = scores + ulong(t) * p.nb + b;
+    if (b >= n_pool) {
+        *so = -INFINITY;
+        return;
+    }
+    device const half* kr = kp + ulong(b) * p.dim;
+    float acc = 0.0f;
+    for (uint h = 0; h < p.n_heads; ++h) {
+        device const float* qr = q + (ulong(t) * p.n_heads + h) * p.dim;
+        float d = 0.0f;
+        for (uint i = 0; i < p.dim; ++i) d += qr[i] * float(kr[i]);
+        acc += max(d, 0.0f);
+    }
+    const float s = acc * p.scale;
+    *so = s == 0.0f ? 0.0f : s;  // canonical +0 for exact ties
+}
+
+// KV readers for the compact attention kernels. `base` points at kv head
+// kvh of cell 0; `stride` is the cell (row) stride in elements (f16) or bytes
+// (nvfp4). ld4(c, o) reads dims [o, o + 4) (o % 4 == 0), ld1(c, i) dim i.
+struct QsaKvF16 {
+    device const half* base;
+    ulong stride;
+    float4 ld4(uint c, uint o) const { return float4(*(device const packed_half4*)(base + ulong(c) * stride + o)); }
+    float ld1(uint c, uint i) const { return float(base[ulong(c) * stride + i]); }
+};
+
+struct QsaKvNvfp4 {
+    device const uchar* base;
+    ulong stride;
+    uint nib_bytes;  // (head_dim / 16) * 8: the FP16 group scales start here
+    float4 ld4(uint c, uint o) const {
+        device const uchar* hb = base + ulong(c) * stride;
+        const uint u = uint(*(device const ushort*)(hb + (o >> 1)));
+        const float s = float(*(device const half*)(hb + nib_bytes + (o >> 4) * 2u));
+        return float4(kFp4E2M1[u & 0xFu], kFp4E2M1[(u >> 4) & 0xFu], kFp4E2M1[(u >> 8) & 0xFu],
+                      kFp4E2M1[(u >> 12) & 0xFu]) * s;
+    }
+    float ld1(uint c, uint i) const {
+        device const uchar* hb = base + ulong(c) * stride;
+        const uint code = (uint(hb[i >> 1]) >> ((i & 1u) * 4u)) & 0xFu;
+        return kFp4E2M1[code] * float(*(device const half*)(hb + nib_bytes + (i >> 4) * 2u));
+    }
+};
+
+// The kernel_qsa_attn algorithm (same QSA_NSG FlashDecoding partition,
+// online softmax with precise::exp, fixed-order merge skipping empty
+// partials, NaN propagation), reading K / V through a compact KV reader.
+// head_dim == 256: lane owns dims [4 lane, 4 lane + 4) and
+// [128 + 4 lane, 128 + 4 lane + 4); otherwise dims lane + 32 m.
+template <typename KV>
+inline void qsa_attn_compact(KV kr, KV vr, device const float* q, device const uint* mask,
+                             device const float* gsrc, device float* out, constant AttnParams& p, uint h, uint t,
+                             ushort tid, ushort sgid, ushort lane, threadgroup float* sm_mx,
+                             threadgroup float* sm_l, threadgroup float4* sm_acc4) {
+    threadgroup float* sm_acc = (threadgroup float*)sm_acc4;
+    const uint pos = p.pos0 + t;
+    const uint n_pool = p.use_mask != 0u ? (pos + 1) / p.ratio : 0u;
+    const uint tail0 = n_pool * p.ratio;
+    device const uint* mrow = mask + ulong(t) * p.nb;
+    device const float* qr = q + (ulong(t) * p.n_head + h) * p.hd;
+    device const float* gr = gsrc + (ulong(t) * p.gate_stride + ulong(h) * p.gate_head_stride + p.gate_off);
+    device float* orow = out + (ulong(t) * p.n_head + h) * p.hd;
+    float mx = -INFINITY, l = 0.0f;
+    float w[QSA_NSG];
+
+    if (p.hd == QSA_TILE) {
+        const uint o0 = uint(lane) * 4u, o1 = QSA_TILE / 2 + uint(lane) * 4u;
+        const float4 q0 = qsa_ld4(qr + o0), q1 = qsa_ld4(qr + o1);
+        float4 a0 = float4(0.0f), a1 = float4(0.0f);
+        for (uint c = uint(sgid); c <= pos; c += QSA_NSG) {
+            if (c < tail0 && mrow[c / p.ratio] == 0u) continue;
+            const float d = qsa_dot4(q1, kr.ld4(c, o1), qsa_dot4(q0, kr.ld4(c, o0), 0.0f));
+            const float sc = simd_sum(d) * p.scale;
+            const float nm = max(mx, sc);
+            const float corr = precise::exp(mx - nm);
+            const float pe = precise::exp(sc - nm);
+            l = fma(l, corr, pe);
+            a0 = fma(float4(pe), vr.ld4(c, o0), a0 * corr);
+            a1 = fma(float4(pe), vr.ld4(c, o1), a1 * corr);
+            mx = nm;
+        }
+        if (lane == 0) {
+            sm_mx[sgid] = mx;
+            sm_l[sgid] = l;
+        }
+        sm_acc4[(uint(sgid) * QSA_TILE + o0) / 4] = a0;
+        sm_acc4[(uint(sgid) * QSA_TILE + o1) / 4] = a1;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float L = qsa_merge_weights(sm_mx, sm_l, w);
+        float num = 0.0f;
+        for (uint s = 0; s < QSA_NSG; ++s) num = fma(w[s], sm_acc[s * QSA_TILE + tid], num);
+        orow[tid] = (num / L) * sigmoid_f(gr[tid]);
+        return;
+    }
+
+    const uint per = (p.hd + SIMD_W - 1) / SIMD_W;
+    float qv[ATT_PER], acc[ATT_PER];
+    for (uint m = 0; m < ATT_PER; ++m) {
+        const uint i = lane + SIMD_W * m;
+        qv[m] = (m < per && i < p.hd) ? qr[i] : 0.0f;
+        acc[m] = 0.0f;
+    }
+    for (uint c = uint(sgid); c <= pos; c += QSA_NSG) {
+        if (c < tail0 && mrow[c / p.ratio] == 0u) continue;
+        float d = 0.0f;
+        for (uint m = 0; m < ATT_PER; ++m) {
+            const uint i = lane + SIMD_W * m;
+            if (m < per && i < p.hd) d = fma(qv[m], kr.ld1(c, i), d);
+        }
+        const float sc = simd_sum(d) * p.scale;
+        const float nm = max(mx, sc);
+        const float corr = precise::exp(mx - nm);
+        const float pe = precise::exp(sc - nm);
+        l = fma(l, corr, pe);
+        for (uint m = 0; m < ATT_PER; ++m) {
+            const uint i = lane + SIMD_W * m;
+            if (m < per && i < p.hd) acc[m] = fma(pe, vr.ld1(c, i), acc[m] * corr);
+        }
+        mx = nm;
+    }
+    if (lane == 0) {
+        sm_mx[sgid] = mx;
+        sm_l[sgid] = l;
+    }
+    float L = 0.0f;
+    for (uint base = 0; base < p.hd; base += QSA_TILE) {  // uniform: <= 2 passes
+        for (uint m = 0; m < ATT_PER; ++m) {
+            const uint i = lane + SIMD_W * m;
+            if (m < per && i >= base && i < base + QSA_TILE && i < p.hd) sm_acc[uint(sgid) * QSA_TILE + (i - base)] = acc[m];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (base == 0) L = qsa_merge_weights(sm_mx, sm_l, w);
+        const uint i = base + tid;
+        if (i < p.hd) {
+            float num = 0.0f;
+            for (uint s = 0; s < QSA_NSG; ++s) num = fma(w[s], sm_acc[s * QSA_TILE + tid], num);
+            orow[i] = (num / L) * sigmoid_f(gr[i]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);  // before the next pass reuses sm_acc
+    }
+}
+
+// QSA attention over an FP16 KV cache [max_ctx, n_kv, head_dim] (halfs).
+kernel void kernel_qsa_attn_f16(device const float* q [[buffer(0)]],
+                                device const half* kc [[buffer(1)]],
+                                device const half* vc [[buffer(2)]],
+                                device const uint* mask [[buffer(3)]],
+                                device const float* gsrc [[buffer(4)]],
+                                device float* out [[buffer(5)]],
+                                constant AttnParams& p [[buffer(6)]],
+                                uint2 tg [[threadgroup_position_in_grid]],
+                                ushort tid [[thread_index_in_threadgroup]],
+                                ushort sgid [[simdgroup_index_in_threadgroup]],
+                                ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float sm_mx[QSA_NSG], sm_l[QSA_NSG];
+    threadgroup float4 sm_acc4[QSA_NSG * QSA_TILE / 4];
+    const uint h = tg.x, t = tg.y;
+    if (h >= p.n_head || t >= p.n_tok) return;  // uniform per threadgroup
+    const uint kvh = h / (p.n_head / p.n_kv);
+    const ulong stride = ulong(p.n_kv) * p.hd;
+    const QsaKvF16 kr{kc + ulong(kvh) * p.hd, stride};
+    const QsaKvF16 vr{vc + ulong(kvh) * p.hd, stride};
+    qsa_attn_compact(kr, vr, q, mask, gsrc, out, p, h, t, tid, sgid, lane, sm_mx, sm_l, sm_acc4);
+}
+
+// QSA attention over a packed NVFP4 KV cache [max_ctx, n_kv, head_bytes].
+kernel void kernel_qsa_attn_nvfp4(device const float* q [[buffer(0)]],
+                                  device const uchar* kc [[buffer(1)]],
+                                  device const uchar* vc [[buffer(2)]],
+                                  device const uint* mask [[buffer(3)]],
+                                  device const float* gsrc [[buffer(4)]],
+                                  device float* out [[buffer(5)]],
+                                  constant AttnParams& p [[buffer(6)]],
+                                  uint2 tg [[threadgroup_position_in_grid]],
+                                  ushort tid [[thread_index_in_threadgroup]],
+                                  ushort sgid [[simdgroup_index_in_threadgroup]],
+                                  ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float sm_mx[QSA_NSG], sm_l[QSA_NSG];
+    threadgroup float4 sm_acc4[QSA_NSG * QSA_TILE / 4];
+    const uint h = tg.x, t = tg.y;
+    if (h >= p.n_head || t >= p.n_tok) return;  // uniform per threadgroup
+    const uint kvh = h / (p.n_head / p.n_kv);
+    const uint n_grp = p.hd / 16u;
+    const uint nib = n_grp * 8u;
+    const uint head_bytes = nib + ((n_grp * 2u + 3u) / 4u) * 4u;
+    const ulong stride = ulong(p.n_kv) * head_bytes;
+    const QsaKvNvfp4 kr{kc + ulong(kvh) * head_bytes, stride, nib};
+    const QsaKvNvfp4 vr{vc + ulong(kvh) * head_bytes, stride, nib};
+    qsa_attn_compact(kr, vr, q, mask, gsrc, out, p, h, t, tid, sgid, lane, sm_mx, sm_l, sm_acc4);
+}
+)MSL";
+
 }  // namespace
 
 const std::string& metal_shader_source() {
-    static const std::string src = std::string(kSrcPrelude) + kSrcMatmul + kSrcNorm + kSrcMoePle + kSrcForward;
+    static const std::string src = std::string(kSrcPrelude) + kSrcMatmul + kSrcNorm + kSrcMoePle + kSrcForward + kSrcKv;
     return src;
 }
 
@@ -1670,6 +1957,12 @@ const std::vector<std::string>& metal_forward_kernel_names() {
         }
         return v;
     }();
+    return names;
+}
+
+const std::vector<std::string>& metal_kv_kernel_names() {
+    static const std::vector<std::string> names = {"kernel_kv_pack_f16", "kernel_kv_pack_nvfp4", "kernel_index_score_f16",
+                                                   "kernel_qsa_attn_f16", "kernel_qsa_attn_nvfp4"};
     return names;
 }
 
