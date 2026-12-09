@@ -59,6 +59,14 @@ details.reasoning summary { cursor: pointer; color: var(--muted); font-size: 12p
 @keyframes blink { 50% { opacity: 0; } }
 .meta { margin-top: 6px; color: var(--muted); font: 11px var(--mono); }
 .error { color: var(--bad); }
+.cutoff {
+  margin-top: 6px; padding: 4px 8px; border-left: 2px solid var(--warn); color: var(--warn); font-size: 12px;
+}
+select {
+  background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px;
+  padding: 3px 6px; font: 12px var(--mono);
+}
+select:focus { outline: none; border-color: var(--accent); }
 .composer { border-top: 1px solid var(--border); background: var(--panel); padding: 10px 16px; }
 .composer-inner { max-width: 980px; margin: 0 auto; display: flex; flex-direction: column; gap: 8px; }
 textarea {
@@ -108,6 +116,15 @@ footer b { color: var(--text); font-weight: 500; }
     <textarea id="input" rows="3" placeholder="Message&hellip;  Enter or Cmd/Ctrl+Enter to send, Shift+Enter for a newline, Esc to stop"></textarea>
     <div class="row">
       <label class="toggle"><input type="checkbox" id="think" checked> Thinking</label>
+      <label class="toggle" for="max-tokens">Max tokens
+        <select id="max-tokens" title="Tokens generated per reply (reasoning included)">
+          <option value="512">512</option>
+          <option value="1024">1024</option>
+          <option value="2048">2048</option>
+          <option value="4096" selected>4096</option>
+          <option value="8192">8192</option>
+        </select>
+      </label>
       <span class="hint" id="hint"></span>
       <span class="spacer"></span>
       <button id="send" class="primary">Send</button>
@@ -131,6 +148,7 @@ footer b { color: var(--text); font-weight: 500; }
   var $ = function (id) { return document.getElementById(id); };
   var log = $('log'), input = $('input'), sendBtn = $('send'), stopBtn = $('stop');
   var resetBtn = $('reset'), unloadBtn = $('unload'), thinkBox = $('think'), sysBox = $('system');
+  var maxTokSel = $('max-tokens'), maxTokSynced = false;
   var busy = false, current = null, health = null, pollTimer = 0;
   var lastPrefill = null, lastDecode = null;
 
@@ -147,6 +165,24 @@ footer b { color: var(--text); font-weight: 500; }
   function setBusy(b) {
     busy = b;
     sendBtn.disabled = b; stopBtn.disabled = !b; resetBtn.disabled = b; unloadBtn.disabled = b;
+    maxTokSel.disabled = b;
+  }
+
+  // Selects the server's --max-tokens default once (adding it as an option
+  // when it is not one of the presets).
+  function syncMaxTokens(v) {
+    var n = Math.floor(Number(v));
+    if (!(n > 0)) return;
+    var want = String(n), found = false;
+    for (var i = 0; i < maxTokSel.options.length; ++i) {
+      if (maxTokSel.options[i].value === want) found = true;
+    }
+    if (!found) {
+      var opt = el('option', null, want + ' (server default)');
+      opt.value = want;
+      maxTokSel.appendChild(opt);
+    }
+    maxTokSel.value = want;
   }
   function hint(msg) { setText('hint', msg || ''); }
   function scrollDown() { log.scrollTop = log.scrollHeight; }
@@ -229,10 +265,26 @@ footer b { color: var(--text); font-weight: 500; }
       t.ans.classList.remove('pending');
       lastPrefill = j.prefill_tps; lastDecode = j.decode_tps;
       var why = j.finish === 'stop' ? '' : ' • ' + j.finish;
+      var cut = null;
+      if (j.finish === 'length') {
+        var ctxFull = Number(j.n_past) >= Number(j.max_ctx);
+        var limit = ctxFull ? 'context limit' : 'max_tokens limit';
+        if (split(t.text, t.think).open) {
+          cut = 'Stopped at ' + limit + ' during Reasoning (before final answer) — ' +
+            (ctxFull ? 'reset the conversation or uncheck Thinking' : 'raise Max tokens or uncheck Thinking');
+          why = ' • hit ' + limit + ' inside reasoning';
+        } else {
+          why = ' • hit ' + limit + (ctxFull ? ' (reset the conversation)' : ' (raise Max tokens or continue)');
+        }
+      }
       t.meta.textContent = j.prompt_tokens + ' prompt + ' + j.completion_tokens + ' generated tok • prefill ' +
         rate(j.prefill_tps) + ' tok/s • decode ' + rate(j.decode_tps) + ' tok/s • ctx ' + j.n_past + '/' +
         j.max_ctx + why;
       render(t);
+      if (cut !== null) {
+        var note = el('div', 'cutoff', cut);
+        t.ans.parentNode.insertBefore(note, t.meta);
+      }
     } else if (ev === 'error') {
       showError(t, String(j.error || 'generation failed'));
     }
@@ -242,7 +294,7 @@ footer b { color: var(--text); font-weight: 500; }
     var msg = input.value;
     if (busy || msg.trim().length === 0) return;
     var think = thinkBox.checked;
-    var body = { message: msg, think: think };
+    var body = { message: msg, think: think, max_tokens: Number(maxTokSel.value) };
     if (sysBox.value.trim().length > 0) body.system = sysBox.value;
     setBusy(true);
     hint('');
@@ -310,6 +362,7 @@ footer b { color: var(--text); font-weight: 500; }
 
   function renderHealth(h) {
     health = h;
+    if (!maxTokSynced && h.max_tokens) { syncMaxTokens(h.max_tokens); maxTokSynced = true; }
     setText('pill-model', h.model || 'model');
     setText('pill-profile', h.profile || 'custom');
     var dot = $('dot');

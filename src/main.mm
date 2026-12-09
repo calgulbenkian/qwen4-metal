@@ -144,7 +144,7 @@ struct GenOptions {
     bool serve = false;
     bool think = true;
     bool raw = false;
-    uint32_t max_tokens = 512;
+    uint32_t max_tokens = 4096;
     q4m::EngineOptions engine;
     q4m::SamplerParams sampling;
     // Host profile + explicit guardrail flags, resolved after parsing so an
@@ -168,7 +168,7 @@ void usage(FILE* f) {
                  "  --system <text>     system message (chat template)\n"
                  "  --think | --no-think  enable / disable the <think> block (default: --think)\n"
                  "  --raw               feed --prompt verbatim (no chat template)\n"
-                 "  --max-tokens N      tokens to generate per reply (default 512)\n"
+                 "  --max-tokens N      tokens to generate per reply (default 4096)\n"
                  "  --max-ctx N         context capacity in tokens (default 4096)\n"
                  "  --ubatch N          prefill micro-batch tokens (default 256)\n"
                  "  --temp F --top-p F --min-p F --top-k N --seed N\n"

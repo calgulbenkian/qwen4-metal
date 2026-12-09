@@ -9,10 +9,15 @@ namespace {
 constexpr uint64_t kGiB = 1024ull * 1024ull * 1024ull;
 
 constexpr std::array<HostProfile, 3> kProfiles = {{
-    {"macbook", "48 GB M4 Pro MacBook", 38 * kGiB, 6 * kGiB, 8192, 256, 0},
+    {"macbook", "48 GB M4 Pro MacBook", 38 * kGiB, 2 * kGiB, 8192, 256, 0},
     // 19.5 GiB exactly = 20937965568 bytes.
-    {"m1-32gb", "2021 16\" M1 Max 32 GB + 4 TB NVMe", 39 * kGiB / 2, 6 * kGiB, 4096, 128, 300},
-    {"studio", "Mac Studio M3 Ultra 96 GB (coexists with Ollama)", 38 * kGiB, 42 * kGiB, 8192, 256, 120},
+    {"m1-32gb", "2021 16\" M1 Max 32 GB + 4 TB NVMe", 39 * kGiB / 2, 2 * kGiB, 4096, 128, 300},
+    // min_free_ram_bytes is a POST-load floor: upload_tensor checks
+    // available >= floor + request on every tensor, so loading the 20.4 GiB
+    // Q4_K_M needs ~floor + 20.4 GiB available up front. 16 GiB on the Studio
+    // (~37 GiB available before load) still refuses while Ollama holds a large
+    // model and loads cleanly with ~23 GiB headroom when Ollama is idle.
+    {"studio", "Mac Studio M3 Ultra 96 GB (coexists with Ollama)", 38 * kGiB, 16 * kGiB, 8192, 256, 120},
 }};
 
 static_assert(39 * kGiB / 2 == 20937965568ull, "m1-32gb GPU cap must be 19.5 GiB");

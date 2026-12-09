@@ -115,10 +115,14 @@ bool host_available_ram_bytes(uint64_t* out, std::string* err) {
         set_err(err, "host_available_ram_bytes: host_statistics64 failed");
         return false;
     }
-    const uint64_t pages = static_cast<uint64_t>(vs.free_count) + static_cast<uint64_t>(vs.inactive_count) +
-                           static_cast<uint64_t>(vs.speculative_count);
-    uint64_t bytes = 0;
-    if (!checked_mul_u64(pages, static_cast<uint64_t>(page), &bytes)) {
+    // Reclaimable without swapping: free + inactive + speculative + purgeable
+    // pages (purgeable volatile memory, e.g. GPU/driver caches, is dropped by
+    // the kernel before any compression or swap).
+    uint64_t pages = 0, bytes = 0;
+    if (!checked_add_u64(static_cast<uint64_t>(vs.free_count), static_cast<uint64_t>(vs.inactive_count), &pages) ||
+        !checked_add_u64(pages, static_cast<uint64_t>(vs.speculative_count), &pages) ||
+        !checked_add_u64(pages, static_cast<uint64_t>(vs.purgeable_count), &pages) ||
+        !checked_mul_u64(pages, static_cast<uint64_t>(page), &bytes)) {
         set_err(err, "host_available_ram_bytes: overflow");
         return false;
     }
@@ -191,6 +195,7 @@ MetalContext::MetalContext() = default;
 
 MetalContext::~MetalContext() {
     if (impl_ && impl_->in_batch) abort_batch();
+    release_scratch_arena();
 }
 
 bool MetalContext::device_available() {
@@ -283,10 +288,12 @@ bool MetalContext::init(std::string* err, uint64_t max_gpu_bytes, uint64_t min_f
             set_err(err, "metal: shader compilation failed: " + ns_err(e));
             return false;
         }
-        // Slice 2 core inventory + Slice 3 forward-pass kernels (the core list
-        // stays pinned at its Slice 2 size by tests/test_slice2.mm).
+        // Slice 2 core inventory + Slice 3 forward-pass kernels + Slice 5
+        // decode kernels (the first two lists stay pinned at their Slice 2 /
+        // Slice 3 sizes by tests/test_slice2.mm and tests/test_slice3.mm).
         std::vector<std::string> all_names = metal_kernel_names();
         all_names.insert(all_names.end(), metal_forward_kernel_names().begin(), metal_forward_kernel_names().end());
+        all_names.insert(all_names.end(), metal_perf_kernel_names().begin(), metal_perf_kernel_names().end());
         for (const std::string& name : all_names) {
             NSString* nsname = [NSString stringWithUTF8String:name.c_str()];
             id<MTLFunction> fn = [impl->library newFunctionWithName:nsname];
@@ -398,7 +405,7 @@ bool MetalContext::upload(const void* src, uint64_t bytes, MetalBuffer* out, std
     return true;
 }
 
-bool MetalContext::alloc_scratch(uint64_t bytes, const MetalBuffer** out, std::string* err) {
+bool MetalContext::alloc_scratch(uint64_t bytes, const MetalBuffer** out, std::string* err, bool zero) {
     if (!out) {
         set_err(err, "metal: alloc_scratch: null output");
         return false;
@@ -409,9 +416,97 @@ bool MetalContext::alloc_scratch(uint64_t bytes, const MetalBuffer** out, std::s
         return false;
     }
     auto buf = std::make_unique<MetalBuffer>();
-    if (!alloc(bytes, buf.get(), err)) return false;
+    void* handle = nullptr;
+    void* contents = nullptr;
+    uint64_t charged = 0;
+    if (!alloc_raw(impl_, bytes, zero, err, &handle, &contents, &charged)) return false;
+    buf->owner_ = impl_;
+    buf->handle_ = handle;
+    buf->contents_ = contents;
+    buf->bytes_ = bytes;
+    buf->charged_ = charged;
     *out = buf.get();
     impl_->scratch.push_back(std::move(buf));
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Scratch arena
+// ---------------------------------------------------------------------------
+bool MetalContext::reserve_scratch_arena(uint64_t bytes, std::string* err) {
+    if (!impl_) {
+        set_err(err, "metal: context not initialized");
+        return false;
+    }
+    if (impl_->in_batch) {
+        set_err(err, "metal: reserve_scratch_arena inside a batch");
+        return false;
+    }
+    release_scratch_arena();
+    if (bytes == 0) {
+        set_err(err, "metal: reserve_scratch_arena: zero bytes");
+        return false;
+    }
+    uint64_t rounded = 0;
+    if (!checked_add_u64(bytes, kArenaAlign - 1, &rounded)) {
+        set_err(err, "metal: reserve_scratch_arena: size overflow");
+        return false;
+    }
+    rounded -= rounded % kArenaAlign;
+    void* handle = nullptr;
+    void* contents = nullptr;
+    uint64_t charged = 0;
+    if (!alloc_raw(impl_, rounded, false, err, &handle, &contents, &charged)) return false;
+    arena_.owner_ = impl_;
+    arena_.handle_ = handle;
+    arena_.contents_ = contents;
+    arena_.bytes_ = rounded;
+    arena_.charged_ = charged;
+    arena_cursor_ = 0;
+    return true;
+}
+
+void MetalContext::release_scratch_arena() {
+    arena_.release();
+    arena_cursor_ = 0;
+}
+
+uint64_t MetalContext::scratch_arena_bytes() const { return arena_.valid() ? arena_.bytes() : 0; }
+uint64_t MetalContext::arena_mark() const { return arena_cursor_; }
+
+void MetalContext::arena_rewind(uint64_t mark) {
+    if (mark <= arena_cursor_) arena_cursor_ = mark;
+}
+
+uint64_t MetalContext::arena_fallbacks() const { return arena_fallbacks_; }
+
+bool MetalContext::alloc_arena_scratch(uint64_t bytes, MetalBinding* out, std::string* err) {
+    if (!out) {
+        set_err(err, "metal: alloc_arena_scratch: null output");
+        return false;
+    }
+    *out = MetalBinding();
+    if (!impl_ || !impl_->in_batch) {
+        set_err(err, "metal: alloc_arena_scratch requires an active batch");
+        return false;
+    }
+    if (bytes == 0) {
+        set_err(err, "metal: zero-byte allocation");
+        return false;
+    }
+    if (arena_.valid()) {
+        const uint64_t cap = arena_.bytes();
+        const uint64_t start = (arena_cursor_ + kArenaAlign - 1) / kArenaAlign * kArenaAlign;  // cursor <= cap
+        if (start <= cap && bytes <= cap - start) {
+            *out = MetalBinding(arena_, start, bytes);
+            arena_cursor_ = start + bytes;
+            return true;
+        }
+    }
+    const MetalBuffer* buf = nullptr;
+    if (!alloc_scratch(bytes, &buf, err, false)) return false;
+    ++arena_fallbacks_;
+    *out = MetalBinding(*buf, 0, bytes);
     return true;
 }
 
@@ -529,6 +624,7 @@ bool MetalContext::begin_batch(std::string* err) {
     impl_->in_batch = true;
     impl_->poisoned = false;
     impl_->poison_msg.clear();
+    arena_cursor_ = 0;  // the previous batch has completed or was never committed
     return true;
 }
 
