@@ -43,6 +43,35 @@
 //  * unload() releases every GPU buffer (context().allocated_bytes() == 0)
 //    and closes the Engram file (freeing the opt-in Engram row cache);
 //    load() may be called again afterwards.
+//  * Speculative decoding (specs/SLICE-10-SPECULATIVE.md §3.2), off by
+//    default (spec_max_draft == 0 and enable_mtp == false allocate nothing
+//    and run the exact Slice 9 path):
+//    - forward_verify(tokens) runs T = 2 .. spec_max_draft + 1 tokens in one
+//      command buffer (all T logits), capturing every GDN ssm / conv, PLE
+//      conv state after each step t < T - 1 (kernel_*_snap) and every QSA
+//      indexer idx_chunk into the VerifyStepCache, then holds the engine in
+//      a verify-pending state: forward(), forward_verify(), save_snapshot(),
+//      restore_snapshot() and the MTP calls fail closed until
+//      commit_verify() or reset_state().
+//    - commit_verify(a) keeps tokens[0 .. a] (a in [0, T - 1]): a == T - 1
+//      keeps the live state; otherwise every recurrent state is restored
+//      from snapshot step a by memcpy, every QSA layer's K / V rows and
+//      pooled blocks past the new n_past are zeroed and its indexer tail
+//      ring rebuilt from idx_chunk -- O(1), no replay forward pass, the same
+//      for F32 / F16 / NVFP4 KV caches.
+//    - enable_mtp loads the trailing MTP block blk.<base_layers()> (QSA +
+//      MoE with nextn.{enorm, hnorm, eh_proj, hc_head_*}; merged or separate
+//      attn_qkv / hc_*_down_inject / ffn_gate_up_exps layouts) plus its own
+//      QSA cache; it fails closed on a GGUF without one. The MTP cache row j
+//      holds the pair (base hidden h_j, token t_{j+1}); forward() /
+//      commit_verify() capture the post-last-base-layer 4-stream hidden
+//      states and sync those rows eagerly (an MTP failure disables MTP
+//      until reset_state() without touching the base state).
+//      mtp_draft_step() runs [enorm(e) | hnorm(h)] -> eh_proj -> blk.<base>
+//      -> nextn.hc_head -> output.weight at mtp_pos; its rows are tentative
+//      and rolled back (K / V, pooled blocks, tail ring from the MTP
+//      idx_chunk) by the next sync. The MTP state is not part of snapshots:
+//      restore_snapshot() restarts MTP rows at the restored n_past.
 //
 // Pure C++ header (no Objective-C).
 #pragma once
@@ -85,6 +114,15 @@ struct EngineOptions {
     // GPU's layer-0 work (§3.4.5). Bit-identical either way; false runs the
     // synchronous gather (ablation / tests).
     bool overlap_engram_prefetch = true;
+    // Speculative decoding (specs/SLICE-10-SPECULATIVE.md §3.2). Maximum
+    // draft tokens per forward_verify (0..16; 0 = off: no VerifyStepCache
+    // bytes). Sizes spec_max_draft per-step snapshot slots per recurrent
+    // layer plus a (spec_max_draft + 1) * n_vocab verify logits buffer.
+    uint32_t spec_max_draft = 0;
+    // Load the trailing MTP block (blk.<base_layers()>) for mtp_draft_step
+    // (false = off: no MTP weight / KV bytes). Fails closed when the GGUF has
+    // no nextn layer or any MTP tensor is missing.
+    bool enable_mtp = false;
 };
 
 // Host-RAM copy of an engine's complete sequence state (see the contract
@@ -121,7 +159,11 @@ struct EngineLayout {
     uint32_t ssm_a_plain = 0;  // layers whose ssm_a tensor has no ".weight" suffix
     std::vector<uint32_t> ple_layers;
     bool tied_output = false;
-    uint64_t weight_bytes = 0;  // uploaded weight bytes
+    uint64_t weight_bytes = 0;  // uploaded weight bytes (base model; MTP weights excluded)
+    // Slice 10: the MTP block was loaded (EngineOptions::enable_mtp) and its
+    // uploaded weight bytes (0 when not loaded).
+    bool mtp = false;
+    uint64_t mtp_weight_bytes = 0;
 };
 
 class Qwen4Engine {
@@ -186,6 +228,41 @@ public:
     // T == 1 decode steps that overlapped the Engram gather with layer 0
     // since load (diagnostics / tests).
     uint64_t engram_prefetch_overlaps() const;
+
+    // ---- Slice 10 speculative decoding (see the contract above) -----------
+    // Runs tokens (2 <= T <= spec_max_draft + 1, n_past + T <= max_ctx) in
+    // one batched pass; *all_logits receives T * n_vocab floats.
+    bool forward_verify(std::span<const int32_t> tokens, std::vector<float>* all_logits, std::string* err);
+    // Keeps tokens[0 .. accept_draft] of the pending verify (accept_draft in
+    // [0, T - 1]); out of range fails closed and leaves the verify pending.
+    bool commit_verify(uint32_t accept_draft, std::string* err);
+    bool verify_pending() const;
+    // GPU bytes of the VerifyStepCache + verify logits buffer (0 when
+    // spec_max_draft == 0).
+    uint64_t spec_cache_bytes() const;
+
+    // True iff the MTP block and its KV cache are loaded.
+    bool has_mtp() const;
+    // GPU bytes of the MTP weights, KV cache and buffers (0 when not loaded).
+    uint64_t mtp_bytes() const;
+    // True when mtp_draft_step(.., use_base_hidden = true) can run now (MTP
+    // healthy, no verify pending, a base hidden state for n_past - 1).
+    bool mtp_draft_ready() const;
+    // Committed MTP cache rows (pairs synced from base hidden states).
+    uint32_t mtp_n_past() const;
+    // One MTP draft step: use_base_hidden == true reads the saved base hidden
+    // state of the last committed token (mtp_pos must be n_past - 1);
+    // false chains from the previous step's post-block state (mtp_pos must
+    // be the previous mtp_pos + 1). next_tok is the token following that
+    // hidden state; *draft_logits receives n_vocab floats.
+    bool mtp_draft_step(int32_t next_tok, uint32_t mtp_pos, bool use_base_hidden, std::vector<float>* draft_logits,
+                        std::string* err);
+    // Rolls back tentative draft rows and syncs the MTP cache with the
+    // committed base sequence (committed_n_past must equal n_past()).
+    bool mtp_sync_prefix(uint32_t committed_n_past, std::string* err);
+    // Diagnostics / tests: the saved base hidden state [hc * n_embd] of the
+    // last committed token (false when none is held).
+    bool mtp_base_hidden(std::vector<float>* out) const;
 
 private:
     struct Impl;

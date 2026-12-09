@@ -2196,11 +2196,140 @@ Q4M_INST_SG(q6_k, FMT_Q6_K)
 Q4M_INST_SG(iq4_xs, FMT_IQ4_XS)
 )MSL";
 
+
+// ---------------------------------------------------------------------------
+// Part 8: Slice 10 speculative decoding (specs/SLICE-10-SPECULATIVE.md §3.1):
+// per-step recurrent-state snapshots for zero-replay verify rollback and the
+// MTP (blk.<base>) [enorm(e) | hnorm(h)] concatenation.
+// ---------------------------------------------------------------------------
+const char* const kSrcSpec = R"MSL(
+// kernel_gdn_recurrence with one extra output: after every step t with
+// t + 1 < n_tok the post-step register state M is written to
+// snap_ssm[(t * (n_v_heads * dv) + row) * dk + i]. The recurrence itself
+// (and the final state / outputs) is bit-identical to kernel_gdn_recurrence.
+// The parameter block is bound as buffer 5 so snap_ssm sits at buffer 6.
+kernel void kernel_gdn_recurrence_snap(device const float* qkv [[buffer(0)]],
+                                       device const float* beta [[buffer(1)]],
+                                       device const float* g [[buffer(2)]],
+                                       device float* state [[buffer(3)]],
+                                       device float* out [[buffer(4)]],
+                                       constant GdnParams& p [[buffer(5)]],
+                                       device float* snap_ssm [[buffer(6)]],
+                                       uint tgid [[threadgroup_position_in_grid]],
+                                       ushort sgid [[simdgroup_index_in_threadgroup]],
+                                       ushort lane [[thread_index_in_simdgroup]]) {
+    const uint row = tgid * GDN_ROWS + sgid;
+    if (row >= p.n_v_heads * p.dv) return;  // uniform per SIMD-group
+    const uint h = row / p.dv, j = row % p.dv;
+    const uint hq = h % p.n_k_heads, hk = h % p.n_k_heads;
+    const uint per = (p.dk + SIMD_W - 1) / SIMD_W;
+    device float* M = state + ulong(row) * p.dk;
+    float mr[GDN_PER];
+    for (uint m = 0; m < GDN_PER; ++m) {
+        const uint i = lane + SIMD_W * m;
+        mr[m] = (m < per && i < p.dk) ? M[i] : 0.0f;
+    }
+    const uint HV = p.n_v_heads * p.dv;
+    for (uint t = 0; t < p.n_tok; ++t) {
+        device const float* base = qkv + ulong(t) * p.qkv_stride;
+        device const float* qp = base + p.q_off + ulong(hq) * p.dk;
+        device const float* kp = base + p.k_off + ulong(hk) * p.dk;
+        const float vv = base[p.v_off + ulong(h) * p.dv + j];
+        const float decay = precise::exp(g[ulong(t) * p.n_v_heads + h]);
+        const float b = beta[ulong(t) * p.n_v_heads + h];
+        float kr[GDN_PER], qr[GDN_PER];
+        float dkp = 0.0f;
+        for (uint m = 0; m < GDN_PER; ++m) {
+            const uint i = lane + SIMD_W * m;
+            const bool ok = m < per && i < p.dk;
+            kr[m] = ok ? kp[i] : 0.0f;
+            qr[m] = ok ? qp[i] : 0.0f;
+            mr[m] = mr[m] * decay;
+            dkp += mr[m] * kr[m];
+        }
+        const float dot_k = simd_sum(dkp);
+        const float delta = (vv - dot_k) * b;
+        float dqp = 0.0f;
+        for (uint m = 0; m < GDN_PER; ++m) {
+            mr[m] = mr[m] + delta * kr[m];
+            dqp += mr[m] * qr[m];
+        }
+        const float dot_q = simd_sum(dqp);
+        if (lane == 0) out[ulong(t) * HV + ulong(h) * p.dv + j] = dot_q * p.scale;
+        if (t + 1 < p.n_tok) {
+            device float* S = snap_ssm + (ulong(t) * HV + row) * p.dk;
+            for (uint m = 0; m < GDN_PER; ++m) {
+                const uint i = lane + SIMD_W * m;
+                if (m < per && i < p.dk) S[i] = mr[m];
+            }
+        }
+    }
+    for (uint m = 0; m < GDN_PER; ++m) {
+        const uint i = lane + SIMD_W * m;
+        if (m < per && i < p.dk) M[i] = mr[m];
+    }
+}
+
+// Intermediate Gated DeltaNet conv histories: for every step t < n_tok - 1
+// the history after t + 1 frames, [old state | src[0..t]], in the state
+// layout (frame `lag` back at (lag - 1) * channels + ch), written to
+// snap[t * hist * channels ..]. Must run BEFORE kernel_ssm_conv_state_update
+// mutates `state`. One thread per (t, ch).
+kernel void kernel_ssm_conv_state_snap(device const float* src [[buffer(0)]],
+                                       device const float* state [[buffer(1)]],
+                                       device float* snap [[buffer(2)]],
+                                       constant ConvParams& p [[buffer(3)]],
+                                       uint gid [[thread_position_in_grid]]) {
+    const uint C = p.channels;
+    if (p.n_tok < 2 || gid >= C * (p.n_tok - 1)) return;
+    const uint t = gid / C, ch = gid % C;
+    const uint n = t + 1;  // frames consumed after step t
+    device float* dst = snap + ulong(t) * p.hist * C;
+    for (uint lag = 1; lag <= p.hist; ++lag) {
+        dst[ulong(lag - 1) * C + ch] = lag <= n ? src[ulong(n - lag) * p.src_stride + p.src_off + ch]
+                                                : state[ulong(lag - n - 1) * C + ch];
+    }
+}
+
+// The same for PLE's rolling conv buffer: snap[t * hist * C ..] holds the
+// history after t + 1 frames, [old state | normed[0..t]] (C = n_embd *
+// n_streams). Must run BEFORE kernel_ple_state_update.
+kernel void kernel_ple_conv_state_snap(device const float* normed [[buffer(0)]],
+                                       device const float* state [[buffer(1)]],
+                                       device float* snap [[buffer(2)]],
+                                       constant PleParams& p [[buffer(3)]],
+                                       uint gid [[thread_position_in_grid]]) {
+    const uint C = p.n_embd * p.n_streams;
+    if (p.n_tok < 2 || gid >= C * (p.n_tok - 1)) return;
+    const uint t = gid / C, ch = gid % C;
+    const uint n = t + 1;
+    device float* dst = snap + ulong(t) * p.hist * C;
+    for (uint lag = 1; lag <= p.hist; ++lag) {
+        dst[ulong(lag - 1) * C + ch] = lag <= n ? normed[ulong(n - lag) * C + ch] : state[ulong(lag - n - 1) * C + ch];
+    }
+}
+
+// MTP input concatenation per Hyper-Connection stream:
+// out[(t * hc + s) * 2n + d] = e[t * n + d] (d < n), h[(t * hc + s) * n + d - n] (n <= d < 2n),
+// i.e. cat([enorm(e), hnorm(h_s)], dim=-1) for every stream s. Plain copies.
+kernel void kernel_mtp_eh_concat(device const float* e [[buffer(0)]],
+                                 device const float* hs [[buffer(1)]],
+                                 device float* out [[buffer(2)]],
+                                 constant HcParams& p [[buffer(3)]],
+                                 uint gid [[thread_position_in_grid]]) {
+    const uint n = p.n_embd, two = 2 * n;
+    if (gid >= p.n_tok * p.hc * two) return;
+    const uint row = gid / two, d = gid % two;
+    const uint t = row / p.hc;
+    out[gid] = d < n ? e[ulong(t) * n + d] : hs[ulong(row) * n + (d - n)];
+}
+)MSL";
+
 }  // namespace
 
 const std::string& metal_shader_source() {
     static const std::string src =
-        std::string(kSrcPrelude) + kSrcMatmul + kSrcNorm + kSrcMoePle + kSrcForward + kSrcKv + kSrcOpt;
+        std::string(kSrcPrelude) + kSrcMatmul + kSrcNorm + kSrcMoePle + kSrcForward + kSrcKv + kSrcOpt + kSrcSpec;
     return src;
 }
 
@@ -2306,6 +2435,12 @@ const std::vector<std::string>& metal_forward_kernel_names() {
         }
         return v;
     }();
+    return names;
+}
+
+const std::vector<std::string>& metal_spec_kernel_names() {
+    static const std::vector<std::string> names = {"kernel_gdn_recurrence_snap", "kernel_ssm_conv_state_snap",
+                                                   "kernel_ple_conv_state_snap", "kernel_mtp_eh_concat"};
     return names;
 }
 

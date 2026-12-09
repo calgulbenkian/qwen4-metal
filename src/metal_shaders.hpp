@@ -51,6 +51,14 @@ const std::vector<std::string>& metal_kv_kernel_names();
 // (simdgroup_float8x8 tiled prefill GEMM). Its own list so the four lists
 // above keep their pinned contents and counts; init loads all five.
 const std::vector<std::string>& metal_opt_kernel_names();
+// Slice 10 (specs/SLICE-10-SPECULATIVE.md §3.1): speculative-decoding
+// kernels -- kernel_gdn_recurrence_snap (kernel_gdn_recurrence + per-step
+// post-step state snapshots), kernel_ssm_conv_state_snap and
+// kernel_ple_conv_state_snap (intermediate conv histories, run before the
+// state roll-forward) and kernel_mtp_eh_concat (MTP [enorm(e) | hnorm(h)]
+// per-stream concatenation). Its own list so the five lists above keep their
+// pinned contents and counts; init loads all six.
+const std::vector<std::string>& metal_spec_kernel_names();
 
 // Kernel-name suffix for a weight format ("f32", "q4_k", ...), or nullptr if
 // the Metal matmul / dequant kernels do not support that format.

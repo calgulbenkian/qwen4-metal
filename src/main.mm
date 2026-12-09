@@ -19,6 +19,8 @@
 #include <pthread.h>
 #include <unistd.h>
 
+#include <memory>
+
 #include "dequant.hpp"
 #include "engram.hpp"
 #include "gguf.hpp"
@@ -26,6 +28,7 @@
 #include "qwen4_model.hpp"
 #include "sampler.hpp"
 #include "server.hpp"
+#include "speculative.hpp"
 #include "tokenizer.hpp"
 
 namespace {
@@ -180,6 +183,8 @@ struct GenOptions {
     bool have_ppl_stride = false;
     uint64_t ppl_max_tokens = 0;
     bool have_ppl_max_tokens = false;
+    // Speculative decoding (specs/SLICE-10-SPECULATIVE.md §3.4).
+    q4m::SpecConfig spec;
 };
 
 void usage(FILE* f) {
@@ -205,6 +210,10 @@ void usage(FILE* f) {
                  "  --engram-cache-mb N opt-in RAM cache of raw Engram rows, 0..4096 MiB\n"
                  "                      (default 0: zero-RAM Engram, every row a direct NVMe read)\n"
                  "  --kv-cache TYPE     QSA KV cache storage: f32 | f16 | nvfp4 (default f32)\n"
+                 "speculative decoding (lossless: greedy output is identical, sampling keeps the exact distribution):\n"
+                 "  --spec-ngram K      draft up to K tokens from the longest repeated suffix (0..16, default 0 = off)\n"
+                 "  --spec-mtp K        draft up to K tokens with the GGUF's MTP block when the N-gram drafter has\n"
+                 "                      no match (0..8, default 0 = off; needs an MTP GGUF)\n"
                  "perplexity (--ppl <text_file>; prints one summary line, never the text):\n"
                  "  --ppl-ctx N         window length in tokens (default min(max_ctx, 2048); 2..max_ctx)\n"
                  "  --ppl-stride N      sliding stride (0 = non-overlapping windows, default; else <= ctx / 2)\n"
@@ -325,6 +334,12 @@ int parse_gen_args(int argc, char** argv, GenOptions* o) {
             if (!parse_u64_arg(val(), &u) || u > (1ull << 40)) return bad("--ppl-max-tokens");
             o->ppl_max_tokens = u;
             o->have_ppl_max_tokens = true;
+        } else if (a == "--spec-ngram") {
+            if (!parse_u64_arg(val(), &u) || u > 16) return bad("--spec-ngram (0..16)");
+            o->spec.ngram = static_cast<uint32_t>(u);
+        } else if (a == "--spec-mtp") {
+            if (!parse_u64_arg(val(), &u) || u > 8) return bad("--spec-mtp (0..8)");
+            o->spec.mtp = static_cast<uint32_t>(u);
         } else if (a == "--kv-cache") {
             const char* v = val();
             if (!v || !q4m::parse_kv_cache_type(v, &o->engine.kv_cache)) {
@@ -389,6 +404,14 @@ int parse_gen_args(int argc, char** argv, GenOptions* o) {
     o->engine.max_ctx = g.max_ctx;
     o->engine.max_ubatch = g.max_ubatch;
     o->idle_unload_sec = g.idle_unload_sec;
+    // Speculative decoding sizes the VerifyStepCache / loads the MTP block;
+    // both stay off (0 bytes) unless requested.
+    o->engine.spec_max_draft = std::max(o->spec.ngram, o->spec.mtp);
+    o->engine.enable_mtp = o->spec.mtp > 0;
+    if (o->have_ppl && o->spec.enabled()) {
+        std::fprintf(stderr, "qwen4-metal: --spec-ngram / --spec-mtp do not apply to --ppl\n");
+        return 2;
+    }
     if (o->have_ppl) {
         if (o->ppl_ctx == 0) o->ppl_ctx = std::min<uint32_t>(o->engine.max_ctx, 2048);
         if (o->ppl_ctx < 2 || o->ppl_ctx > o->engine.max_ctx) {
@@ -418,16 +441,23 @@ struct Telemetry {
     double prefill_s = 0, decode_s = 0;
 };
 
-void print_telemetry(const Telemetry& t, q4m::Qwen4Engine& eng) {
+void print_telemetry(const Telemetry& t, q4m::Qwen4Engine& eng, const q4m::SpecStats* spec = nullptr) {
     auto rate = [](uint64_t n, double s) { return s > 0 ? static_cast<double>(n) / s : 0.0; };
+    // Speculative counters only (never token content).
+    char sbuf[160] = "";
+    if (spec) {
+        std::snprintf(sbuf, sizeof(sbuf), " | spec drafted=%llu accepted=%llu rate=%.1f%%",
+                      static_cast<unsigned long long>(spec->drafted), static_cast<unsigned long long>(spec->accepted),
+                      spec->accept_rate());
+    }
     std::fprintf(stderr,
                  "stats: prefill %llu tok in %.3f s (%.2f tok/s) | decode %llu tok in %.3f s (%.2f tok/s) | "
-                 "gpu resident %.1f MB | engram nvme rows %llu bytes %llu | ctx %u/%u\n",
+                 "gpu resident %.1f MB | engram nvme rows %llu bytes %llu | ctx %u/%u%s\n",
                  static_cast<unsigned long long>(t.prefill_tokens), t.prefill_s, rate(t.prefill_tokens, t.prefill_s),
                  static_cast<unsigned long long>(t.decode_tokens), t.decode_s, rate(t.decode_tokens, t.decode_s),
                  static_cast<double>(eng.allocated_bytes()) / (1024.0 * 1024.0),
                  static_cast<unsigned long long>(eng.engram_rows_read()),
-                 static_cast<unsigned long long>(eng.engram_bytes_read()), eng.n_past(), eng.max_ctx());
+                 static_cast<unsigned long long>(eng.engram_bytes_read()), eng.n_past(), eng.max_ctx(), sbuf);
     if (eng.engram_cache_bytes() > 0) {
         std::fprintf(stderr, "stats: engram cache %llu hits / %llu misses (%.1f MB RAM)\n",
                      static_cast<unsigned long long>(eng.engram_cache_hits()),
@@ -442,13 +472,31 @@ struct Generator {
     q4m::Sampler sampler;
     std::vector<int32_t> stops;
     Telemetry tel;
+    // Speculative decoding (off unless --spec-ngram / --spec-mtp): the
+    // drafter exists only when enabled.
+    q4m::SpecConfig spec;
+    std::unique_ptr<q4m::NgramDrafter> ng;
+    q4m::SpecStats spec_stats;
+    uint64_t spec_rng = 0;
 
     bool is_stop(int32_t id) const { return std::find(stops.begin(), stops.end(), id) != stops.end(); }
+
+    void enable_spec(const q4m::SpecConfig& c) {
+        spec = c;
+        if (!spec.enabled()) return;
+        ng = std::make_unique<q4m::NgramDrafter>();
+        spec_rng = sampler.params().seed ^ 0xD1B54A32D192ED03ull;
+    }
+    // The conversation was reset: the drafter forgets it too.
+    void reset_spec() {
+        if (ng) ng->reset();
+    }
 
     // Prefills `prompt` then streams up to max_tokens sampled tokens to stdout.
     // *last receives the final sampled token (a stop token, or a generated
     // token that has not been fed back yet; -1 if nothing was sampled).
     bool run(const std::vector<int32_t>& prompt, uint32_t max_tokens, int32_t* last, std::string* err) {
+        if (spec.enabled()) return run_spec(prompt, max_tokens, last, err);
         *last = -1;
         std::vector<float> logits;
         const auto t0 = std::chrono::steady_clock::now();
@@ -476,6 +524,46 @@ struct Generator {
             ++fed;
             *last = -1;
         }
+        const std::string tail = utf8.finish();
+        if (!tail.empty()) std::fwrite(tail.data(), 1, tail.size(), stdout);
+        std::fflush(stdout);
+        tel.decode_s += secs_since(t1);
+        tel.decode_tokens += fed;
+        return true;
+    }
+
+    // run() with speculative decoding: the same token stream and engine
+    // state as the plain loop (q4m::spec_decode), drafts from the N-gram
+    // drafter (prompt + generated tokens) and / or the MTP block.
+    bool run_spec(const std::vector<int32_t>& prompt, uint32_t max_tokens, int32_t* last, std::string* err) {
+        *last = -1;
+        std::vector<float> logits;
+        const auto t0 = std::chrono::steady_clock::now();
+        if (!eng.forward(prompt, &logits, err)) return false;
+        tel.prefill_s += secs_since(t0);
+        tel.prefill_tokens += prompt.size();
+        ng->observe(prompt);
+        q4m::Utf8Stream utf8;
+        const auto t1 = std::chrono::steady_clock::now();
+        uint64_t fed = 0;
+        auto on_token = [&](int32_t id, uint32_t i, uint32_t np) -> q4m::SpecAction {
+            *last = id;
+            if (is_stop(id)) return q4m::SpecAction::Stop;
+            std::string piece;
+            if (!tok.decode_piece(id, &piece, err)) return q4m::SpecAction::Error;
+            const std::string out = utf8.push(piece);
+            if (!out.empty()) {
+                std::fwrite(out.data(), 1, out.size(), stdout);
+                std::fflush(stdout);
+            }
+            if (i + 1 == max_tokens || np >= eng.max_ctx()) return q4m::SpecAction::Stop;
+            ++fed;
+            *last = -1;
+            return q4m::SpecAction::Continue;
+        };
+        const bool ok = q4m::spec_decode(eng, sampler, *ng, spec, &spec_rng, &logits, max_tokens, on_token,
+                                         &spec_stats, err);
+        if (!ok) return false;
         const std::string tail = utf8.finish();
         if (!tail.empty()) std::fwrite(tail.data(), 1, tail.size(), stdout);
         std::fflush(stdout);
@@ -521,6 +609,8 @@ int run_serve(const GenOptions& o) {
     so.max_tokens = o.max_tokens;
     so.sampling = o.sampling;
     so.system = o.system;
+    so.spec_ngram = o.spec.ngram;
+    so.spec_mtp = o.spec.mtp;
     q4m::Server srv(so);
     std::string err;
     if (!srv.start(&err)) return gen_fail("serve: " + err);
@@ -538,7 +628,7 @@ int run_serve(const GenOptions& o) {
 void print_load_banner(const GenOptions& o, q4m::Qwen4Engine& eng, double secs) {
     const q4m::EngineLayout& lay = eng.layout();
     std::string layers = std::to_string(lay.n_layer) + " layers";
-    if (lay.n_nextn) layers += " + " + std::to_string(lay.n_nextn) + " mtp (not run)";
+    if (lay.n_nextn) layers += " + " + std::to_string(lay.n_nextn) + (eng.has_mtp() ? " mtp (drafting)" : " mtp (not run)");
     std::fprintf(stderr, "load: %s in %.2f s (%s, vocab %u, gpu resident %.1f MB, engram=%s%s, kv_cache %s)\n",
                  o.model.c_str(), secs, layers.c_str(), eng.n_vocab(),
                  static_cast<double>(eng.allocated_bytes()) / (1024.0 * 1024.0),
@@ -611,6 +701,12 @@ int run_ppl(const GenOptions& o) {
             double sum = 0.0;
             for (size_t v = 0; v < V; ++v) sum += std::exp(static_cast<double>(row[v]) - mx);
             const double lse = mx + std::log(sum);
+            // The tokenizer may know more ids than the model's output rows:
+            // never index past the logits row.
+            if (ids[target] < 0 || static_cast<uint32_t>(ids[target]) >= V) {
+                return ppl_fail("target token id " + std::to_string(ids[target]) + " at corpus position " +
+                                std::to_string(target) + " is outside the model vocabulary (" + std::to_string(V) + ")");
+            }
             const double tl_ = static_cast<double>(row[static_cast<size_t>(ids[target])]);
             if (!std::isfinite(lse)) return ppl_fail("non-finite log-sum-exp");
             nll += lse - tl_;
@@ -645,7 +741,8 @@ int run_generate(int argc, char** argv) {
     print_load_banner(o, eng, secs_since(tl));
     q4m::Tokenizer tok;
     if (!tok.load(eng.model(), &err)) return gen_fail("tokenizer: " + err);
-    Generator g{eng, tok, q4m::Sampler(o.sampling), {}, {}};
+    Generator g{eng, tok, q4m::Sampler(o.sampling), {}, {}, {}, {}, {}, 0};
+    g.enable_spec(o.spec);
     for (int32_t id : {tok.eos_id(), tok.token_id("<|im_end|>"), tok.token_id("<|endoftext|>")}) {
         if (id >= 0 && !g.is_stop(id)) g.stops.push_back(id);
     }
@@ -665,7 +762,7 @@ int run_generate(int argc, char** argv) {
         int32_t last = -1;
         if (!g.run(ids, o.max_tokens, &last, &err)) return gen_fail(err);
         std::fputc('\n', stdout);
-        print_telemetry(g.tel, eng);
+        print_telemetry(g.tel, eng, o.spec.enabled() ? &g.spec_stats : nullptr);
         return 0;
     }
 
@@ -682,6 +779,7 @@ int run_generate(int argc, char** argv) {
         if (line == "/exit" || line == "/quit") break;
         if (line == "/reset") {
             if (!eng.reset_state(&err)) return gen_fail(err);
+            g.reset_spec();
             fresh = true;
             last = -1;
             std::fprintf(stderr, "chat: conversation reset\n");
@@ -718,6 +816,7 @@ int run_generate(int argc, char** argv) {
                 std::fprintf(stderr, "chat: context full (%u tokens); resetting conversation and retrying turn\n",
                              eng.n_past());
                 if (!eng.reset_state(&err)) return gen_fail(err);
+                g.reset_spec();
                 fresh = true;
                 last = -1;
                 if (!encode_fresh(line, &ids)) return gen_fail("encode: " + err);
@@ -734,7 +833,7 @@ int run_generate(int argc, char** argv) {
         std::fflush(stdout);
         fresh = false;
     }
-    print_telemetry(g.tel, eng);
+    print_telemetry(g.tel, eng, o.spec.enabled() ? &g.spec_stats : nullptr);
     return 0;
 }
 
