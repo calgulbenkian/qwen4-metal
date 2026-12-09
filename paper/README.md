@@ -2,16 +2,16 @@
 
 This directory contains the LaTeX source, BibTeX bibliography, figure generation script, and compiled PDF for:
 
-> **Zero-Dependency Local Inference and Co-Designed Autonomous Execution for Hybrid Recurrent-Attention MoE Models on Unified-Memory Apple Silicon**  
+> **Zero-Dependency Local Inference and Autonomous Execution for Hybrid Recurrent-Attention MoE Models on Unified-Memory Apple Silicon**  
 > Mike McCormick
 
 ## Contents
 
-- `main.tex` — Complete arXiv-ready LaTeX manuscript (two-column preprint format)
-- `references.bib` — Verified BibTeX bibliography
-- `generate_figures.py` — Deterministic Matplotlib figure generator reading directly from `../benchmarks/results/*.json`
-- `figures/` — Vector PDF figures (`fig1_architecture.pdf` through `fig5_agent_turnsnap.pdf`)
-- `main.pdf` — Compiled PDF produced via Tectonic
+- `main.tex`: arXiv-ready LaTeX manuscript (two-column preprint format)
+- `references.bib`: verified BibTeX bibliography
+- `generate_figures.py`: deterministic Matplotlib figure generator reading from `../benchmarks/results/*.json`
+- `figures/`: vector PDF figures (`fig1_architecture.pdf` through `fig5_agent_turnsnap.pdf`)
+- `main.pdf`: compiled 11-page PDF built with Tectonic
 
 ## Reproducing Figures & PDF
 
