@@ -436,29 +436,15 @@ class WorkspaceBroker:
 
 
 def _kill_group(proc):
-    # The leader may exit while a descendant still owns the output pipe.
+    # Do not reap proc until after SIGKILL so the kernel keeps proc.pid
+    # pinned (zombie if exited) and cannot recycle it between signals.
+    if proc.returncode is not None:
+        return
     for sig in (signal.SIGTERM, signal.SIGKILL):
         try:
             os.killpg(proc.pid, sig)
-        except ProcessLookupError:
-            if proc.poll() is None:
-                try:
-                    proc.terminate() if sig == signal.SIGTERM else proc.kill()
-                except ProcessLookupError:
-                    break
-            else:
-                break
-        except PermissionError:
-            # Darwin may report EPERM for an already-dead process group; still
-            # escalate direct kill if the direct child itself is alive.
-            if proc.poll() is None:
-                try:
-                    proc.terminate() if sig == signal.SIGTERM else proc.kill()
-                except ProcessLookupError:
-                    break
-            elif sig == signal.SIGKILL:
-                break
+        except (ProcessLookupError, PermissionError):
+            proc.terminate() if sig == signal.SIGTERM else proc.kill()
         if sig == signal.SIGTERM:
             time.sleep(.1)
-            proc.poll()
     proc.wait()

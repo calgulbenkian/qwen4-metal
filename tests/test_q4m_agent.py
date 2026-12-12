@@ -394,11 +394,10 @@ class TestController(unittest.TestCase):
         (self.ws / "huge").write_text("Z" * 20000)
         read = ("read_file", {"path": "huge"})
         # After compaction truncates the huge unconsumed read, a bounded excerpt
-        # is retained in latest_tool_results, re-reading huge is allowed once
-        # (evicted due to truncation), while an already-untruncated duplicate
-        # (verify on the same revision) stays blocked across compaction.
+        # is retained in latest_tool_results, identical calls stay blocked across
+        # compaction (narrower ranges have distinct signatures).
         agent = self.agent(plan(TASK), reply(write("pass"), verify(), read),
-                           reply(verify()), reply(FINISH))
+                           reply(read), reply(FINISH))
         tel = agent.run("private goal")
         self.assertEqual((tel.compactions, tel.loop_breaks, tel.tasks_completed), (1, 1, 1))
         self.assertEqual(len(self.state.counts), 4)
@@ -417,7 +416,7 @@ class TestController(unittest.TestCase):
         self.assertEqual(len(read_obs), 1)
         self.assertTrue(read_obs[0]["truncated"])
         self.assertIn("ZZZ", read_obs[0]["excerpt"])
-        self.assertEqual(result(self.state.requests[3], "run_verify")["blocked"], "duplicate_call")
+        self.assertEqual(result(self.state.requests[3], "read_file")["blocked"], "duplicate_call")
 
     def test_snapshot_pressure_and_health_fallback(self):
         self.state.pressure = True
