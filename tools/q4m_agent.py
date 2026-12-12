@@ -416,6 +416,7 @@ class Control:
             except BlockingIOError:
                 break
             if not data:
+                self.cancelled = True
                 self.close()
                 break
             lines = (self.buffer + data).split(b"\n")
@@ -484,12 +485,15 @@ class TaskStateRecord:
     failures: dict = field(default_factory=dict)
     calls: dict = field(default_factory=dict)
     advice: str = ""
+    observations: list = field(default_factory=list)
 
     def messages(self, task, revision, turns, commands):
         facts = dict(goal=self.goal, constraints=self.constraints, plan=self.statuses, active_task=task,
                      workspace_revision=revision, modified_files=self.modified, verification=self.evidence,
                      failure_signatures=self.failures, remaining_turns=turns, remaining_commands=commands,
                      next_action=self.advice)
+        if self.observations:
+            facts["latest_tool_results"] = self.observations
         return [{"role": "system", "content": BUILDER_SYSTEM_PROMPT},
                 {"role": "user", "content": json.dumps(facts, sort_keys=True, ensure_ascii=False)}]
 
@@ -525,6 +529,7 @@ class Q4MAgent:
         self.remaining_commands = None
         self.previous_cap = False
         self.repair_failures = set()
+        self._unconsumed_sigs = []
 
     def _check(self):
         if self.control.stopped():
@@ -580,10 +585,54 @@ class Q4MAgent:
         projected = n + reserve + margin
         if (projected >= int(ctx * self.compact_ratio) or projected >= ctx
                 or (turns > 0 and (self.previous_cap or capped))):
-            messages = self.state.messages(task, self.broker.workspace_revision, turns, self.remaining_commands)
-            n, _ = self._count(messages)
+            # Preserve bounded excerpts of unconsumed tool results (added since
+            # the last assistant turn) so predictive compaction never discards
+            # file contents or tracebacks before the model sees them.
+            tail = []
+            for m in reversed(messages):
+                if m.get("role") == "tool":
+                    tail.append(m)
+                else:
+                    break
+            tail.reverse()
+            max_target = max(1, int(ctx * self.compact_ratio) - reserve - margin - 1)
+            obs = []
+            truncated_any = False
+            if tail:
+                for cap_chars in (1024, 512, 256, 0):
+                    cand = []
+                    trunc = False
+                    if cap_chars > 0:
+                        per = max(64, cap_chars // len(tail))
+                        for m in tail:
+                            raw = str(m.get("content") or "")
+                            t = len(raw) > per
+                            trunc = trunc or t
+                            cand.append({"tool": m.get("name", ""), "excerpt": truncate_output(raw, per),
+                                         "truncated": t})
+                    else:
+                        trunc = True
+                    self.state.observations = cand
+                    trial = self.state.messages(task, self.broker.workspace_revision, turns, self.remaining_commands)
+                    tn, _ = self._count(trial)
+                    if tn <= max_target or cap_chars == 0:
+                        obs, truncated_any = cand, trunc
+                        messages, n = trial, tn
+                        break
+            else:
+                self.state.observations = []
+                messages = self.state.messages(task, self.broker.workspace_revision, turns, self.remaining_commands)
+                n, _ = self._count(messages)
+            self.state.observations = obs
+            if truncated_any:
+                # Allow re-querying a narrower slice for unconsumed read/list
+                # calls whose output was truncated during compaction.
+                for sig in self._unconsumed_sigs:
+                    if sig[0] in ("read_file", "list_files"):
+                        self.state.calls.pop(sig, None)
             self.tel.compactions += 1
             self.events.emit("context.compacted", count=self.tel.compactions)
+        self._unconsumed_sigs.clear()
         budget = min(reserve, self.tel.max_ctx - n - margin - 1)
         if budget <= 0:
             raise ValueError("controller state exceeds context")
@@ -767,11 +816,14 @@ class Q4MAgent:
             self.state.advice = ""
         if result.get("error") != "stale_revision":
             self.state.calls[sig] = revision
+            self._unconsumed_sigs.append(sig)
         return result
 
     def execute_task(self, task, steps, extra=""):
         self.state.statuses[task["id"]] = "active"
         self.state.calls.clear()
+        self.state.observations = []
+        self._unconsumed_sigs.clear()
         duplicate_turns = 0
         self.state.advice = ""
         self.events.emit("task.started")
@@ -874,7 +926,7 @@ class Q4MAgent:
         self.remaining_commands = self.repair_max_cmds
         self.deadline = time.monotonic() + self.repair_timeout_s
         self.client.deadline = self.deadline
-        self.repair_failures.add(failure["failure_signature"])
+        self.repair_failures = {failure["failure_signature"]} if failure.get("failure_signature") else set()
         original = self.state.statuses.copy()
         confirmed = False
         files = sorted({p for t in tasks for p in t["files"]}) if all(t["files"] for t in tasks) else []
@@ -1062,9 +1114,11 @@ def main(argv=None):
         if not args.quiet:
             print(f"Run failed ({type(exc).__name__})", file=sys.stderr)
     finally:
-        events.emit("run.finished", status=status)
-        if control:
-            control.close()
+        try:
+            events.emit("run.finished", status=status)
+        finally:
+            if control:
+                control.close()
     return 0 if status == "verified" else 1
 
 

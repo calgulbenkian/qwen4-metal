@@ -67,11 +67,15 @@ constexpr const char* kCsp =
 // Compare all bytes for equal-length credentials. Volatile loads prevent
 // the optimizer from substituting an early-exit comparison.
 bool ct_equal(std::string_view a, std::string_view b) {
-    if (a.size() != b.size()) return false;
-    const volatile char* x = a.data();
-    const volatile char* y = b.data();
-    unsigned diff = 0;
-    for (size_t i = 0; i < a.size(); ++i) diff |= unsigned(x[i] ^ y[i]);
+    const volatile unsigned char* x = reinterpret_cast<const volatile unsigned char*>(a.data());
+    const volatile unsigned char* y = reinterpret_cast<const volatile unsigned char*>(b.data());
+    const size_t n = std::max(a.size(), b.size());
+    unsigned diff = a.size() == b.size() ? 0u : 1u;
+    for (size_t i = 0; i < n; ++i) {
+        const unsigned char cx = i < a.size() ? x[i] : 0u;
+        const unsigned char cy = i < b.size() ? y[i] : 0u;
+        diff |= unsigned(cx ^ cy);
+    }
     return diff == 0;
 }
 

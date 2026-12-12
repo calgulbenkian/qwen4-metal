@@ -601,6 +601,14 @@ void print_guardrails(const GenOptions& o) {
 // of silently authenticating a prefix. Never include the input in diagnostics.
 bool read_auth_token(int fd, std::string* token) {
     char buf[4097];
+    struct Wipe {
+        char* p;
+        size_t n;
+        ~Wipe() {
+            volatile char* v = p;
+            for (size_t i = 0; i < n; ++i) v[i] = 0;
+        }
+    } wipe{buf, sizeof(buf)};
     size_t used = 0;
     while (used < sizeof(buf)) {
         const ssize_t n = ::read(fd, buf + used, sizeof(buf) - used);

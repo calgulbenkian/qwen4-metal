@@ -418,6 +418,9 @@ class WorkspaceBroker:
                 if cancelled or remaining <= 0:
                     _kill_group(proc)
                     return (130, "cancelled", False) if cancelled else (124, "timed out", False)
+                if not sel.get_map():
+                    time.sleep(min(.02, remaining))
+                    continue
                 for key, _ in sel.select(min(.05, remaining)):
                     chunk = os.read(key.fd, 8192)
                     if not chunk:
@@ -438,12 +441,23 @@ def _kill_group(proc):
         try:
             os.killpg(proc.pid, sig)
         except ProcessLookupError:
-            break
-        except PermissionError:
-            # Darwin may report EPERM for an already-dead process group.
             if proc.poll() is None:
-                raise
-            break
+                try:
+                    proc.terminate() if sig == signal.SIGTERM else proc.kill()
+                except ProcessLookupError:
+                    break
+            else:
+                break
+        except PermissionError:
+            # Darwin may report EPERM for an already-dead process group; still
+            # escalate direct kill if the direct child itself is alive.
+            if proc.poll() is None:
+                try:
+                    proc.terminate() if sig == signal.SIGTERM else proc.kill()
+                except ProcessLookupError:
+                    break
+            elif sig == signal.SIGKILL:
+                break
         if sig == signal.SIGTERM:
             time.sleep(.1)
             proc.poll()

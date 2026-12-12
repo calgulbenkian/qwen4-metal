@@ -393,7 +393,12 @@ class TestController(unittest.TestCase):
     def test_predictive_compaction_preserves_state_and_history(self):
         (self.ws / "huge").write_text("Z" * 20000)
         read = ("read_file", {"path": "huge"})
-        agent = self.agent(plan(TASK), reply(write("pass"), verify(), read), reply(read), reply(FINISH))
+        # After compaction truncates the huge unconsumed read, a bounded excerpt
+        # is retained in latest_tool_results, re-reading huge is allowed once
+        # (evicted due to truncation), while an already-untruncated duplicate
+        # (verify on the same revision) stays blocked across compaction.
+        agent = self.agent(plan(TASK), reply(write("pass"), verify(), read),
+                           reply(verify()), reply(FINISH))
         tel = agent.run("private goal")
         self.assertEqual((tel.compactions, tel.loop_breaks, tel.tasks_completed), (1, 1, 1))
         self.assertEqual(len(self.state.counts), 4)
@@ -402,12 +407,17 @@ class TestController(unittest.TestCase):
             self.assertEqual(count, {k: req[k] for k in ("messages", "think", "tools")})
             self.assertEqual(req["messages"][0]["content"], qa.BUILDER_SYSTEM_PROMPT)
             self.assertEqual(req["tools"], qa.AGENT_TOOLS)
-            self.assertNotIn("Z" * 100, json.dumps(req))
+            self.assertNotIn("Z" * 1000, json.dumps(req))
         facts = json.loads(self.state.requests[2]["messages"][1]["content"])
         self.assertEqual(facts["goal"], "private goal")
         self.assertEqual(facts["modified_files"]["a.py"], self.b.revisions["a.py"])
         self.assertTrue(facts["verification"]["check"]["passed"])
-        self.assertEqual(result(self.state.requests[3], "read_file")["blocked"], "duplicate_call")
+        obs = facts.get("latest_tool_results") or []
+        read_obs = [o for o in obs if o["tool"] == "read_file"]
+        self.assertEqual(len(read_obs), 1)
+        self.assertTrue(read_obs[0]["truncated"])
+        self.assertIn("ZZZ", read_obs[0]["excerpt"])
+        self.assertEqual(result(self.state.requests[3], "run_verify")["blocked"], "duplicate_call")
 
     def test_snapshot_pressure_and_health_fallback(self):
         self.state.pressure = True
@@ -487,7 +497,12 @@ class TestController(unittest.TestCase):
                                 text=True, pass_fds=(ar, cr))
         os.close(ar)
         os.close(cr)
-        self.addCleanup(os.close, cw)
+        def close_cw(fd=cw):
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        self.addCleanup(close_cw)
         proc.stdin.write("private goal")
         proc.stdin.close()
         self.addCleanup(proc.stdout.close)
@@ -550,6 +565,17 @@ class TestController(unittest.TestCase):
         self.assertTrue((self.ws / "ready").exists())
         os.write(fd, b'{"cmd":"can')
         os.write(fd, b'cel"}\n')
+        self.assertNotEqual(proc.wait(timeout=3), 0)
+        self.check_events(proc.stdout.readlines(), "cancelled")
+
+    def test_control_fd_eof_cancels_running_command(self):
+        self.state.script = [plan(TASK), reply(write("private"), verify(), FINISH)]
+        proc, fd = self.cli(cmd=[sys.executable, "-c", "open('ready2','w').close();import time;time.sleep(20)"])
+        deadline = time.monotonic() + 6
+        while not (self.ws / "ready2").exists() and time.monotonic() < deadline:
+            time.sleep(.02)
+        self.assertTrue((self.ws / "ready2").exists())
+        os.close(fd)
         self.assertNotEqual(proc.wait(timeout=3), 0)
         self.check_events(proc.stdout.readlines(), "cancelled")
 
