@@ -82,7 +82,7 @@ enum Verification {
         "text": ["/usr/bin/python3", "-I", "-B", "-S", "-c",
                  safeRead + "\nfor p in sys.argv[1:]: safe_read(p).decode('utf8')"],
         "python_syntax": ["/usr/bin/python3", "-I", "-B", "-S", "-c",
-                          safeRead + """
+                          safeRead + "\n" + """
                           for p in sys.argv[1:]:
                               try:
                                   compile(safe_read(p), '<checked>', 'exec')

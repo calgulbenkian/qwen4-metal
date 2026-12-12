@@ -325,8 +325,13 @@ struct AppTests {
         }
         let (symRc, _) = try runVerifyCmd("text", arg: link.path)
         check(symRc != 0, "verification helper rejects symlink")
+        let goodPy = root.appendingPathComponent("good.py")
+        try Data("x = 1 + 2\n".utf8).write(to: goodPy)
+        let (goodRc, _) = try runVerifyCmd("python_syntax", arg: goodPy.path)
+        check(goodRc == 0, "python_syntax accepts valid Python file")
         let (synRc, synOut) = try runVerifyCmd("python_syntax", arg: badPy.path)
-        check(synRc != 0 && !synOut.contains("PRIVATE_CANARY_999"), "python_syntax suppresses private source line")
+        check(synRc != 0 && synOut.contains("SyntaxError at line 1") && !synOut.contains("PRIVATE_CANARY_999"),
+              "python_syntax reports line number only and suppresses private source line")
         reject("expired packet") { _ = try parse(validData) }
         job.end()
         check(job.map.entries.isEmpty && !job.active, "drop map")
