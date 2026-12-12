@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <csignal>
@@ -173,6 +174,7 @@ struct GenOptions {
     uint32_t idle_unload_sec = 0;
     uint16_t port = 8484;
     bool have_port = false;
+    int auth_token_fd = -1, ready_fd = -1;
     bool lazy_load = false;
     // --ppl (specs/SLICE-9-PLE-ROOFLINE.md §3.3).
     std::string ppl_path;
@@ -219,6 +221,8 @@ void usage(FILE* f) {
                  "  --ppl-stride N      sliding stride (0 = non-overlapping windows, default; else <= ctx / 2)\n"
                  "  --ppl-max-tokens N  score only the first N corpus tokens (0 = all, default)\n"
                  "server (--serve; binds 127.0.0.1 only, never another interface):\n"
+                 "  --auth-token-fd N   read a bearer token from inherited descriptor N (max 4096 bytes)\n"
+                 "  --ready-fd N        write one JSON line after listen, then close N\n"
                  "  --port N            TCP port on 127.0.0.1 (default 8484; 0 = ephemeral)\n"
                  "  --idle-unload-sec N release the GPU after N idle seconds (0 = never)\n"
                  "  --lazy-load         start with no GPU memory; load on the first chat request\n"
@@ -352,6 +356,11 @@ int parse_gen_args(int argc, char** argv, GenOptions* o) {
             o->profile = v;
         } else if (a == "--serve") {
             o->serve = true;
+        } else if (a == "--auth-token-fd" || a == "--ready-fd") {
+            int& fd = a == "--ready-fd" ? o->ready_fd : o->auth_token_fd;
+            if (fd >= 0 || !parse_u64_arg(val(), &u) || u > INT_MAX) return bad(a.c_str());
+            fd = static_cast<int>(u);
+            if (o->ready_fd == o->auth_token_fd) return bad(a.c_str());
         } else if (a == "--port") {
             if (!parse_u64_arg(val(), &u) || u > 65535) return bad("--port");
             o->port = static_cast<uint16_t>(u);
@@ -389,8 +398,9 @@ int parse_gen_args(int argc, char** argv, GenOptions* o) {
         std::fprintf(stderr, "qwen4-metal: --ppl-ctx, --ppl-stride and --ppl-max-tokens apply to --ppl only\n");
         return 2;
     }
-    if (!o->serve && (o->have_port || o->lazy_load || o->overrides.idle_unload_sec)) {
-        std::fprintf(stderr, "qwen4-metal: --port, --lazy-load and --idle-unload-sec apply to --serve only\n");
+    if (!o->serve && (o->have_port || o->lazy_load || o->overrides.idle_unload_sec ||
+                      o->ready_fd >= 0 || o->auth_token_fd >= 0)) {
+        std::fprintf(stderr, "qwen4-metal: server options apply to --serve only\n");
         return 2;
     }
     // Defaults -> profile -> explicit flags (order-independent).
@@ -587,6 +597,32 @@ void print_guardrails(const GenOptions& o) {
                  o.engine.max_ubatch, o.idle_unload_sec);
 }
 
+// One printable bearer token terminated by EOF. Reject oversize input instead
+// of silently authenticating a prefix. Never include the input in diagnostics.
+bool read_auth_token(int fd, std::string* token) {
+    char buf[4097];
+    struct Wipe {
+        char* p;
+        size_t n;
+        ~Wipe() {
+            volatile char* v = p;
+            for (size_t i = 0; i < n; ++i) v[i] = 0;
+        }
+    } wipe{buf, sizeof(buf)};
+    size_t used = 0;
+    while (used < sizeof(buf)) {
+        const ssize_t n = ::read(fd, buf + used, sizeof(buf) - used);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) return false;
+        if (!n) break;
+        used += size_t(n);
+    }
+    if (used == sizeof(buf)) return false;
+    while (used && (buf[used - 1] == '\r' || buf[used - 1] == '\n')) --used;
+    token->assign(buf, used);
+    return used && std::all_of(token->begin(), token->end(), [](unsigned char c) { return c > 32 && c < 127; });
+}
+
 // --serve: 127.0.0.1-only HTTP/SSE server until SIGINT / SIGTERM.
 int run_serve(const GenOptions& o) {
     // Block the shutdown signals before any server thread exists (threads
@@ -603,6 +639,12 @@ int run_serve(const GenOptions& o) {
     so.profile = o.profile;
     so.engine = o.engine;
     so.port = o.port;
+    so.ready_fd = o.ready_fd;
+    if (o.auth_token_fd >= 0) {
+        const bool ok = read_auth_token(o.auth_token_fd, &so.auth_token);
+        ::close(o.auth_token_fd);
+        if (!ok) return gen_fail("serve: invalid or unreadable bearer token fd");
+    }
     so.idle_unload_sec = o.idle_unload_sec;
     so.lazy_load = o.lazy_load;
     so.think = o.think;

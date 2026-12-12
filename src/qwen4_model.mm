@@ -986,7 +986,8 @@ struct Qwen4Engine::Impl {
     // conv history + ssm state (whole buffers), or the QSA k / v rows
     // [0, np), the live indexer tail slots [0, np % ratio) and idx_pool
     // blocks [0, np / ratio).
-    bool state_segments(uint32_t np, std::vector<StateSeg>* segs, std::string* err) const {
+    bool state_segments(uint32_t np, std::vector<StateSeg>* segs, std::string* err,
+                        bool sizing_only = false) const {
         segs->clear();
         auto whole = [&](const MetalBuffer& b) {
             segs->push_back(StateSeg{&b, b.bytes() - b.bytes() % kF, false});
@@ -994,7 +995,7 @@ struct Qwen4Engine::Impl {
         };
         auto rows = [&](const MetalBuffer& b, uint64_t n_bytes, bool kv) {
             segs->push_back(StateSeg{&b, n_bytes, kv});
-            return b.valid() && n_bytes <= b.bytes() && (kv || n_bytes % kF == 0);
+            return b.valid() && (sizing_only || n_bytes <= b.bytes()) && (kv || n_bytes % kF == 0);
         };
         for (const Layer& L : layers) {
             bool ok = true;
@@ -1092,11 +1093,17 @@ struct Qwen4Engine::Impl {
 
     uint64_t snapshot_bytes() const {
         if (!is_loaded || ctx.in_batch() || !state_ok || verify_pending) return 0;
+        return estimate_snapshot_bytes(n_past);
+    }
+
+    uint64_t estimate_snapshot_bytes(uint32_t np) const {
+        if (!is_loaded) return 0;
         std::vector<StateSeg> segs;
-        if (!state_segments(n_past, &segs, nullptr)) return 0;
+        if (!state_segments(np, &segs, nullptr, true)) return 0;
         const StateTotals t = state_totals(segs);
         if (t.data_floats > UINT64_MAX / kF) return UINT64_MAX;
-        const uint64_t hist_b = static_cast<uint64_t>(history.size()) * sizeof(int32_t);
+        const uint32_t keep = hp.ple_ngram_size > 1 ? hp.ple_ngram_size - 1 : 0;
+        const uint64_t hist_b = uint64_t(std::min(np, keep)) * sizeof(int32_t);
         uint64_t sum = 0, all = 0;
         if (!checked_add_u64(t.data_floats * kF, t.kv_bytes, &sum) || !checked_add_u64(sum, hist_b, &all)) {
             return UINT64_MAX;
@@ -2112,6 +2119,7 @@ void Qwen4Engine::unload() { impl_->release(); }
 bool Qwen4Engine::loaded() const { return impl_->is_loaded; }
 bool Qwen4Engine::reset_state(std::string* err) { return impl_->reset(err); }
 uint64_t Qwen4Engine::snapshot_bytes() const { return impl_->snapshot_bytes(); }
+uint64_t Qwen4Engine::estimate_snapshot_bytes(uint32_t np) const { return impl_->estimate_snapshot_bytes(np); }
 bool Qwen4Engine::save_snapshot(EngineSnapshot* out, std::string* err) const { return impl_->save_snapshot(out, err); }
 bool Qwen4Engine::restore_snapshot(const EngineSnapshot& snap, std::string* err) {
     return impl_->restore_snapshot(snap, err);

@@ -20,6 +20,7 @@ TEST_SLICE9 := $(BUILD_DIR)/test_slice9
 TEST_SLICE10 := $(BUILD_DIR)/test_slice10
 TEST_SLICE12A := $(BUILD_DIR)/test_slice12a
 TEST_SLICE12B := $(BUILD_DIR)/test_slice12b
+TEST_SLICE12C := $(BUILD_DIR)/test_slice12c
 
 # Plain C++ objects (no Objective-C, no framework references) and the
 # Objective-C++ Metal runtime objects, kept apart so C++-only tests never need
@@ -103,6 +104,9 @@ $(TEST_SLICE12A): tests/test_slice12a.mm tests/test_slice7.mm tests/test_slice3.
 $(TEST_SLICE12B): tests/test_slice12b.mm tests/test_slice7.mm tests/test_slice3.mm tests/synthetic_mtp.hpp $(ALL_OBJS) $(SERVER_OBJS) | $(BUILD_DIR)
 	$(CXX) $(OBJCXXFLAGS) $(DEPFLAGS) -MF $(BUILD_DIR)/test_slice12b.d $< $(ALL_OBJS) $(SERVER_OBJS) $(LDFLAGS) -o $@
 
+$(TEST_SLICE12C): tests/test_slice12c.mm tests/test_slice7.mm tests/test_slice3.mm $(ALL_OBJS) $(SERVER_OBJS) | $(BUILD_DIR)
+	$(CXX) $(OBJCXXFLAGS) $(DEPFLAGS) -MF $(BUILD_DIR)/test_slice12c.d $< $(ALL_OBJS) $(SERVER_OBJS) $(LDFLAGS) -o $@
+
 # Check every production object and the linked executable.
 check-no-mmap: $(NO_MMAP_OBJS)
 	@symbols="$$($(NM) -u $(NO_MMAP_OBJS))" || exit 1; \
@@ -121,10 +125,10 @@ check-headers:
 	@echo "check-headers: PASS"
 
 test-agent:
-	python3 -m unittest -v tests/test_q4m_agent.py
+	python3 -m unittest -v tests/test_q4m_agent.py tests/test_q4m_broker.py
 
 test: $(TEST_SMOKE) $(TEST_SLICE1) $(TEST_SLICE2) $(TEST_SLICE3) $(TEST_SLICE4) $(TEST_SLICE5) $(TEST_SLICE7) $(TEST_SLICE8) \
-		$(TEST_SLICE9) $(TEST_SLICE10) $(TEST_SLICE12A) $(TEST_SLICE12B) $(BIN) \
+		$(TEST_SLICE9) $(TEST_SLICE10) $(TEST_SLICE12A) $(TEST_SLICE12B) $(TEST_SLICE12C) $(BIN) \
 		check-no-mmap check-headers test-agent
 	./$(TEST_SMOKE)
 	./$(TEST_SLICE1) ./$(BIN)
@@ -138,6 +142,7 @@ test: $(TEST_SMOKE) $(TEST_SLICE1) $(TEST_SLICE2) $(TEST_SLICE3) $(TEST_SLICE4) 
 	./$(TEST_SLICE10) ./$(BIN)
 	./$(TEST_SLICE12A) ./$(BIN)
 	./$(TEST_SLICE12B) ./$(BIN)
+	./$(TEST_SLICE12C) ./$(BIN)
 
 clean:
 	rm -rf $(BUILD_DIR)

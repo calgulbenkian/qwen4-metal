@@ -38,7 +38,7 @@ Built-in `--profile` guardrails: `macbook` and `studio` default to `max_ctx = 32
 
 `--ppl FILE` prints one deterministic perplexity line (`ppl: tokens=… scored=… nll=… ppl=… prefill_tok_s=… kv=… engram=… elapsed_s=…`, never the text): exact FP64 log-sum-exp cross-entropy over the tokenized file in windows of `--ppl-ctx` tokens (default `min(max_ctx, 2048)`), non-overlapping or sliding by `--ppl-stride` (only new targets scored), optionally capped by `--ppl-max-tokens`. Use it for `--ple-gguf` / `--kv-cache` / quantization ablations.
 
-`--spec-ngram K` (0..16) and `--spec-mtp K` (0..8) turn on lossless speculative decoding for `--prompt`, `--chat` and `--serve` (both default `0`: no extra GPU bytes and the unchanged decode loop). The N-gram drafter proposes up to `K` tokens from the longest recent repeated suffix (3..8 tokens; works on any GGUF, ~2.3 MB of fixed host tables); `--spec-mtp` drafts with the GGUF's trailing MTP block (`blk.<base>.nextn.*`, e.g. `Qwen4-35B-A3B-OBLITERATED-MTP-Q4_K_M.gguf`) when the N-gram drafter finds no match, and fails closed on a GGUF without one. Each draft is verified in one batched forward pass; rejected tokens are rolled back without any replay pass (per-step Gated DeltaNet / PLE state snapshots plus QSA cache truncation, for every `--kv-cache` type). Greedy output is byte-identical to non-speculative decoding; sampled output keeps the exact target distribution (Leviathan et al. rejection sampling). The stats line gains `| spec drafted=D accepted=A rate=R%` (counters only).
+`--spec-ngram K` (0..16) and `--spec-mtp K` (0..8) turn on lossless speculative decoding for `--prompt`, `--chat` and `--serve` (both default `0`: no extra GPU bytes and the unchanged decode loop). The N-gram drafter proposes up to `K` tokens from the longest recent repeated suffix (3..8 tokens; works on any GGUF, ~2.3 MB of fixed host tables); `--spec-mtp` drafts with the GGUF's trailing MTP block (`blk.<base>.nextn.*`, e.g. `Qwen4-35B-A3B-OBLITERATED-MTP-Q4_K_M.gguf`) when the N-gram drafter finds no match, and fails closed on a GGUF without one. Each draft is verified in one batched forward pass; rejected tokens are rolled back without any replay pass (per-step Gated DeltaNet / PLE state snapshots plus QSA cache truncation, for every `--kv-cache` type). Greedy parity is tested against the plain decoder on the covered synthetic fixtures and configurations. Different batch shapes, kernels, or devices can change rounding at near-tied logits. Sampled output keeps the exact target distribution (Leviathan et al. rejection sampling). The stats line gains `| spec drafted=D accepted=A rate=R%` (counters only).
 
 Matmul kernels are chosen from `(type, in_dim, T == 1)` (`metal_mat_kernel()`) — never `out_dim` — so merged / separate tensors and prefill chunks agree bit for bit: a full-SIMD GEMV for `in_dim == 256` float weights (`hc_*_up`), an 8-SIMD-group split-K GEMV for `in_dim >= 8192` (`hc_*_down_inject`), and a hierarchical-FP32 `simdgroup_float8x8` tiled GEMM for prefill at `in_dim >= 512` (8 formats), with an opt-in small-batch hint (`prefer_small_mm`) routing `2 <= T <= 17` bursts inside `Qwen4Engine` to the Split-K 8-token GEMM to avoid 32×32 MMA under-occupancy during speculative verification. Single-token decode overlaps the layer-1 Engram NVMe reads with layer 0 on the GPU (bit-identical to the synchronous path).
 
@@ -48,18 +48,34 @@ Matmul kernels are chosen from `(type, in_dim, T == 1)` (`metal_mat_kernel()`) �
 - `GET /v1/models`, `POST /v1/chat/completions` (OpenAI-compatible): `tools` / `tool_choice`, `role: "tool"` messages and assistant `tool_calls` (Qwen's official tool template; replies parsed into `message.tool_calls` / streamed `delta.tool_calls` with `finish_reason: "tool_calls"`), plus exact-prefix reuse — an append-only follow-up continues the live KV / GDN state, and a leading system (+ tools) block of 64–4096 tokens is snapshotted to host RAM and restored for later requests (`usage.prompt_tokens_details.cached_tokens`).
 - `GET /health` also reports `engram_cache_hits` / `engram_cache_misses` / `engram_cache_bytes`, `engram_type` and `ple_external` (`"none"` / `false` while unloaded), and the speculative-decoding counters `spec_ngram`, `spec_mtp`, `spec_drafted`, `spec_accepted`, `spec_accept_rate` (all `0` when disabled).
 
+## Local server control
+
+With `--serve --port 0 --ready-fd N`, the server writes one JSON line to inherited descriptor N after listen and closes it. The line reports the PID, assigned loopback port, profile, memory limits, context size, lazy loading and authentication status. It signals a bound listener. An eager model load can still fail.
+
+For private clients, pass `--auth-token-fd N` to both programs with separate pipes carrying the same printable ASCII bearer token (no spaces, up to 4096 bytes including optional trailing CR/LF, close the writer). Authentication covers every route, including the UI. Without this flag, local requests remain unauthenticated. Never put credentials in command arguments.
+
+`POST /api/tokenize` takes either `{"text":"..."}` or the completion request's messages, tools and thinking mode. It counts tokens without advancing chat or running inference. On a lazy server the tokenizer reads GGUF metadata only. The snapshot estimate is zero until the engine loads, so preliminary eligibility cannot guarantee a snapshot. RAM headroom and the exact pre-assistant boundary are checked at generation time.
+
 ## Local autonomous harness (`tools/q4m_agent.py`)
 
-`tools/q4m_agent.py` is a stdlib-only Python 3.9+ autonomous coding harness co-designed with `qwen4-metal`'s `/v1/chat/completions` tool calling and host-RAM prefix snapshot cache (loopback-only by default; workspace-sandboxed file and shell tools):
+The Python 3.9+ harness uses the standard library and connects only to 127.0.0.1. For example, in a trusted project with a unittest suite, run
 
 ```sh
-python3 tools/q4m_agent.py \
-  --workspace /path/to/repo \
-  --goal "Add unit tests for foo.py and make pytest pass" \
-  --final-verify "pytest -q"
+python3 tools/q4m_agent.py --workspace /path/to/repo \
+  --goal "Add tests for foo.py" \
+  --verify-cmd 'suite=["python3","-m","unittest","discover","-v"]' \
+  --final-verify "python3 -m unittest discover -v"
 ```
 
-It runs Phase 1 planning with `think: true` (writing `PLAN.md`), executes one focused deliverable per task with `think: false` (maximizing prefix reuse), independently checks each task's verification command before marking it done, auto-continues on `length` cutoffs, and auto-compacts context into a concise Handoff Spec before hitting 75% of `max_ctx`.
+Plans contain 1–8 tasks with unique IDs, optional `depends_on`, target `files` (or explicit `"scope":"workspace"`) and a registered `verify_id`. Available profiles include `unittest`, `python_compile`, `make_test` and `pytest` (requires an existing pytest installation). An omitted ID defaults to the first operator-supplied `--verify-cmd`, then to `final` if supplied. The controller parses `--final-verify` as fixed arguments with Python's shlex. Shell operators have no special meaning. Old plans with `verify_cmd` must be migrated.
+
+The Workspace Broker walks file paths relative to open directories, rejects links and protected paths, bounds text reads, and replaces files atomically. Model writes are limited to declared targets. A task needs its files, a passing check on the current revision and an explicit `finish_task`. Downstream tasks are skipped on failure. A failing final check can trigger one repair phase bounded by `--repair-steps`, `--repair-max-cmds` and `--repair-timeout-s`.
+
+**Use a trusted workspace.** Registered commands use fixed argument lists, a minimal environment, closed stdin, bounded output and a separate process group. Tests, imports and Makefiles can still execute model-written or project code with your user permissions, including access outside the workspace and to the network. The broker provides no OS isolation for commands. `--allow-unsafe-shell` additionally exposes arbitrary shell commands to the model. Revisions cover broker changes and observed files. Avoid concurrent external writers.
+
+Before each builder call the agent counts the exact messages and tools, reserves completion space and compacts history into controller-owned task state at 75% of context or under snapshot pressure. Health discovery defaults to 4096 tokens on failure. Legacy servers returning 404 for token counting use an approximate character estimate.
+
+Use `--goal-stdin --no-disk-artifacts` to keep the goal out of argv and suppress automatic PLAN.md and report writes. Explicit work products and files created by verification commands can still persist. `--events-jsonl` emits version 1 progress events with run-local task aliases and one terminal `run.finished`. Send newline-delimited `{"cmd":"cancel"}` through `--control-fd N` to stop between turns or terminate a running command group. With `--require-approval`, answer each `approval.required` for model writes or commands with `{"cmd":"approve","id":"..."}` or `{"cmd":"decline","id":"..."}`. Events omit arguments and file contents, so approval is by operation type only.
 
 ## Build & test
 

@@ -751,7 +751,8 @@ struct S7Resp {
     json::Value json;
 };
 
-static S7Resp s7_http(uint16_t port, const std::string& method, const std::string& path, const std::string& body = "") {
+static S7Resp s7_http(uint16_t port, const std::string& method, const std::string& path,
+                      const std::string& body = "", const std::string& headers = "") {
     S7Resp r;
     const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return r;
@@ -771,7 +772,7 @@ static S7Resp s7_http(uint16_t port, const std::string& method, const std::strin
         if (!body.empty()) {
             req += "Content-Type: application/json\r\nContent-Length: " + std::to_string(body.size()) + "\r\n";
         }
-        req += "\r\n" + body;
+        req += headers + "\r\n" + body;
         size_t off = 0;
         while (off < req.size()) {
             const ssize_t n = ::send(fd, req.data() + off, req.size() - off, 0);

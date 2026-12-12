@@ -64,6 +64,21 @@ constexpr const char* kCsp =
     "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; "
     "img-src 'self' data:; form-action 'self'; frame-ancestors 'none'";
 
+// Compare all bytes for equal-length credentials. Volatile loads prevent
+// the optimizer from substituting an early-exit comparison.
+bool ct_equal(std::string_view a, std::string_view b) {
+    const volatile unsigned char* x = reinterpret_cast<const volatile unsigned char*>(a.data());
+    const volatile unsigned char* y = reinterpret_cast<const volatile unsigned char*>(b.data());
+    const size_t n = std::max(a.size(), b.size());
+    unsigned diff = a.size() == b.size() ? 0u : 1u;
+    for (size_t i = 0; i < n; ++i) {
+        const unsigned char cx = i < a.size() ? x[i] : 0u;
+        const unsigned char cy = i < b.size() ? y[i] : 0u;
+        diff |= unsigned(cx ^ cy);
+    }
+    return diff == 0;
+}
+
 std::string ascii_lower(std::string_view s) {
     std::string out(s);
     for (char& c : out) {
@@ -94,6 +109,7 @@ const char* status_text(int code) {
     switch (code) {
         case 200: return "OK";
         case 400: return "Bad Request";
+        case 401: return "Unauthorized";
         case 403: return "Forbidden";
         case 404: return "Not Found";
         case 405: return "Method Not Allowed";
@@ -1038,7 +1054,7 @@ struct Server::Impl {
         lingering_close(fd);
     }
 
-    enum class Route { None, Ui, Health, Chat, Stop, Reset, Unload, Completions, Models };
+    enum class Route { None, Ui, Health, Tokenize, Chat, Stop, Reset, Unload, Completions, Models };
 
     static Route route_of(const std::string& path, const char** method) {
         struct R {
@@ -1049,6 +1065,7 @@ struct Server::Impl {
         static const R kRoutes[] = {
             {"/", "GET", Route::Ui},
             {"/health", "GET", Route::Health},
+            {"/api/tokenize", "POST", Route::Tokenize},
             {"/api/chat", "POST", Route::Chat},
             {"/api/stop", "POST", Route::Stop},
             {"/api/reset", "POST", Route::Reset},
@@ -1108,6 +1125,14 @@ struct Server::Impl {
             }
         }
         const char* method = nullptr;
+        if (!opt.auth_token.empty()) {
+            const auto* auth = req->header("authorization");
+            if (!auth || req->count("authorization") != 1 || !ct_equal(*auth, "Bearer " + opt.auth_token)) {
+                *status = 401;
+                *msg = "unauthorized";
+                return false;
+            }
+        }
         const Route route = route_of(req->path, &method);
         // /v1/models exists for GET only: any other method is an unknown
         // route (404), as it was before the listing existed (Slice 4 pins
@@ -1274,6 +1299,10 @@ struct Server::Impl {
                 send_json(fd, 200, v);
                 return;
             }
+            case Route::Tokenize:
+                if (!body_object(fd, req, false, &body)) return;
+                api_tokenize(fd, body);
+                return;
             case Route::Chat:
                 if (!body_object(fd, req, false, &body)) return;
                 api_chat(fd, body);
@@ -1832,65 +1861,118 @@ struct Server::Impl {
     // Local OpenAI-compatible endpoint: stateless semantics (every reply
     // equals a fresh prefill of the whole prompt), with exact-prefix KV / GDN
     // reuse underneath.
-    void api_completions(int fd, const Value& body) {
-        std::string err;
+    struct CompletionInput {
+        std::vector<ChatMessage> msgs;
+        ToolRequest tr;
+        bool stream = false, think = false, include_usage = false;
+        uint64_t max_tokens = 0;
+        SamplerParams sp;
+        std::string text;
+    };
+
+    // Token counting and generation must render exactly the same bytes.
+    bool render_completion(const Value& body, CompletionInput& input, std::string& err) {
+        auto& [msgs, tr, stream, think, include_usage, max_tokens, sp, text] = input;
+        think = opt.think;
+        max_tokens = opt.max_tokens;
+        auto invalid = [&](const std::string& reason) {
+            err = reason;
+            return false;
+        };
         const Value* msgs_v = body.find("messages");
         if (!msgs_v || !msgs_v->is_array() || msgs_v->size() == 0) {
-            return send_error(fd, 400, "'messages' must be a non-empty array");
+            return invalid("'messages' must be a non-empty array");
         }
-        std::vector<ChatMessage> msgs;
         std::unordered_set<std::string> pending;
         size_t remaining = 0;
         for (const Value& mv : msgs_v->as_array()) {
             ChatMessage m;
-            if (!parse_message(mv, &m, &err)) return send_error(fd, 400, err);
+            if (!parse_message(mv, &m, &err)) return false;
             if (m.role == "tool") {
                 if (!remaining || (!pending.empty() && !pending.erase(m.tool_call_id))) {
-                    return send_error(fd, 400, "unexpected or duplicate tool_call_id");
+                    return invalid("unexpected or duplicate tool_call_id");
                 }
                 --remaining;
             } else {
-                if (remaining) return send_error(fd, 400, "missing tool response");
+                if (remaining) return invalid("missing tool response");
                 remaining = m.tool_calls.size();
                 for (const auto& call : m.tool_calls) {
                     if (!call.id.empty() && !pending.insert(call.id).second) {
-                        return send_error(fd, 400, "duplicate tool call id");
+                        return invalid("duplicate tool call id");
                     }
                 }
                 if (!pending.empty() && pending.size() != remaining) {
-                    return send_error(fd, 400, "tool calls must either all supply ids or all omit them");
+                    return invalid("tool calls must either all supply ids or all omit them");
                 }
             }
             msgs.push_back(std::move(m));
         }
-        if (remaining) return send_error(fd, 400, "missing tool response");
-        ToolRequest tr;
-        if (!parse_tools(body, &tr, &err)) return send_error(fd, 400, err);
+        if (remaining) return invalid("missing tool response");
+        if (!parse_tools(body, &tr, &err)) return false;
         tr.tool_syntax = !tr.active.empty();
         for (const ChatMessage& m : msgs) tr.tool_syntax = tr.tool_syntax || m.role == "tool" || !m.tool_calls.empty();
-        const bool tools_mode = !tr.active.empty();  // parse the reply for tool calls
-        bool stream = false, think = opt.think, include_usage = false;
-        uint64_t max_tokens = opt.max_tokens;
-        SamplerParams sp;
         if (!opt_bool(body, "stream", &stream, &err) || !opt_bool(body, "think", &think, &err) ||
             !opt_u64(body, "max_tokens", 1u << 24, &max_tokens, &err) || !parse_sampling(body, opt.sampling, &sp, &err)) {
-            return send_error(fd, 400, err);
+            return false;
         }
         if (const Value* so = body.find("stream_options"); so && !so->is_null()) {
             if (!so->is_object() || !opt_bool(*so, "include_usage", &include_usage, &err)) {
-                return send_error(fd, 400, err.empty() ? std::string("'stream_options' must be an object") : err);
+                return invalid(err.empty() ? std::string("'stream_options' must be an object") : err);
             }
         }
 
+        return tr.tool_syntax ? format_chat_with_tools(msgs, tr.active, think, &text, &err)
+                              : format_chat(msgs, think, &text, &err);
+    }
+
+    void api_tokenize(int fd, const Value& body) {
+        CompletionInput input;
+        std::string err;
+        if (const auto* raw = body.find("text")) {
+            if (!raw->is_string() || body.find("messages") || body.find("tools")) {
+                return send_error(fd, 400, "expected text or messages");
+            }
+            input.text = raw->as_string();
+        } else if (!render_completion(body, input, err)) {
+            return send_error(fd, 400, err);
+        }
+        std::unique_lock<std::mutex> g(gen_mu, std::try_to_lock);
+        if (!g.owns_lock()) return send_error(fd, 409, "a generation is in progress");
+        if (!tok) {
+            GGUFModel metadata;
+            auto t = std::make_unique<Tokenizer>();
+            if (!metadata.open(opt.model_path, &err) || !t->load(metadata, &err)) {
+                return send_error(fd, 503, "tokenizer load failed");
+            }
+            tok = std::move(t);
+        }
+        std::vector<int32_t> ids;
+        if (!encode_text(input.text, &ids, &err)) return send_error(fd, 400, "encode failed: " + err);
+        const uint32_t n = static_cast<uint32_t>(ids.size());
+        const uint64_t est = eng.estimate_snapshot_bytes(n), cap = opt.turn_snap_max_host_bytes;
+        g.unlock();
+        Value v = Value::object();
+        v.set("ok", true);
+        v.set("tokens", n);
+        v.set("max_ctx", opt.engine.max_ctx);
+        v.set("turn_snap_estimated_bytes", est);
+        v.set("turn_snap_max_host_bytes", cap);
+        v.set("turn_snap_eligible", cap > 0 && n >= kPrefixMinTokens && n <= kTurnSnapMaxTokens && est <= cap);
+        send_json(fd, 200, v);
+    }
+
+    void api_completions(int fd, const Value& body) {
+        std::string err;
+        CompletionInput input;
+        if (!render_completion(body, input, err)) return send_error(fd, 400, err);
+        const auto& [msgs, tr, stream, think, include_usage, max_tokens, sp, text] = input;
+        const bool tools_mode = !tr.active.empty();
         std::unique_lock<std::mutex> g(gen_mu, std::try_to_lock);
         if (!g.owns_lock()) return send_error(fd, 409, "a generation is already in progress");
         BusyScope busy(*this);
         if (!eng.loaded() && !ensure_loaded(&err)) return send_error(fd, 503, "model load refused: " + err);
-        std::string text;
         std::vector<int32_t> ids;
-        const bool formatted = tr.tool_syntax ? format_chat_with_tools(msgs, tr.active, think, &text, &err)
-                                              : format_chat(msgs, think, &text, &err);
-        if (!formatted || !encode_text(text, &ids, &err)) return send_error(fd, 400, "encode failed: " + err);
+        if (!encode_text(text, &ids, &err)) return send_error(fd, 400, "encode failed: " + err);
         if (ids.empty() || ids.size() + 1 > eng.max_ctx()) {
             return send_error(fd, 400, "prompt (" + std::to_string(ids.size()) + " tokens) exceeds max_ctx (" +
                                            std::to_string(eng.max_ctx()) + ")");
@@ -1975,21 +2057,26 @@ struct Server::Impl {
         // and min_free_ram_bytes headroom BEFORE allocating any host memory.
         if (opt.turn_snap_max_host_bytes > 0 && turn_end >= kPrefixMinTokens && turn_end <= kTurnSnapMaxTokens &&
             turn_end > pf.skip && turn_end > sys_split && turn_end < ids.size()) {
-            pf.splits.emplace_back(turn_end, [this, &ids, turn_end, &turn_reason, &turn_saved] {
-                if (!snapshot_fits("turn snapshot", opt.turn_snap_max_host_bytes, turn_stats, &turn_reason)) return;
-                EngineSnapshot next_snap;
-                std::string serr;
-                if (!eng.save_snapshot(&next_snap, &serr)) return;
-                if (next_snap.host_bytes() > opt.turn_snap_max_host_bytes) {
-                    ++turn_stats.skips_cap;
-                    turn_reason = "cap";
-                    return;
-                }
-                turn_saved = true;
-                turn_reason = "none";
-                turn_snap.snap = std::move(next_snap);
-                turn_snap.tokens.assign(ids.begin(), ids.begin() + static_cast<std::ptrdiff_t>(turn_end));
-            });
+            if (eng.estimate_snapshot_bytes(static_cast<uint32_t>(turn_end)) > opt.turn_snap_max_host_bytes) {
+                ++turn_stats.skips_cap;
+                turn_reason = "cap";
+            } else {
+                pf.splits.emplace_back(turn_end, [this, &ids, turn_end, &turn_reason, &turn_saved] {
+                    if (!snapshot_fits("turn snapshot", opt.turn_snap_max_host_bytes, turn_stats, &turn_reason)) return;
+                    EngineSnapshot next_snap;
+                    std::string serr;
+                    if (!eng.save_snapshot(&next_snap, &serr)) return;
+                    if (next_snap.host_bytes() > opt.turn_snap_max_host_bytes) {
+                        ++turn_stats.skips_cap;
+                        turn_reason = "cap";
+                        return;
+                    }
+                    turn_saved = true;
+                    turn_reason = "none";
+                    turn_snap.snap = std::move(next_snap);
+                    turn_snap.tokens.assign(ids.begin(), ids.begin() + static_cast<std::ptrdiff_t>(turn_end));
+                });
+            }
         }
 
         const uint32_t budget =
@@ -2177,8 +2264,32 @@ struct Server::Impl {
     }
 
     // ---- lifecycle --------------------------------------------------------
+    bool notify_ready() {
+        if (opt.ready_fd < 0) return true;
+        Value v = Value::object();
+        v.set("ok", true);
+        v.set("pid", ::getpid());
+        v.set("port", static_cast<unsigned>(port.load()));
+        v.set("profile", opt.profile.empty() ? std::string("custom") : opt.profile);
+        v.set("max_gpu_bytes", opt.engine.max_gpu_bytes);
+        v.set("min_free_ram_bytes", opt.engine.min_free_ram_bytes);
+        v.set("max_ctx", opt.engine.max_ctx);
+        v.set("lazy_load", opt.lazy_load);
+        v.set("auth_required", !opt.auth_token.empty());
+        const std::string line = json::serialize(v) + "\n";
+        size_t pos = 0;
+        while (pos < line.size()) {
+            const ssize_t n = ::write(opt.ready_fd, line.data() + pos, line.size() - pos);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return false;
+            pos += size_t(n);
+        }
+        ::close(std::exchange(opt.ready_fd, -1));
+        return true;
+    }
+
     void close_fds() {
-        for (int* fd : {&listen_fd, &wake_r, &wake_w}) {
+        for (int* fd : {&listen_fd, &wake_r, &wake_w, &opt.ready_fd}) {
             if (*fd >= 0) ::close(*fd);
             *fd = -1;
         }
@@ -2192,6 +2303,10 @@ struct Server::Impl {
         }
         started = true;
         start_ts.store(static_cast<uint64_t>(std::time(nullptr)));
+        if (opt.ready_fd >= 0 && ::fcntl(opt.ready_fd, F_GETFD) < 0) {
+            *err = "server: invalid ready fd";
+            return false;
+        }
         listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
         if (listen_fd < 0) {
             *err = std::string("server: socket failed: ") + std::strerror(errno);
@@ -2224,6 +2339,11 @@ struct Server::Impl {
             return false;
         }
         port.store(ntohs(bound.sin_port));
+        if (!notify_ready()) {
+            *err = "server: readiness write failed";
+            close_fds();
+            return false;
+        }
         set_nonblocking(listen_fd, true);
         int pfd[2];
         if (::pipe(pfd) != 0) {

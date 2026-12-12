@@ -199,6 +199,8 @@ public:
     // Exact host bytes save_snapshot() would allocate at the current n_past
     // (0 when unloaded, inside a batch, or after an error). Allocates nothing.
     uint64_t snapshot_bytes() const;
+    // Same layout at a hypothetical token count, even before prefill. Zero when unloaded.
+    uint64_t estimate_snapshot_bytes(uint32_t n_tokens) const;
 
     // Copies the current sequence state into *out (replacing its contents).
     // Fails closed when the engine is unloaded, a batch is open, or the state
