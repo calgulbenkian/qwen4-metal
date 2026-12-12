@@ -237,6 +237,7 @@ struct Qwen4Engine::Impl {
     EngramTable engram;
     PleDims ple_dims;
     std::vector<int32_t> history;  // last (ngram_size - 1) tokens for the n-gram hash
+    uint64_t head_projections = 0;
     MetalBuffer lbuf;              // persistent last-token logits [n_vocab] (all_logits == false)
     uint32_t arena_tokens = 0;     // micro-batch size the scratch arena covers
 
@@ -1149,7 +1150,7 @@ struct Qwen4Engine::Impl {
     // take_snap (forward_verify, T >= 2): fill the VerifyStepCache.
     // hidden_out (MTP): receives the post-last-base-layer 4-stream state
     // [T, hc * n_embd].
-    bool forward_chunk(const int32_t* toks, uint32_t T, bool all_logits, float* logits_out, std::string* err,
+    bool forward_chunk(const int32_t* toks, uint32_t T, ForwardMode mode, float* logits_out, std::string* err,
                        bool take_snap = false, std::vector<float>* hidden_out = nullptr) {
         const uint32_t n = hp.n_embd, hc = hp.hc_count;
         const uint64_t C = static_cast<uint64_t>(n) * hc;
@@ -1169,6 +1170,7 @@ struct Qwen4Engine::Impl {
             ple_emb[s].resize(static_cast<size_t>(T) * ple_dims.emb_dim);
             if (!overlap && !engram.gather_rows(ple_rows[s], ple_emb[s].data(), err)) return false;
         }
+        const bool all_logits = mode == ForwardMode::AllLogits;
         const uint32_t n_out = all_logits ? T : 1;
         // Last-token logits land in the persistent lbuf; all-token logits need
         // a buffer of their own.
@@ -1331,6 +1333,7 @@ struct Qwen4Engine::Impl {
                                                MetalBinding(hid_gpu), static_cast<uint32_t>(C), 0, err)) {
                 return false;
             }
+            if (mode == ForwardMode::AdvanceState) return true;
             // Final head: hc_mix over the trunk streams (no inject), then output.weight.
             const MetalBinding last = res.at(all_logits ? 0 : static_cast<uint64_t>(T - 1) * C * kF);
             const Mat& out_w = tied ? tok_embd : output;
@@ -1355,7 +1358,10 @@ struct Qwen4Engine::Impl {
             state_ok = false;  // the GPU may have partially advanced recurrent state
             return false;
         }
-        std::memcpy(logits_out, lout->data(), static_cast<size_t>(n_out) * n_vocab * kF);
+        if (mode != ForwardMode::AdvanceState) {
+            ++head_projections;
+            std::memcpy(logits_out, lout->data(), static_cast<size_t>(n_out) * n_vocab * kF);
+        }
         if (hidden_out) {
             const float* hp_ = static_cast<const float*>(hid_gpu.data());
             hidden_out->assign(hp_, hp_ + static_cast<size_t>(T) * C);
@@ -1367,7 +1373,9 @@ struct Qwen4Engine::Impl {
         return true;
     }
 
-    bool forward(std::span<const int32_t> tokens, std::vector<float>* logits, std::string* err, bool all_logits) {
+    bool forward(std::span<const int32_t> tokens, std::vector<float>* logits, std::string* err,
+                 ForwardMode mode, const std::function<bool()>& cancel_check) {
+        const bool all_logits = mode == ForwardMode::AllLogits;
         if (!is_loaded) {
             set_err(err, "engine: not loaded");
             return false;
@@ -1380,7 +1388,7 @@ struct Qwen4Engine::Impl {
             set_err(err, "engine: a speculative verify is pending; call commit_verify() or reset_state()");
             return false;
         }
-        if (tokens.empty() || !logits) {
+        if (tokens.empty() || (!logits && mode != ForwardMode::AdvanceState)) {
             set_err(err, "engine: forward needs at least one token");
             return false;
         }
@@ -1397,14 +1405,21 @@ struct Qwen4Engine::Impl {
             }
         }
         const size_t T = tokens.size();
-        logits->assign(all_logits ? T * n_vocab : n_vocab, 0.0f);
+        if (logits) logits->assign(all_logits ? T * n_vocab : n_vocab, 0.0f);
         for (size_t t0 = 0; t0 < T;) {
+            if (cancel_check && cancel_check()) {
+                if (t0 > 0) state_ok = false;
+                if (logits) logits->clear();
+                set_err(err, "prefill cancelled");
+                return false;
+            }
             const uint32_t ub = mtp_loaded ? std::min(opt.max_ubatch, hid_cap) : opt.max_ubatch;
             const uint32_t c = static_cast<uint32_t>(std::min<size_t>(ub, T - t0));
-            float* dst = all_logits ? logits->data() + t0 * n_vocab : logits->data();
+            const ForwardMode chunk_mode = !all_logits && t0 + c < T ? ForwardMode::AdvanceState : mode;
+            float* dst = logits ? logits->data() + (all_logits ? t0 * n_vocab : 0) : nullptr;
             std::vector<float> hid;
-            if (!forward_chunk(tokens.data() + t0, c, all_logits, dst, err, false, mtp_loaded ? &hid : nullptr)) {
-                logits->clear();
+            if (!forward_chunk(tokens.data() + t0, c, chunk_mode, dst, err, false, mtp_loaded ? &hid : nullptr)) {
+                if (logits) logits->clear();
                 if (t0 > 0) {
                     state_ok = false;
                     if (err) {
@@ -1549,7 +1564,7 @@ struct Qwen4Engine::Impl {
         const uint32_t old = n_past;
         all_logits->assign(T * n_vocab, 0.0f);
         std::vector<float> hid;
-        if (!forward_chunk(tokens.data(), static_cast<uint32_t>(T), true, all_logits->data(), err, true,
+        if (!forward_chunk(tokens.data(), static_cast<uint32_t>(T), ForwardMode::AllLogits, all_logits->data(), err, true,
                            mtp_loaded ? &hid : nullptr)) {
             all_logits->clear();
             return false;
@@ -1956,9 +1971,15 @@ bool Qwen4Engine::restore_snapshot(const EngineSnapshot& snap, std::string* err)
 }
 uint64_t Qwen4Engine::state_fingerprint() const { return impl_->fingerprint(); }
 bool Qwen4Engine::forward(std::span<const int32_t> tokens, std::vector<float>* logits, std::string* err,
-                          bool all_logits) {
-    return impl_->forward(tokens, logits, err, all_logits);
+                          bool all_logits, const std::function<bool()>& cancel_check) {
+    return impl_->forward(tokens, logits, err, all_logits ? ForwardMode::AllLogits : ForwardMode::LastLogits,
+                          cancel_check);
 }
+bool Qwen4Engine::forward_state(std::span<const int32_t> tokens, std::string* err,
+                                const std::function<bool()>& cancel_check) {
+    return impl_->forward(tokens, nullptr, err, ForwardMode::AdvanceState, cancel_check);
+}
+uint64_t Qwen4Engine::head_projections() const { return impl_->head_projections; }
 uint32_t Qwen4Engine::n_past() const { return impl_->n_past; }
 uint32_t Qwen4Engine::n_vocab() const { return impl_->n_vocab; }
 uint32_t Qwen4Engine::max_ctx() const { return impl_->opt.max_ctx; }

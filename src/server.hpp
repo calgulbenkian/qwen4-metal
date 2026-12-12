@@ -16,7 +16,8 @@
 //  * Single-flight generation: a second /api/chat or /v1/chat/completions
 //    while one runs gets 409. GET /, GET /health and POST /api/stop never
 //    wait for a generation (health reads an atomic snapshot, never the
-//    engine).
+//    engine). /health exposes generation_id (zero when idle). /api/stop
+//    accepts an optional generation_id to target only that generation.
 //  * /api/chat SSE: event status {state, prompt_tokens, n_past, max_ctx,
 //    auto_reset, reloaded}; event token {text[, raw_hex]}; event done
 //    {finish: stop|length|cancelled|disconnected, prompt_tokens,
@@ -32,7 +33,7 @@
 //  * POST /v1/chat/completions (specs/SLICE-7-USABILITY-TOOLS-PREFILL.md §3.3)
 //    accepts OpenAI "tools" / "tool_choice", role "tool" messages (each run
 //    must follow an assistant message with tool_calls) and assistant
-//    messages with "content": null plus "tool_calls". With active tools the
+//    messages with "content": null plus "tool_calls". With active tools and a normal stop the
 //    reply is parsed: reasoning goes to "reasoning_content", <tool_call>
 //    blocks become message.tool_calls (ids "call_q4m_<seq>_<i>") with
 //    finish_reason "tool_calls"; streaming sends text live until a
@@ -96,6 +97,10 @@ struct ServerOptions {
     // Operational log sink (never receives prompt or reply text). Empty:
     // lines go to stderr.
     std::function<void(const std::string&)> log;
+
+    // Optional diagnostics for allocation policy and prefill boundaries.
+    MetalContext::RamProbe ram_probe = nullptr;
+    std::function<void()> on_prefill_step;
 
     // Diagnostics / test hook: called on the generation thread after each
     // streamed token, before the cancellation check. Receives only the

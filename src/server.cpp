@@ -43,6 +43,7 @@
 #include <mutex>
 #include <optional>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -653,6 +654,7 @@ bool http_origin_allowed(std::string_view origin, uint16_t port) {
 // ---------------------------------------------------------------------------
 struct Server::Impl {
     explicit Impl(ServerOptions o) : opt(std::move(o)), model_name(basename_of(opt.model_path)) {
+        eng.context().set_ram_probe(opt.ram_probe);
         // Speculative decoding sizes the engine's VerifyStepCache and loads
         // the MTP block; both stay off (0 bytes) unless requested.
         spec.ngram = opt.spec_ngram;
@@ -661,7 +663,6 @@ struct Server::Impl {
             opt.engine.spec_max_draft = std::max(opt.engine.spec_max_draft, std::max(spec.ngram, spec.mtp));
             if (spec.mtp > 0) opt.engine.enable_mtp = true;
             ng = std::make_unique<NgramDrafter>();
-            spec_rng = opt.sampling.seed ^ 0xD1B54A32D192ED03ull;
         }
     }
 
@@ -695,6 +696,15 @@ struct Server::Impl {
         bool fresh = true;
         int32_t last = -1;  // sampled but not fed (stop token or truncation); -1 if none
         std::string system;
+        std::vector<int32_t> ngram_ring;
+
+        void remember(std::span<const int32_t> tokens) {
+            constexpr size_t limit = 8192;
+            tokens = tokens.last(std::min(tokens.size(), limit));
+            const size_t keep = std::min(ngram_ring.size(), limit - tokens.size());
+            ngram_ring.erase(ngram_ring.begin(), ngram_ring.end() - keep);
+            ngram_ring.insert(ngram_ring.end(), tokens.begin(), tokens.end());
+        }
     } conv;
     uint64_t completion_seq = 0;
 
@@ -712,7 +722,8 @@ struct Server::Impl {
     std::atomic<uint64_t> start_ts{0};  // /v1/models "created"
 
     // Lock-free snapshot for /health and the watchdog.
-    std::atomic<bool> s_loaded{false}, s_busy{false}, cancel{false};
+    std::atomic<bool> s_loaded{false};
+    std::atomic<uint64_t> next_gen_id{0}, active_gen_id{0}, cancelled_gen_id{0};
     std::atomic<uint64_t> s_gpu{0}, s_rows{0}, s_bytes{0};
     std::atomic<uint64_t> s_cache_hits{0}, s_cache_misses{0}, s_cache_bytes{0};
     std::atomic<bool> s_ple_external{false};
@@ -722,7 +733,6 @@ struct Server::Impl {
     // Speculative decoding (guarded by gen_mu, counters published atomically).
     SpecConfig spec;
     std::unique_ptr<NgramDrafter> ng;
-    uint64_t spec_rng = 0;
     std::atomic<uint64_t> s_spec_drafted{0}, s_spec_accepted{0};
     std::atomic<int64_t> last_activity_ns{0};
     std::mutex info_mu;
@@ -794,7 +804,7 @@ struct Server::Impl {
             log("load: refused or failed: " + *err);
             return false;
         }
-        if (!tok) {
+        {
             auto t = std::make_unique<Tokenizer>();
             if (!t->load(eng.model(), err)) {
                 eng.unload();
@@ -831,6 +841,9 @@ struct Server::Impl {
     void unload_locked(const char* reason) {
         const bool was = eng.loaded();
         eng.unload();
+        tok.reset();
+        stops.clear();
+        im_end = -1;
         invalidate_reuse(true);
         conv = Conv();
         update_snapshot();
@@ -843,18 +856,22 @@ struct Server::Impl {
         kick_watchdog();
     }
 
+    bool is_cancelled(uint64_t gen_id) const {
+        return cancelled_gen_id.load() == gen_id || stopping.load();
+    }
+
     // Marks a generation in flight for the lifetime of the scope (gen_mu held
     // for at least as long).
     struct BusyScope {
         Impl& s;
-        explicit BusyScope(Impl& impl) : s(impl) {
-            s.cancel.store(false);
-            s.s_busy.store(true);
+        const uint64_t gen_id;
+        explicit BusyScope(Impl& impl) : s(impl), gen_id(++s.next_gen_id) {
+            s.active_gen_id.store(gen_id);
         }
         ~BusyScope() {
             s.touch();  // before clearing busy: the watchdog never sees a stale idle time
             s.update_snapshot();
-            s.s_busy.store(false);
+            s.active_gen_id.store(0);
             s.kick_watchdog();
         }
     };
@@ -863,7 +880,7 @@ struct Server::Impl {
     bool try_idle_unload() {
         std::unique_lock<std::mutex> g(gen_mu, std::try_to_lock);
         if (!g.owns_lock()) return false;
-        if (!eng.loaded() || s_busy.load()) return false;
+        if (!eng.loaded() || active_gen_id.load() != 0) return false;
         if (idle_seconds() < static_cast<double>(opt.idle_unload_sec)) return false;
         char reason[64];
         std::snprintf(reason, sizeof(reason), "idle for %u s", opt.idle_unload_sec);
@@ -880,7 +897,7 @@ struct Server::Impl {
                 wd_cv.wait(lk, [&] { return wd_stop; });
                 break;
             }
-            if (!s_loaded.load() || s_busy.load()) {
+            if (!s_loaded.load() || active_gen_id.load() != 0) {
                 wd_cv.wait(lk, woken);  // a load / generation end / unload kicks us
                 continue;
             }
@@ -1197,8 +1214,15 @@ struct Server::Impl {
             }
             case Route::Stop: {
                 if (!body_object(fd, req, true, &body)) return;
-                const bool active = s_busy.load();
-                if (active) cancel.store(true);
+                const uint64_t active_id = active_gen_id.load();
+                const Value* requested = body.find("generation_id");
+                uint64_t id = 0;
+                const bool active = active_id != 0 && (!requested || (requested->as_u64(&id) && id == active_id));
+                if (active) {
+                    // A delayed stop must never overwrite a newer generation's cancellation.
+                    uint64_t old = cancelled_gen_id.load();
+                    while (old < active_id && !cancelled_gen_id.compare_exchange_weak(old, active_id)) {}
+                }
                 Value v = Value::object();
                 v.set("ok", true);
                 v.set("stopping", active);
@@ -1248,7 +1272,9 @@ struct Server::Impl {
         Value v = Value::object();
         v.set("ok", true);
         v.set("loaded", s_loaded.load());
-        v.set("busy", s_busy.load());
+        const uint64_t active = active_gen_id.load();
+        v.set("busy", active != 0);
+        v.set("generation_id", active);
         v.set("model", model_name);
         {
             std::lock_guard<std::mutex> lk(info_mu);
@@ -1273,7 +1299,7 @@ struct Server::Impl {
         v.set("kv_cache", kv_cache_type_name(opt.engine.kv_cache));
         v.set("max_tokens", opt.max_tokens);
         v.set("idle_unload_sec", opt.idle_unload_sec);
-        v.set("idle_seconds", s_busy.load() ? 0.0 : round3(idle_seconds()));
+        v.set("idle_seconds", active != 0 ? 0.0 : round3(idle_seconds()));
         v.set("lazy_load", opt.lazy_load);
         v.set("last_prefill_tps", round3(s_prefill_tps.load()));
         v.set("last_decode_tps", round3(s_decode_tps.load()));
@@ -1307,9 +1333,10 @@ struct Server::Impl {
     // gen_mu held. Mirrors the CLI Generator::run loop token for token so the
     // server reproduces in-process / CLI greedy output byte for byte. `sink`
     // returns false once the client is gone.
-    bool generate(const std::vector<int32_t>& ids, uint32_t max_tokens, Sampler& sampler,
+    bool generate(const std::vector<int32_t>& ids, uint32_t max_tokens, const SamplerParams& sp, uint64_t gen_id,
                   const std::function<bool(const std::string&)>& sink, GenResult* res, std::string* err,
                   const Prefill& pf = Prefill()) {
+        Sampler sampler(sp);
         res->last = -1;
         res->prompt_tokens = static_cast<uint32_t>(ids.size());
         res->cached_tokens = static_cast<uint32_t>(std::min(pf.skip, ids.size()));
@@ -1323,14 +1350,33 @@ struct Server::Impl {
             *err = "internal: nothing to prefill";
             return false;
         }
+        bool interrupted = false;
+        auto cancel_check = [&] {
+            if (opt.on_prefill_step) opt.on_prefill_step();
+            interrupted = is_cancelled(gen_id);
+            return interrupted;
+        };
+        auto cancel_prefill = [&] {
+            res->finish = "cancelled";
+            res->prefilled = 0;
+            invalidate_reuse(false);
+            conv = Conv();
+            return eng.reset_state(err);
+        };
         for (const auto& [split, cb] : pf.splits) {
             if (split > from && split < all.size()) {
-                if (!eng.forward(all.subspan(from, split - from), &logits, err)) return false;
+                if (!eng.forward_state(all.subspan(from, split - from), err, cancel_check)) {
+                    return interrupted && cancel_prefill();
+                }
+                if (is_cancelled(gen_id)) return cancel_prefill();
                 if (cb) cb();
                 from = split;
             }
         }
-        if (!eng.forward(all.subspan(from), &logits, err)) return false;
+        if (!eng.forward(all.subspan(from), &logits, err, false, cancel_check)) {
+            return interrupted && cancel_prefill();
+        }
+        if (is_cancelled(gen_id)) return cancel_prefill();
         res->prefill_s = secs_since(t0);
         Utf8Stream utf8;
         bool gone = false;
@@ -1339,9 +1385,15 @@ struct Server::Impl {
         // force_token test hook keeps the plain loop.
         const bool spec_on = spec.enabled() && !opt.force_token;
         if (spec_on) {
+            uint64_t req_spec_rng = sp.seed ^ 0xD1B54A32D192ED03ull;
             ng->reset();
+            ng->observe(conv.ngram_ring);
             ng->observe(all);
             auto on_token = [&](int32_t id, uint32_t i, uint32_t np) -> SpecAction {
+                if (is_cancelled(gen_id)) {
+                    res->finish = "cancelled";
+                    return SpecAction::Stop;
+                }
                 res->last = id;
                 if (is_stop(id)) {
                     res->finish = "stop";
@@ -1357,7 +1409,7 @@ struct Server::Impl {
                     return SpecAction::Stop;
                 }
                 if (opt.on_token_step) opt.on_token_step(i);
-                if (cancel.load() || stopping.load()) {
+                if (is_cancelled(gen_id)) {
                     res->finish = "cancelled";
                     return SpecAction::Stop;
                 }
@@ -1371,7 +1423,7 @@ struct Server::Impl {
                 return SpecAction::Continue;
             };
             SpecStats st;
-            const bool ok = spec_decode(eng, sampler, *ng, spec, &spec_rng, &logits, max_tokens, on_token, &st, err);
+            const bool ok = spec_decode(eng, sampler, *ng, spec, &req_spec_rng, &logits, max_tokens, on_token, &st, err);
             s_spec_drafted.fetch_add(st.drafted);
             s_spec_accepted.fetch_add(st.accepted);
             if (!ok) return false;
@@ -1382,6 +1434,10 @@ struct Server::Impl {
             if (opt.force_token) {
                 const int32_t forced = opt.force_token(i);
                 if (forced >= 0) id = forced;
+            }
+            if (is_cancelled(gen_id)) {
+                res->finish = "cancelled";
+                break;
             }
             res->last = id;
             if (is_stop(id)) {
@@ -1398,7 +1454,7 @@ struct Server::Impl {
                 break;
             }
             if (opt.on_token_step) opt.on_token_step(i);
-            if (cancel.load() || stopping.load()) {
+            if (is_cancelled(gen_id)) {
                 res->finish = "cancelled";
                 break;
             }
@@ -1541,7 +1597,6 @@ struct Server::Impl {
         st.set("reloaded", reloaded);
         alive = send_all(fd, sse_event("status", st));
 
-        Sampler sampler(sp);
         GenResult res;
         auto sink = [&](const std::string& text) {
             if (!alive) return false;
@@ -1553,7 +1608,7 @@ struct Server::Impl {
             alive = send_all(fd, sse_event("token", t));
             return alive;
         };
-        if (!generate(ids, budget, sampler, sink, &res, &err)) {
+        if (!generate(ids, budget, sp, busy.gen_id, sink, &res, &err)) {
             std::string rerr;
             if (!eng.reset_state(&rerr)) unload_locked("engine reset failed after a generation error");
             conv = Conv();
@@ -1565,9 +1620,15 @@ struct Server::Impl {
             }
             return;
         }
-        conv.fresh = false;
-        conv.last = res.last;
-        conv.system = system;
+        if (res.prefilled != 0) {
+            conv.fresh = false;
+            conv.last = res.last;
+            conv.system = system;
+            if (spec.enabled()) {
+                conv.remember(ids);
+                conv.remember(res.fed_ids);
+            }
+        }
         update_snapshot();
         log_rates("chat", res);
         if (alive) {
@@ -1588,7 +1649,7 @@ struct Server::Impl {
     }
 
     // Parses one OpenAI message (fails closed with a client-facing message).
-    static bool parse_message(const Value& mv, const std::vector<ChatMessage>& prev, ChatMessage* m, std::string* err) {
+    static bool parse_message(const Value& mv, ChatMessage* m, std::string* err) {
         const Value* role = mv.find("role");
         if (!role || !role->is_string()) {
             *err = "each message needs a string 'role'";
@@ -1675,13 +1736,6 @@ struct Server::Impl {
                     (key[0] == 't' ? m->tool_call_id : m->name) = v->as_string();
                 }
             }
-            // OpenAI rule: tool results answer a preceding assistant tool-call turn.
-            const bool answers = !prev.empty() && (prev.back().role == "tool" ||
-                                                   (prev.back().role == "assistant" && !prev.back().tool_calls.empty()));
-            if (!answers) {
-                *err = "a 'tool' message must follow an assistant message with 'tool_calls'";
-                return false;
-            }
         }
         return true;
     }
@@ -1723,6 +1777,13 @@ struct Server::Impl {
         return body_ids.size();
     }
 
+    bool snapshot_fits(const char* what, uint64_t cap) {
+        const uint64_t bytes = eng.snapshot_bytes();
+        std::string err;
+        return bytes && bytes <= cap &&
+               eng.context().check_host_ram_floor(bytes, what, &err);
+    }
+
     // Local OpenAI-compatible endpoint: stateless semantics (every reply
     // equals a fresh prefill of the whole prompt), with exact-prefix KV / GDN
     // reuse underneath.
@@ -1733,11 +1794,31 @@ struct Server::Impl {
             return send_error(fd, 400, "'messages' must be a non-empty array");
         }
         std::vector<ChatMessage> msgs;
+        std::unordered_set<std::string> pending;
+        size_t remaining = 0;
         for (const Value& mv : msgs_v->as_array()) {
             ChatMessage m;
-            if (!parse_message(mv, msgs, &m, &err)) return send_error(fd, 400, err);
+            if (!parse_message(mv, &m, &err)) return send_error(fd, 400, err);
+            if (m.role == "tool") {
+                if (!remaining || (!pending.empty() && !pending.erase(m.tool_call_id))) {
+                    return send_error(fd, 400, "unexpected or duplicate tool_call_id");
+                }
+                --remaining;
+            } else {
+                if (remaining) return send_error(fd, 400, "missing tool response");
+                remaining = m.tool_calls.size();
+                for (const auto& call : m.tool_calls) {
+                    if (!call.id.empty() && !pending.insert(call.id).second) {
+                        return send_error(fd, 400, "duplicate tool call id");
+                    }
+                }
+                if (!pending.empty() && pending.size() != remaining) {
+                    return send_error(fd, 400, "tool calls must either all supply ids or all omit them");
+                }
+            }
             msgs.push_back(std::move(m));
         }
+        if (remaining) return send_error(fd, 400, "missing tool response");
         ToolRequest tr;
         if (!parse_tools(body, &tr, &err)) return send_error(fd, 400, err);
         tr.tool_syntax = !tr.active.empty();
@@ -1760,8 +1841,6 @@ struct Server::Impl {
         if (!g.owns_lock()) return send_error(fd, 409, "a generation is already in progress");
         BusyScope busy(*this);
         if (!eng.loaded() && !ensure_loaded(&err)) return send_error(fd, 503, "model load refused: " + err);
-        // Ends any /api/chat conversation (its next turn starts fresh).
-        conv = Conv();
         std::string text;
         std::vector<int32_t> ids;
         const bool formatted = tr.tool_syntax ? format_chat_with_tools(msgs, tr.active, think, &text, &err)
@@ -1772,6 +1851,7 @@ struct Server::Impl {
                                            std::to_string(eng.max_ctx()) + ")");
         }
 
+        conv = Conv();  // Only a valid request takes over the chat sequence.
         // Prefix reuse. The reply always equals a fresh prefill of `ids`:
         // only tokens whose exact sequence is already in the engine (or in a
         // host-RAM snapshot) are skipped.
@@ -1814,6 +1894,7 @@ struct Server::Impl {
                 if (sys >= kPrefixMinTokens && sys <= kPrefixMaxTokens && sys < ids.size()) {
                     sys_split = sys;
                     pf.splits.emplace_back(sys, [this, &ids, sys] {
+                        if (!snapshot_fits("prefix snapshot", kTurnSnapMaxHostBytes)) return;
                         prefix_snap.clear();  // single slot: drop the old one before copying the new one
                         std::string serr;
                         if (!eng.save_snapshot(&prefix_snap.snap, &serr)) {
@@ -1837,16 +1918,7 @@ struct Server::Impl {
         if (opt.turn_snap_max_host_bytes > 0 && turn_end >= kPrefixMinTokens && turn_end <= kTurnSnapMaxTokens &&
             turn_end > pf.skip && turn_end > sys_split && turn_end < ids.size()) {
             pf.splits.emplace_back(turn_end, [this, &ids, turn_end] {
-                const uint64_t need_bytes = eng.snapshot_bytes();
-                if (need_bytes == 0 || need_bytes > opt.turn_snap_max_host_bytes) return;
-                if (opt.engine.min_free_ram_bytes > 0) {
-                    uint64_t avail = 0;
-                    std::string rerr;
-                    if (!host_available_ram_bytes(&avail, &rerr) || avail <= opt.engine.min_free_ram_bytes ||
-                        avail - opt.engine.min_free_ram_bytes < need_bytes) {
-                        return;
-                    }
-                }
+                if (!snapshot_fits("turn snapshot", opt.turn_snap_max_host_bytes)) return;
                 EngineSnapshot next_snap;
                 std::string serr;
                 if (!eng.save_snapshot(&next_snap, &serr)) return;
@@ -1899,7 +1971,6 @@ struct Server::Impl {
             if (alive) alive = send_all(fd, chunk(d, nullptr));
             if (!alive) return;
         }
-        Sampler sampler(sp);
         GenResult res;
         ToolStreamer splitter(think);
         std::vector<ToolStreamer::Delta> deltas;
@@ -1928,7 +1999,7 @@ struct Server::Impl {
             alive = send_all(fd, chunk(d, nullptr));
             return alive;
         };
-        if (!generate(ids, budget, sampler, sink, &res, &err, pf)) {
+        if (!generate(ids, budget, sp, busy.gen_id, sink, &res, &err, pf)) {
             invalidate_reuse(false);
             turn_snap.clear();
             std::string rerr;
@@ -1944,13 +2015,17 @@ struct Server::Impl {
             }
             return;
         }
-        // The engine now holds exactly ids + every fed decode token.
-        live_ids = ids;
-        live_ids.insert(live_ids.end(), res.fed_ids.begin(), res.fed_ids.end());
-        if (eng.n_past() != live_ids.size()) invalidate_reuse(false);
+        // An interrupted prefill has already reset the engine.
+        if (res.prefilled && eng.n_past() == ids.size() + res.fed_ids.size()) {
+            live_ids = ids;
+            live_ids.insert(live_ids.end(), res.fed_ids.begin(), res.fed_ids.end());
+        } else {
+            invalidate_reuse(false);
+        }
         update_snapshot();
         log_rates("completions", res);
-        const char* finish = std::strcmp(res.finish, "length") == 0 ? "length" : "stop";
+        const char* finish = res.finish;
+        const bool parse_calls = tools_mode && std::strcmp(res.finish, "stop") == 0;
         Value usage = Value::object();
         usage.set("prompt_tokens", res.prompt_tokens);
         usage.set("completion_tokens", res.completion_tokens);
@@ -1963,7 +2038,8 @@ struct Server::Impl {
             if (tools_mode) {
                 if (splitter.buffering()) {
                     std::vector<ToolCall> calls;
-                    const std::string rest = trim_blank_lines(extract_tool_calls(splitter.tail(), &calls));
+                    const std::string rest = parse_calls ? trim_blank_lines(extract_tool_calls(splitter.tail(), &calls))
+                                                         : splitter.tail();
                     if (!rest.empty()) {
                         Value d = Value::object();
                         d.set("content", rest);
@@ -2001,7 +2077,7 @@ struct Server::Impl {
         }
         Value msg = Value::object();
         msg.set("role", "assistant");
-        if (tools_mode) {
+        if (parse_calls) {
             const ParsedAssistantOutput po = parse_assistant_output(content, think);
             if (!po.tool_calls.empty()) {
                 msg.set("content", po.content.empty() ? Value(nullptr) : Value(po.content));
@@ -2123,7 +2199,6 @@ struct Server::Impl {
             if (!running.load()) return;  // start() failed and already cleaned up
         }
         stopping.store(true);
-        cancel.store(true);
         {
             std::lock_guard<std::mutex> lk(wd_mu);
             wd_stop = true;
@@ -2166,7 +2241,7 @@ void Server::stop() { impl_->stop(); }
 uint16_t Server::bound_port() const { return impl_->port.load(); }
 bool Server::running() const { return impl_->running.load(); }
 bool Server::loaded() const { return impl_->s_loaded.load(); }
-bool Server::busy() const { return impl_->s_busy.load(); }
+bool Server::busy() const { return impl_->active_gen_id.load() != 0; }
 uint64_t Server::gpu_resident_bytes() const { return impl_->s_gpu.load(); }
 
 }  // namespace q4m

@@ -299,6 +299,18 @@ function __find(root, pred) { var hit = null; __walk(root, function (e) { if (!h
   __ok(__els.cont.disabled === true, 'Continue disabled when context is full');
   __health.n_past = 130; __pollFn(); await __flush();
 
+  for (const [finish, reset, text] of [['length', false, 'partial'], ['cancelled', false, 'partial'],
+                                        ['stop', true, 'reset'], ['stop', false, '<think>open']]) {
+    __chatQueue.push(__sse([['token', { text: text }], ['done', { finish: finish, auto_reset: reset,
+                              n_past: 10, max_ctx: 4096 }]]));
+    __els.handoff.click(); await __flush();
+    var t = __turns()[__turns().length - 1];
+    __ok(!__find(t, function (e) { return e.className === 'apply'; }), 'unsafe handoff ' + finish + text);
+  }
+  __chatQueue.push(__sse([['token', { text: 'truncated' }]]));
+  __els.handoff.click(); await __flush();
+  __ok(__els.log.textContent.indexOf('stream ended unexpectedly before completion') >= 0, 'unexpected EOF');
+
   // Handoff: fixed prompt, thinking off, 1024 tokens, then Apply to System & Reset.
   __chatQueue.push(__sse([
     ['token', { text: '\n1) done: engine.cpp\n2) foo()\n3) next' }],
@@ -312,6 +324,12 @@ function __find(root, pred) { var hit = null; __walk(root, function (e) { if (!h
   var t3 = __turns()[__turns().length - 1];
   var apply = __find(t3, function (e) { return e.tagName === 'button' && e.textContent === 'Apply to System & Reset'; });
   __ok(apply !== null && apply.parentNode && apply.parentNode.className === 'assistant', 'Apply button inside the assistant card');
+  __resetFail = true;
+  __els.system.value = 'keep me';
+  if (apply) apply.click();
+  await __flush();
+  __ok(__els.system.value === 'keep me', 'reset failure preserves system');
+  __resetFail = false;
   var resets = __paths.filter(function (p) { return p === '/api/reset'; }).length;
   if (apply) apply.click();
   await __flush();
@@ -358,7 +376,7 @@ static void test_s7_ui() {
              "!busy && lastFinish === 'length' && lastNPast < lastMaxCtx", "!busy && health && health.n_past > 0",
              "'Continue directly from where you stopped without repeating.'", "think: false",
              "maxTokens: 1024", "'Apply to System & Reset'", "sysBox.value = handoffAnswer", "sysWrap.open = true",
-             "resetConv();", "max_tokens: Number(maxTokSel.value)"}) {
+             "await resetConv()", "max_tokens: Number(maxTokSel.value)"}) {
         CHECK_MSG(s7_has(html, need), std::string("UI lacks: ") + need);
     }
     CHECK(s7_has(html, "'Write a concise <=20-line Handoff Spec listing: 1) completed work and files, ' +\n"
@@ -1055,7 +1073,8 @@ static void test_s7_server() {
     const std::string hist =
         "[{\"role\":\"system\",\"content\":\"You are Cal.\"},{\"role\":\"user\",\"content\":\"weather?\"},"
         "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":\"call_9\",\"type\":\"function\","
-        "\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\": \\\"Paris\\\"}\"}}]},"
+        "\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\": \\\"Paris\\\"}\"}},"
+        "{\"id\":\"call_10\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{}\"}}]},"
         "{\"role\":\"tool\",\"tool_call_id\":\"call_9\",\"name\":\"get_weather\",\"content\":\"sunny\"},"
         "{\"role\":\"tool\",\"tool_call_id\":\"call_10\",\"content\":[{\"type\":\"text\",\"text\":\"warm\"}]}]";
     r = s7_http(port, "POST", "/v1/chat/completions",
@@ -1064,7 +1083,7 @@ static void test_s7_server() {
     {
         // The server rendered exactly Qwen's tool template.
         ChatMessage a{"assistant", ""};
-        a.tool_calls = {{"call_9", "get_weather", "{\"city\": \"Paris\"}"}};
+        a.tool_calls = {{"call_9", "get_weather", "{\"city\": \"Paris\"}"}, {"call_10", "get_weather", "{}"}};
         std::vector<ChatMessage> want = {{"system", "You are Cal."}, {"user", "weather?"}, a, {"tool", "sunny"}, {"tool", "warm"}};
         std::vector<ToolDef> defs = weather_tools();
         defs[1].description.clear();
@@ -1569,7 +1588,10 @@ static void test_s7_engram() {
     }
 }
 
-int main(int argc, char** argv) {
+#ifndef SLICE7_MAIN
+#define SLICE7_MAIN main
+#endif
+int SLICE7_MAIN(int argc, char** argv) {
     @autoreleasepool {
         std::printf("test_slice7\n");
         g_bin = argc > 1 ? argv[1] : "";

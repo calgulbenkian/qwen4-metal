@@ -757,14 +757,18 @@ static void test_profiles() {
     // Profile only.
     CHECK(resolve_guardrails("studio", {}, &g, &err));
     CHECK(g.max_gpu_bytes == 38 * GiB && g.min_free_ram_bytes == 16 * GiB && g.max_ctx == 32768 && g.idle_unload_sec == 120);
-    // Every explicit value wins, including explicit zeros.
+    // Studio enforces a minimum even with explicit overrides.
     GuardrailOverrides ov;
     ov.max_ctx = 4096;
     ov.max_ubatch = 64;
     ov.max_gpu_bytes = 0;
     ov.min_free_ram_bytes = 1;
     ov.idle_unload_sec = 0;
+    CHECK(!resolve_guardrails("studio", ov, &g, &err));
+    ov.min_free_ram_bytes = 17 * GiB;
     CHECK(resolve_guardrails("studio", ov, &g, &err));
+    ov.min_free_ram_bytes = 1;
+    CHECK(resolve_guardrails("macbook", ov, &g, &err));
     CHECK(g.max_ctx == 4096 && g.max_ubatch == 64 && g.max_gpu_bytes == 0 && g.min_free_ram_bytes == 1 &&
           g.idle_unload_sec == 0);
     GuardrailOverrides partial;

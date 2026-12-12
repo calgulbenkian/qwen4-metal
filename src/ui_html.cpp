@@ -258,11 +258,10 @@ button.apply { margin-top: 8px; font-size: 12px; padding: 4px 10px; }
     var handoffAnswer = split(t.text, t.think).answer.replace(/^\s+/, '').replace(/\s+$/, '');
     if (t.applyBtn || handoffAnswer.length === 0) return;
     var b = el('button', 'apply', 'Apply to System & Reset');
-    b.addEventListener('click', function () {
-      if (busy) return;
+    b.addEventListener('click', async function () {
+      if (!(await resetConv())) return;
       sysBox.value = handoffAnswer;
       sysWrap.open = true;
-      resetConv();
     });
     t.applyBtn = b;
     t.asst.appendChild(b);
@@ -341,11 +340,12 @@ button.apply { margin-top: 8px; font-size: 12px; padding: 4px 10px; }
         var note = el('div', 'cutoff', cut);
         t.ans.parentNode.insertBefore(note, t.meta);
       }
-      if (t.handoff) attachApply(t);
+      if (t.handoff && j.finish === 'stop' && !t.autoReset && !split(t.text, t.think).open) attachApply(t);
     } else if (ev === 'error') {
       lastFinish = null;
       showError(t, String(j.error || 'generation failed'));
     }
+    return ev === 'done' || ev === 'error';
   }
 
   // opts (all optional): message (instead of the input box), think,
@@ -376,6 +376,7 @@ button.apply { margin-top: 8px; font-size: 12px; padding: 4px 10px; }
         showError(t, (j && j.error) ? String(j.error) : ('request failed (' + r.status + ')'));
         return;
       }
+      var sawTerminal = false;
       var reader = r.body.getReader(), dec = new TextDecoder(), buf = '';
       for (;;) {
         var chunk = await reader.read();
@@ -383,10 +384,11 @@ button.apply { margin-top: 8px; font-size: 12px; padding: 4px 10px; }
         buf += dec.decode(chunk.value, { stream: true });
         var i;
         while ((i = buf.indexOf('\n\n')) >= 0) {
-          handleEvent(t, buf.slice(0, i));
+          if (handleEvent(t, buf.slice(0, i))) sawTerminal = true;
           buf = buf.slice(i + 2);
         }
       }
+      if (!sawTerminal) showError(t, 'stream ended unexpectedly before completion');
     } catch (e) {
       showError(t, String((e && e.message) || e));
     } finally {
@@ -404,8 +406,12 @@ button.apply { margin-top: 8px; font-size: 12px; padding: 4px 10px; }
   }
 
   async function resetConv() {
-    if (busy) return;
-    var r = await postJSON('/api/reset', {});
+    if (busy) return false;
+    setBusy(true);
+    var r;
+    try { r = await postJSON('/api/reset', {}); }
+    catch (e) { hint('reset failed', true); return false; }
+    finally { setBusy(false); }
     if (r.ok) {
       while (log.firstChild) log.removeChild(log.firstChild);
       log.appendChild(el('div', 'empty', 'Conversation reset. Nothing was kept.'));
@@ -416,6 +422,7 @@ button.apply { margin-top: 8px; font-size: 12px; padding: 4px 10px; }
       hint((r.json && r.json.error) ? String(r.json.error) : 'reset failed', true);
     }
     poll();
+    return r.ok;
   }
 
   async function unload() {

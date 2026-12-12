@@ -51,6 +51,10 @@ bool resolve_guardrails(std::string_view profile_name, const GuardrailOverrides&
             if (err) *err = "unknown profile '" + std::string(profile_name) + "' (expected one of: " + host_profile_names() + ")";
             return false;
         }
+        if (profile_name == "studio" && ov.min_free_ram_bytes && *ov.min_free_ram_bytes < p->min_free_ram_bytes) {
+            if (err) *err = "studio requires min_free_ram_bytes >= 16 GiB to protect resident Ollama";
+            return false;
+        }
         g.max_gpu_bytes = p->max_gpu_bytes;
         g.min_free_ram_bytes = p->min_free_ram_bytes;
         g.max_ctx = p->max_ctx;

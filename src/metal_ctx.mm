@@ -7,6 +7,7 @@
 #include <mach/mach.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstring>
 #include <mutex>
@@ -106,7 +107,12 @@ struct MetalImpl {
         allocated = n > allocated ? 0 : allocated - n;
     }
 
+    std::array<const MetalBuffer*, 2> reusable{};
+    uint64_t arena_cursor = 0;
+
     void drop_batch() {
+        arena_cursor = 0;
+        reusable.fill(nullptr);
         cb = nil;
         enc = nil;
         in_batch = false;
@@ -123,9 +129,9 @@ struct MetalImpl {
 // ---------------------------------------------------------------------------
 // Free helpers
 // ---------------------------------------------------------------------------
-bool host_available_ram_bytes(uint64_t* out, std::string* err) {
+bool host_ram_info(HostRamInfo* out, std::string* err) {
     if (!out) {
-        set_err(err, "host_available_ram_bytes: null output");
+        set_err(err, "host_ram_info: null output");
         return false;
     }
     const mach_port_t host = mach_host_self();
@@ -136,21 +142,35 @@ bool host_available_ram_bytes(uint64_t* out, std::string* err) {
     const kern_return_t ks = host_statistics64(host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vs), &count);
     mach_port_deallocate(mach_task_self(), host);
     if (kp != KERN_SUCCESS || ks != KERN_SUCCESS || page == 0) {
-        set_err(err, "host_available_ram_bytes: host_statistics64 failed");
+        set_err(err, "host_ram_info: host_statistics64 failed");
         return false;
     }
-    // Reclaimable without swapping: free + inactive + speculative + purgeable
-    // pages (purgeable volatile memory, e.g. GPU/driver caches, is dropped by
-    // the kernel before any compression or swap).
-    uint64_t pages = 0, bytes = 0;
-    if (!checked_add_u64(static_cast<uint64_t>(vs.free_count), static_cast<uint64_t>(vs.inactive_count), &pages) ||
-        !checked_add_u64(pages, static_cast<uint64_t>(vs.speculative_count), &pages) ||
-        !checked_add_u64(pages, static_cast<uint64_t>(vs.purgeable_count), &pages) ||
-        !checked_mul_u64(pages, static_cast<uint64_t>(page), &bytes)) {
-        set_err(err, "host_available_ram_bytes: overflow");
+    HostRamInfo info;
+    info.physical_bytes = [NSProcessInfo processInfo].physicalMemory;
+    uint64_t pages = 0;
+    if (vs.speculative_count > vs.free_count ||
+        !checked_mul_u64(vs.free_count - vs.speculative_count, page, &info.free_unused_bytes) ||
+        !checked_mul_u64(vs.speculative_count, page, &info.speculative_bytes) ||
+        !checked_mul_u64(vs.inactive_count, page, &info.inactive_bytes) ||
+        !checked_mul_u64(vs.purgeable_count, page, &info.purgeable_bytes) ||
+        !checked_add_u64(vs.free_count, vs.inactive_count, &pages) ||
+        !checked_mul_u64(pages, page, &info.available_bytes)) {
+        set_err(err, "host_ram_info: inconsistent or overflowing page counts");
         return false;
     }
-    *out = bytes;
+    if (info.physical_bytes) info.available_bytes = std::min(info.available_bytes, info.physical_bytes);
+    *out = info;
+    return true;
+}
+
+bool host_available_ram_bytes(uint64_t* out, std::string* err) {
+    if (!out) {
+        set_err(err, "host_available_ram_bytes: null output");
+        return false;
+    }
+    HostRamInfo info;
+    if (!host_ram_info(&info, err)) return false;
+    *out = info.available_bytes;
     return true;
 }
 
@@ -246,6 +266,10 @@ uint64_t MetalContext::allocated_bytes() const {
     if (!impl_) return 0;
     std::lock_guard<std::mutex> lk(impl_->mu);
     return impl_->allocated;
+}
+
+bool MetalContext::check_host_ram_floor(uint64_t extra_bytes, const char* what, std::string* err) const {
+    return check_ram_floor(min_free_ram_bytes(), extra_bytes, what, err);
 }
 
 bool MetalContext::check_ram_floor(uint64_t floor, uint64_t extra_bytes, const char* what, std::string* err) const {
@@ -423,6 +447,7 @@ bool MetalContext::alloc(uint64_t bytes, MetalBuffer* out, std::string* err) {
     void* handle = nullptr;
     void* contents = nullptr;
     uint64_t charged = 0;
+    if (!check_host_ram_floor(bytes, "alloc", err)) return false;
     if (!alloc_raw(impl_, bytes, true, err, &handle, &contents, &charged)) return false;
     out->owner_ = impl_;
     out->handle_ = handle;
@@ -456,6 +481,7 @@ bool MetalContext::alloc_scratch(uint64_t bytes, const MetalBuffer** out, std::s
     void* handle = nullptr;
     void* contents = nullptr;
     uint64_t charged = 0;
+    if (!check_host_ram_floor(bytes, "alloc_scratch", err)) return false;
     if (!alloc_raw(impl_, bytes, zero, err, &handle, &contents, &charged)) return false;
     buf->owner_ = impl_;
     buf->handle_ = handle;
@@ -470,6 +496,23 @@ bool MetalContext::alloc_scratch(uint64_t bytes, const MetalBuffer** out, std::s
 // ---------------------------------------------------------------------------
 // Scratch arena
 // ---------------------------------------------------------------------------
+bool MetalContext::alloc_reusable_batch_scratch(uint32_t slot, uint64_t bytes, const MetalBuffer** out,
+                                                std::string* err) {
+    if (!impl_ || !impl_->in_batch || slot >= impl_->reusable.size() || !out || !bytes) {
+        set_err(err, "metal: invalid reusable batch scratch request");
+        return false;
+    }
+    // scratch owns every generation until drop_batch, including buffers already bound.
+    auto& current = impl_->reusable[slot];
+    if (!current || current->bytes() < bytes) {
+        const MetalBuffer* next = nullptr;
+        if (!alloc_scratch(bytes, &next, err, false)) return false;
+        current = next;
+    }
+    *out = current;
+    return true;
+}
+
 bool MetalContext::reserve_scratch_arena(uint64_t bytes, std::string* err) {
     if (!impl_) {
         set_err(err, "metal: context not initialized");
@@ -479,7 +522,6 @@ bool MetalContext::reserve_scratch_arena(uint64_t bytes, std::string* err) {
         set_err(err, "metal: reserve_scratch_arena inside a batch");
         return false;
     }
-    release_scratch_arena();
     if (bytes == 0) {
         set_err(err, "metal: reserve_scratch_arena: zero bytes");
         return false;
@@ -490,6 +532,8 @@ bool MetalContext::reserve_scratch_arena(uint64_t bytes, std::string* err) {
         return false;
     }
     rounded -= rounded % kArenaAlign;
+    if (!check_host_ram_floor(rounded, "reserve_scratch_arena", err)) return false;
+    release_scratch_arena();
     void* handle = nullptr;
     void* contents = nullptr;
     uint64_t charged = 0;
@@ -499,20 +543,21 @@ bool MetalContext::reserve_scratch_arena(uint64_t bytes, std::string* err) {
     arena_.contents_ = contents;
     arena_.bytes_ = rounded;
     arena_.charged_ = charged;
-    arena_cursor_ = 0;
+    impl_->arena_cursor = 0;
     return true;
 }
 
 void MetalContext::release_scratch_arena() {
+    if (!impl_ || impl_->in_batch) return;
     arena_.release();
-    arena_cursor_ = 0;
+    impl_->arena_cursor = 0;
 }
 
 uint64_t MetalContext::scratch_arena_bytes() const { return arena_.valid() ? arena_.bytes() : 0; }
-uint64_t MetalContext::arena_mark() const { return arena_cursor_; }
+uint64_t MetalContext::arena_mark() const { return impl_ ? impl_->arena_cursor : 0; }
 
 void MetalContext::arena_rewind(uint64_t mark) {
-    if (mark <= arena_cursor_) arena_cursor_ = mark;
+    if (impl_ && mark <= impl_->arena_cursor) impl_->arena_cursor = mark;
 }
 
 uint64_t MetalContext::arena_fallbacks() const { return arena_fallbacks_; }
@@ -523,7 +568,7 @@ bool MetalContext::use_batch_arena(uint64_t bytes, std::string* err) {
         set_err(err, "metal: use_batch_arena requires an active batch");
         return false;
     }
-    if (impl_->batch_arena != nullptr || arena_cursor_ != 0) {
+    if (impl_->batch_arena != nullptr || impl_->arena_cursor != 0) {
         set_err(err, "metal: use_batch_arena must be called before any arena allocations in the batch");
         return false;
     }
@@ -540,7 +585,7 @@ bool MetalContext::use_batch_arena(uint64_t bytes, std::string* err) {
     const MetalBuffer* buf = nullptr;
     if (!alloc_scratch(rounded, &buf, err, false)) return false;
     impl_->batch_arena = buf;
-    arena_cursor_ = 0;
+    impl_->arena_cursor = 0;
     ++batch_arena_uses_;
     return true;
 }
@@ -562,10 +607,10 @@ bool MetalContext::alloc_arena_scratch(uint64_t bytes, MetalBinding* out, std::s
     const MetalBuffer* active = impl_->batch_arena ? impl_->batch_arena : (arena_.valid() ? &arena_ : nullptr);
     if (active && active->valid()) {
         const uint64_t cap = active->bytes();
-        const uint64_t start = (arena_cursor_ + kArenaAlign - 1) / kArenaAlign * kArenaAlign;  // cursor <= cap
+        const uint64_t start = (impl_->arena_cursor + kArenaAlign - 1) / kArenaAlign * kArenaAlign;  // cursor <= cap
         if (start <= cap && bytes <= cap - start) {
             *out = MetalBinding(*active, start, bytes);
-            arena_cursor_ = start + bytes;
+            impl_->arena_cursor = start + bytes;
             return true;
         }
     }
@@ -680,7 +725,7 @@ bool MetalContext::begin_batch(std::string* err) {
     impl_->in_batch = true;
     impl_->poisoned = false;
     impl_->poison_msg.clear();
-    arena_cursor_ = 0;  // the previous batch has completed or was never committed
+    impl_->arena_cursor = 0;  // the previous batch has completed or was never committed
     return true;
 }
 
