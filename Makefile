@@ -41,7 +41,7 @@ NO_MMAP_OBJS := $(ALL_OBJS) $(SERVER_OBJS) $(BIN)
 PURE_CXX_HEADERS := metal_ctx.hpp metal_ops.hpp metal_shaders.hpp qwen4_model.hpp sampler.hpp \
 	profiles.hpp json.hpp ui_html.hpp server.hpp tokenizer.hpp engram.hpp speculative.hpp
 
-.PHONY: all test test-agent check-no-mmap check-headers clean
+.PHONY: all app test-app test test-agent check-no-mmap check-headers clean
 
 all: $(BIN)
 
@@ -124,12 +124,18 @@ check-headers:
 	done
 	@echo "check-headers: PASS"
 
+app: $(BIN)
+	./app/build_app.sh
+
+test-app: $(BIN)
+	./app/build_app.sh test
+
 test-agent:
 	python3 -m unittest -v tests/test_q4m_agent.py tests/test_q4m_broker.py
 
 test: $(TEST_SMOKE) $(TEST_SLICE1) $(TEST_SLICE2) $(TEST_SLICE3) $(TEST_SLICE4) $(TEST_SLICE5) $(TEST_SLICE7) $(TEST_SLICE8) \
 		$(TEST_SLICE9) $(TEST_SLICE10) $(TEST_SLICE12A) $(TEST_SLICE12B) $(TEST_SLICE12C) $(BIN) \
-		check-no-mmap check-headers test-agent
+		check-no-mmap check-headers test-agent app test-app
 	./$(TEST_SMOKE)
 	./$(TEST_SLICE1) ./$(BIN)
 	./$(TEST_SLICE2)

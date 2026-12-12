@@ -83,6 +83,10 @@ class VerifyCommand:
         object.__setattr__(self, "argv", tuple(self.argv))
 
 
+class StaleRevision(RuntimeError):
+    pass
+
+
 class WorkspaceBroker:
     def __init__(self, root, *, max_read_bytes=65536, max_file_bytes=4 << 20,
                  max_output_bytes=65536, cmd_timeout=60, allow_unsafe_shell=False,
@@ -108,6 +112,7 @@ class WorkspaceBroker:
             self.register(cmd)
         self.workspace_revision = 0
         self.revisions = {}
+        self._bound = None
         self._observed = {}
         self._cache = OrderedDict()
         self.evidence = {}
@@ -173,6 +178,8 @@ class WorkspaceBroker:
 
     def _observe(self, path, stamp):
         if path in self._observed and self._observed[path] != stamp:
+            if self._bound is not None:
+                raise StaleRevision
             self.workspace_revision += 1
         self._observed[path] = stamp
 
@@ -246,6 +253,22 @@ class WorkspaceBroker:
                 self._cache.popitem(last=False)
             return result
 
+    def bind_revisions(self, revisions):
+        for path, expected in revisions.items():
+            parts = path_parts(path)
+            try:
+                with self._directory(parts[:-1]) as fd, _reader(fd, parts[-1]) as (f, st):
+                    if st.st_size > self.max_file_bytes:
+                        raise StaleRevision
+                    digest = hashlib.sha256(f.read(self.max_file_bytes + 1)).hexdigest()
+                    self._observe(path, _stamp(st))
+            except FileNotFoundError:
+                self._observe(path, None)
+                digest = "missing"
+            if digest != expected:
+                raise StaleRevision
+        self._bound = dict(revisions)
+
     def write_file(self, path, content):
         return self._change(path, content)
 
@@ -282,6 +305,10 @@ class WorkspaceBroker:
                 raise
         stamp = _stamp(st) if st else None
         self._observe(path, stamp)
+        if self._bound is not None:
+            digest = hashlib.sha256(before).hexdigest() if st else "missing"
+            if self._bound.get(path) != digest:
+                raise StaleRevision
         rev = _revision(hashlib.sha256(before)) if st else None
         if old_text is not None:
             if (expected is not None and expected != rev) or self.revisions.get(path, rev) != rev:
@@ -312,6 +339,8 @@ class WorkspaceBroker:
             self.workspace_revision += 1
             self._observed[path] = _stamp(os.stat(leaf, dir_fd=fd, follow_symlinks=False))
             rev = _revision(hashlib.sha256(after))
+            if self._bound is not None:
+                self._bound[path] = hashlib.sha256(after).hexdigest()
         self.revisions[path] = rev
         return dict(ok=True, path=path, lines=len(after.splitlines()), bytes=len(after),
                     lines_added=added, lines_removed=removed, unchanged=unchanged,
