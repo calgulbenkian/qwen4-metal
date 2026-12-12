@@ -6,8 +6,7 @@
 #include <cstring>
 #include <limits>
 #include <new>
-#include <system_error>
-#include <thread>
+#include <unistd.h>
 
 #include "dequant.hpp"
 #include "engram.hpp"
@@ -80,7 +79,8 @@ std::string blk(uint32_t il, const char* suffix) { return "blk." + std::to_strin
 struct Mat {
     MetalBuffer buf;
     GGMLType type = GGMLType::F32;
-    bool present() const { return buf.valid(); }
+    bool planned = false;
+    bool present() const { return planned; }
     mtl::MatW view() const {
         mtl::MatW m;
         if (buf.valid()) {
@@ -243,7 +243,7 @@ struct Qwen4Engine::Impl {
 
     // ---- Slice 10: zero-replay verify rollback -----------------------------
     MetalBuffer vbuf;              // verify logits [(spec_max_draft + 1) * n_vocab]
-    uint64_t spec_bytes = 0;       // VerifyStepCache + vbuf GPU bytes
+    uint64_t spec_bytes = 0;       // VerifyStepCache + vbuf + hidden capture
     bool verify_pending = false;
     uint32_t verify_old_n_past = 0, verify_T = 0;
     std::vector<int32_t> verify_tokens, verify_old_history;
@@ -268,12 +268,36 @@ struct Qwen4Engine::Impl {
     std::vector<float> mtp_prev_hidden;  // post-block state of the last draft step [hc * n_embd]
 
     // ---- tensor loading ---------------------------------------------------
-    const GGUFTensorInfo* find(const std::string& name) const { return model.find_tensor(name); }
+    // Resolve the actual layout once, before making any GPU allocation.
+    // Destinations live in fixed engine members or the already-sized layers array.
+    struct Weight {
+        std::string name;
+        MetalBuffer* dst;
+        uint64_t bytes;
+        bool expand;
+    };
+    std::vector<Weight> weights;
+    size_t base_weights = 0;
+    const GGUFModel* source = nullptr;
+    WorkingSetEstimate est;
+    const GGUFTensorInfo* find(const std::string& name) const { return source->find_tensor(name); }
 
-    bool upload(const std::string& name, MetalBuffer* out, std::string* err) {
-        if (!ctx.upload_tensor(model, name, out, err)) return false;
-        layout.weight_bytes += out->bytes();
+    bool plan_weight(const std::string& name, MetalBuffer* dst, uint64_t bytes, bool expand, std::string* err) {
+        if (!checked_add_u64(layout.weight_bytes, bytes, &layout.weight_bytes)) {
+            set_err(err, "load: weight size overflow");
+            return false;
+        }
+        weights.push_back({name, dst, bytes, expand});
         return true;
+    }
+
+    bool upload(const Weight& w, std::string* err) {
+        if (!w.expand) return ctx.upload_tensor(model, w.name, w.dst, err);
+        MetalBuffer raw;
+        const auto* ti = find(w.name);
+        if (!ctx.upload_tensor(model, w.name, &raw, err) || !ctx.alloc(w.bytes, w.dst, err)) return false;
+        return dequant_row(ti->type, static_cast<const uint8_t*>(raw.data()), static_cast<float*>(w.dst->data()),
+                           static_cast<int64_t>(ti->n_elems), err);
     }
 
     // W [in, out] (optionally [in, out, n_expert]).
@@ -294,7 +318,8 @@ struct Qwen4Engine::Impl {
             return false;
         }
         m->type = ti->type;
-        return upload(name, &m->buf, err);
+        m->planned = true;
+        return plan_weight(name, &m->buf, ti->nbytes, false, err);
     }
 
     // FP32 vector whose element count is one of `lens` (dequantized on the host if needed).
@@ -313,24 +338,8 @@ struct Qwen4Engine::Impl {
             set_err(err, "load: tensor '" + name + "' has unsupported type " + ggml_type_name(ti->type));
             return false;
         }
-        MetalBuffer raw;
-        if (!upload(name, &raw, err)) return false;
-        if (ti->type == GGMLType::F32) {
-            v->buf = std::move(raw);
-        } else {
-            layout.weight_bytes -= raw.bytes();
-            MetalBuffer f;
-            if (!ctx.alloc(ti->n_elems * kF, &f, err)) return false;
-            if (!dequant_row(ti->type, static_cast<const uint8_t*>(raw.data()), static_cast<float*>(f.data()),
-                             static_cast<int64_t>(ti->n_elems), err)) {
-                set_err(err, "load: tensor '" + name + "': " + (err ? *err : std::string("dequant failed")));
-                return false;
-            }
-            layout.weight_bytes += f.bytes();
-            v->buf = std::move(f);
-        }
         v->len = static_cast<uint32_t>(ti->n_elems);
-        return true;
+        return plan_weight(name, &v->buf, ti->n_elems * kF, ti->type != GGMLType::F32, err);
     }
 
     // Depthwise conv1d filter: GGML shape [K, C] or [K, 1, C] (never transposed [C, K]).
@@ -407,7 +416,7 @@ struct Qwen4Engine::Impl {
         return load_conv_vec(blk(il, "ssm_conv1d.weight"), d.conv_kernel, C, &L.conv, err) &&
                load_vec(dt_name, {H}, &L.dt, err) && load_vec(a_name, {H}, &L.ssm_a, err) &&
                load_vec(blk(il, "ssm_norm.weight"), {d.head_v_dim}, &L.ssm_norm, err) &&
-               load_mat(blk(il, "ssm_out.weight"), VD, n, &L.ssm_out, err) && L.gdn_state.init(ctx, d, err);
+               load_mat(blk(il, "ssm_out.weight"), VD, n, &L.ssm_out, err);
     }
 
     bool load_qsa(uint32_t il, Layer& L, std::string* err) {
@@ -483,7 +492,7 @@ struct Qwen4Engine::Impl {
                 return false;
             }
         }
-        return L.qsa_cache.init(ctx, d, err);
+        return true;
     }
 
     bool load_ffn(uint32_t il, Layer& L, std::string* err) {
@@ -549,12 +558,11 @@ struct Qwen4Engine::Impl {
                load_vec(blk(il, "ple_norm_key.weight"), {C, n}, &L.ple_nk, err) &&
                load_vec(blk(il, "ple_norm_query.weight"), {C, n}, &L.ple_nq, err) &&
                load_vec(blk(il, "ple_norm_conv.weight"), {C, n}, &L.ple_nc, err) &&
-               load_conv_vec(blk(il, "ple_conv1d.weight"), ple_dims.conv_kernel, C, &L.ple_conv, err) &&
-               L.ple_state.init(ctx, ple_dims, err);
+               load_conv_vec(blk(il, "ple_conv1d.weight"), ple_dims.conv_kernel, C, &L.ple_conv, err);
     }
 
-    bool load(const std::string& path, const EngineOptions& o, std::string* err) {
-        release();
+    bool plan(const GGUFModel& input, const EngineOptions& o, std::string* err) {
+        source = &input;
         opt = o;
         if (opt.max_ctx == 0 || opt.max_ctx > (1u << 24) || opt.max_ubatch == 0) {
             set_err(err, "load: max_ctx must be in [1, 2^24] and max_ubatch >= 1");
@@ -568,9 +576,7 @@ struct Qwen4Engine::Impl {
             set_err(err, "load: spec_max_draft must be in [0, " + std::to_string(kSpecMaxDraft) + "]");
             return false;
         }
-        if (!ctx.initialized() && !ctx.init(err, opt.max_gpu_bytes, opt.min_free_ram_bytes)) return false;
-        if (!model.open(path, err)) return false;
-        if (!load_qwen4_hparams(model, &hp, err)) return false;
+        if (!load_qwen4_hparams(input, &hp, err)) return false;
         layout = EngineLayout();
         // MTP GGUFs: only the base layers run; trailing nextn layers are ignored.
         layout.n_layer = hp.base_layers();
@@ -597,10 +603,9 @@ struct Qwen4Engine::Impl {
         }
         if (!load_hc("output_hc", false, &head, err)) return false;
 
-        // Engram (NVMe, F_NOCACHE) for the PLE layers; the raw-row cache
-        // exists only when explicitly requested (engram_cache_bytes > 0).
+        // Resolve the PLE row width from metadata without reading any rows.
         // --ple-gguf: the table comes from a standalone GGUF instead.
-        const GGUFModel* engram_src = &model;
+        const GGUFModel* engram_src = source;
         if (!opt.ple_gguf_path.empty()) {
             if (!ple_model.open(opt.ple_gguf_path, err)) {
                 set_err(err, "load: --ple-gguf '" + opt.ple_gguf_path + "': " + (err ? *err : std::string()));
@@ -619,11 +624,12 @@ struct Qwen4Engine::Impl {
             engram_src = &ple_model;
             external_ple = true;
         }
-        if (!engram.open(*engram_src, hp, err, default_engram_io(), opt.engram_cache_bytes)) {
-            if (external_ple) set_err(err, "load: --ple-gguf: " + (err ? *err : std::string()));
+        const auto* table = engram_src->find_tensor(kEngramTensorName);
+        if (!table) {
+            set_err(err, std::string("load: missing ") + kEngramTensorName);
             return false;
         }
-        ple_dims = PleDims::from_hparams(hp, engram.row_elems());
+        ple_dims = PleDims::from_hparams(hp, table->ne[0]);
         if (ple_dims.emb_dim == 0) {
             set_err(err, "load: PLE embedding width overflows");
             return false;
@@ -649,15 +655,113 @@ struct Qwen4Engine::Impl {
             }
             if (!load_ffn(il, L, err)) return false;
         }
+        base_weights = weights.size();
         if (opt.enable_mtp && !load_mtp(err)) return false;
-        if (opt.spec_max_draft > 0 && !alloc_spec_cache(err)) return false;
-        // Persistent decode working set: last-token logits + scratch arena.
         arena_tokens = std::min(opt.max_ubatch, kArenaMaxTokens);
-        const uint64_t init_arena = arena_bytes(arena_tokens);
-        if (init_arena == 0) {
-            set_err(err, "load: scratch arena size overflow");
+        return estimate(err);
+    }
+
+    bool estimate(std::string* err) {
+        // Round every non-zero Metal buffer conservatively to a whole VM page
+        // so preflight never under-counts paravirtualized GPUs that page-align
+        // small buffers; actual Metal allocatedSize remains authoritative.
+        using Size = __uint128_t;
+        const Size page = getpagesize();
+        auto charge = [page](Size n) { return n == 0 ? Size(0) : (n + page - 1) / page * page; };
+        Size base = 0, state = 0, next = 0, spec = 0, scores = 0;
+        for (size_t i = 0; i < weights.size(); ++i)
+            (i < base_weights ? base : next) += charge(weights[i].bytes);
+        const Size K = opt.spec_max_draft;
+        const uint32_t ub = std::min(opt.max_ctx, mtp_loaded ? std::min(opt.max_ubatch, hid_cap) : opt.max_ubatch);
+        auto qsa = [&](const mtl::QsaDims& d, bool is_mtp) {
+            Size& bytes = is_mtp ? next : state;
+            bytes += 2 * charge(Size(d.max_ctx) * mtl::qsa_kv_row_bytes(d.kv_type, d.n_kv, d.head_dim));
+            bytes += charge(std::max(1u, d.rope_dim / 2) * kF);
+            if (!d.indexer()) return;
+            const Size nb = d.max_ctx / d.ratio;
+            const Size tail = Size(d.ratio) * d.idx_dim * kF;
+            bytes += charge(tail) + charge(std::max(1u, d.idx_rope_dim / 2) * kF);
+            bytes += charge(std::max<Size>(1, nb) * d.idx_dim * (d.kv_type == KvCacheType::F32 ? kF : 2));
+            if (is_mtp) next += charge(tail);
+            else if (K) spec += charge((d.ratio + K) * d.idx_dim * kF);
+            if (nb > d.budget()) scores = std::max(scores, 2 * charge(nb * ub * kF));
+        };
+        for (const auto& L : layers) {
+            if (L.ple_slot >= 0) {
+                const Size hist = Size(ple_dims.conv_kernel - 1) * ple_dims.dilation;
+                const Size row = Size(ple_dims.channels()) * kF;
+                state += charge(std::max<Size>(1, hist) * row);
+                spec += charge(K * hist * row);
+            }
+            if (L.recurrent) {
+                const auto& d = L.gdn;
+                const Size ssm = Size(d.value_dim()) * d.head_k_dim * kF;
+                const Size row = Size(d.conv_dim()) * kF;
+                state += charge(ssm) + charge(std::max(1u, d.conv_kernel - 1) * row);
+                spec += charge(K * ssm) + charge(K * (d.conv_kernel - 1) * row);
+            } else {
+                qsa(L.qsa, false);
+            }
+        }
+        if (mtp_loaded) {
+            qsa(mtp.qsa, true);
+            spec += charge(Size(hid_cap) * hp.n_embd * hp.hc_count * kF);
+        }
+        if (K) spec += charge((K + 1) * n_vocab * kF);
+        const uint64_t arena = arena_bytes(arena_tokens), batch = arena_bytes(ub);
+        const Size scratch = charge(arena) + charge(n_vocab * kF);
+        const Size resident = base + state + next + spec + scratch;
+        // A batch arena coexists with the persistent one. Include staging,
+        // the optional second PLE buffer and bounded all-row projection.
+        const Size ple = charge(Size(ub) * ple_dims.emb_dim * hp.ple_layers.size() * kF);
+        const Size extra = (batch > arena ? charge(batch) : 0) + scores + charge(ub * kF) +
+                           ple * (opt.overlap_engram_prefetch && ub < opt.max_ctx ? 2 : 1) +
+                           charge(Size(ub) * n_vocab * kF);
+        if (!arena || !batch || resident + extra > UINT64_MAX) {
+            set_err(err, "load: working set size overflow");
             return false;
         }
+        est = {uint64_t(base), uint64_t(state), uint64_t(next), uint64_t(spec), uint64_t(scratch),
+               uint64_t(extra), uint64_t(resident), uint64_t(resident + extra)};
+        return true;
+    }
+
+    bool load(const std::string& path, const EngineOptions& o, std::string* err) {
+        release();
+        if (!model.open(path, err) || !plan(model, o, err)) return false;
+        if (opt.max_gpu_bytes && est.resident_gpu_bytes > opt.max_gpu_bytes) {
+            set_err(err, "load: resident_gpu_bytes " + std::to_string(est.resident_gpu_bytes) +
+                         " exceeds max_gpu_bytes " + std::to_string(opt.max_gpu_bytes));
+            return false;
+        }
+        if (!ctx.initialized() && !ctx.init(err, opt.max_gpu_bytes, opt.min_free_ram_bytes)) return false;
+        if (!engram.open(external_ple ? ple_model : model, hp, err, default_engram_io(), opt.engram_cache_bytes)) {
+            if (external_ple) set_err(err, "load: --ple-gguf: " + (err ? *err : std::string()));
+            return false;
+        }
+        for (size_t i = 0; i < weights.size(); ++i) {
+            if (!upload(weights[i], err)) return false;
+            if (i >= base_weights) mtp_gpu_bytes += weights[i].dst->charged_bytes();
+        }
+        weights.clear();
+        if (!ctx.check_host_ram_floor(est.spec_cache_bytes + est.scratch_arena_bytes, "load_post_weights", err))
+            return false;
+        for (Layer& L : layers) {
+            if (L.ple_slot >= 0 && !L.ple_state.init(ctx, ple_dims, err)) return false;
+            if (L.recurrent ? !L.gdn_state.init(ctx, L.gdn, err) : !L.qsa_cache.init(ctx, L.qsa, err)) return false;
+        }
+        if (mtp_loaded) {
+            const uint64_t before = ctx.allocated_bytes();
+            if (!mtp.qsa_cache.init(ctx, mtp.qsa, err)) return false;
+            if (mtp.qsa.indexer() &&
+                !ctx.alloc(uint64_t(mtp.qsa.ratio) * mtp.qsa.idx_dim * kF, &mtp.snap_idx, err)) return false;
+            mtp_gpu_bytes += ctx.allocated_bytes() - before;
+        }
+        const uint64_t before = ctx.allocated_bytes();
+        if (mtp_loaded && !ctx.alloc(uint64_t(hid_cap) * hp.n_embd * hp.hc_count * kF, &hid_gpu, err)) return false;
+        if (opt.spec_max_draft && !alloc_spec_cache(err)) return false;
+        spec_bytes = ctx.allocated_bytes() - before;
+        const uint64_t init_arena = arena_bytes(arena_tokens);
         if (!ctx.alloc(static_cast<uint64_t>(n_vocab) * kF, &lbuf, err) ||
             !ctx.reserve_scratch_arena(init_arena, err)) {
             return false;
@@ -782,6 +886,9 @@ struct Qwen4Engine::Impl {
 
     void release() {
         if (ctx.in_batch()) ctx.abort_batch();
+        weights.clear();
+        source = nullptr;
+        est = {};
         lbuf.release();
         ctx.release_scratch_arena();
         arena_tokens = 0;
@@ -1145,39 +1252,84 @@ struct Qwen4Engine::Impl {
         return true;
     }
 
-    // One micro-batch (one command buffer; two when the T == 1 Engram gather
-    // overlaps layer 0, specs/SLICE-9-PLE-ROOFLINE.md §3.4.5).
-    // take_snap (forward_verify, T >= 2): fill the VerifyStepCache.
-    // hidden_out (MTP): receives the post-last-base-layer 4-stream state
-    // [T, hc * n_embd].
+    // One outstanding gather owns both the row IDs and the shared Metal
+    // destination. Its lifetime extends past any GPU abort and worker join.
+    struct Gather {
+        EngramTable& table;
+        MetalBuffer emb;
+        std::vector<uint32_t> rows;
+        EngramTable::GatherTicket ticket;
+        explicit Gather(EngramTable& t) : table(t) {}
+        bool wait(std::string* err) {
+            if (!ticket.id) return true;
+            const bool ok = table.wait_gather(ticket, err);
+            ticket = {};
+            return ok;
+        }
+        ~Gather() { wait(nullptr); }
+    };
+
+    bool stage(Gather& g, std::span<const int32_t> tokens, std::span<const int32_t> prev,
+               bool async, std::string* err) {
+        if (hp.ple_layers.empty()) return true;
+        uint64_t bytes;
+        if (!checked_mul_u64(tokens.size() * kF * ple_dims.emb_dim, hp.ple_layers.size(), &bytes)) {
+            set_err(err, "engine: PLE staging size overflow");
+            return false;
+        }
+        if (!ctx.alloc(bytes, &g.emb, err)) return false;
+        g.rows.clear();
+        std::vector<uint32_t> slot;
+        for (size_t s = 0; s < hp.ple_layers.size(); ++s) {
+            auto& rows = hp.ple_layers.size() == 1 ? g.rows : slot;
+            if (!compute_ple_rows(tokens, prev, hp, engram.n_rows(), &rows, err, s)) return false;
+            if (&rows == &slot) g.rows.insert(g.rows.end(), slot.begin(), slot.end());
+        }
+        float* dst = static_cast<float*>(g.emb.data());
+        return async ? engram.submit_gather(g.rows, dst, &g.ticket, err) : engram.gather_rows(g.rows, dst, err);
+    }
+
+    void prefetch(Gather& next, std::span<const int32_t> current, std::span<const int32_t> future) {
+        const size_t keep = hp.ple_ngram_size > 1 ? hp.ple_ngram_size - 1 : 0;
+        std::vector<int32_t> prev;
+        if (current.size() < keep) {
+            const size_t n = std::min(history.size(), keep - current.size());
+            prev.assign(history.end() - n, history.end());
+        }
+        const auto tail = current.last(std::min(keep, current.size()));
+        prev.insert(prev.end(), tail.begin(), tail.end());
+        // Lookahead is optional. If the second buffer cannot fit, retry
+        // staging after this batch releases its scratch. Submitted I/O errors
+        // are always reported by wait(), never retried or silently discarded.
+        if (stage(next, future, prev, true, nullptr)) ++prefetch_overlaps;
+        else next.emb.release();
+    }
+
+    // take_snap captures each intermediate verify step. A prefetched batch
+    // can already be reading while the preceding command buffer executes.
     bool forward_chunk(const int32_t* toks, uint32_t T, ForwardMode mode, float* logits_out, std::string* err,
-                       bool take_snap = false, std::vector<float>* hidden_out = nullptr) {
+                       bool take_snap = false, std::vector<float>* hidden_out = nullptr,
+                       const MetalBuffer* batch_output = nullptr, Gather* current = nullptr,
+                       Gather* next = nullptr, std::span<const int32_t> lookahead = {}) {
         const uint32_t n = hp.n_embd, hc = hp.hc_count;
         const uint64_t C = static_cast<uint64_t>(n) * hc;
-        // Host side: PLE n-gram rows for every PLE layer (fail-closed row
-        // validation before anything touches the GPU), then the F_NOCACHE
-        // gathers -- synchronously, or on a worker thread overlapped with the
-        // GPU's layer 0 for a single-token decode whose layer 0 has no PLE.
-        const bool overlap = opt.overlap_engram_prefetch && T == 1 && !hp.ple_layers.empty() && !layers.empty() &&
-                             layers[0].ple_slot < 0 && T <= arena_tokens;
-        std::vector<std::vector<uint32_t>> ple_rows(hp.ple_layers.size());
-        std::vector<std::vector<float>> ple_emb(hp.ple_layers.size());
-        for (size_t s = 0; s < hp.ple_layers.size(); ++s) {
-            if (!compute_ple_rows(std::span<const int32_t>(toks, T), history, hp, engram.n_rows(), &ple_rows[s], err,
-                                  s)) {
-                return false;
-            }
-            ple_emb[s].resize(static_cast<size_t>(T) * ple_dims.emb_dim);
-            if (!overlap && !engram.gather_rows(ple_rows[s], ple_emb[s].data(), err)) return false;
-        }
+        Gather local(engram);
+        Gather& gather = current ? *current : local;
+        const bool overlap = opt.overlap_engram_prefetch && T <= 17 && !hp.ple_layers.empty() &&
+                             layers[0].ple_slot < 0 && !gather.ticket.id;
+        // Catch an already truncated shard before a multi-token prefill can
+        // advance layer 0. A read failure after commit still poisons state.
+        if (overlap && T > 1 && !engram.check_extent(err)) return false;
         const bool all_logits = mode == ForwardMode::AllLogits;
         const uint32_t n_out = all_logits ? T : 1;
         // Last-token logits land in the persistent lbuf; all-token logits need
         // a buffer of their own.
         MetalBuffer lbuf_all;
         const MetalBuffer* lout = &lbuf;
-        if (all_logits && take_snap && vbuf.valid() &&
-            static_cast<uint64_t>(n_out) * n_vocab * kF <= vbuf.bytes()) {
+        if (batch_output) {
+            lout = batch_output;
+        } else if (all_logits && take_snap && vbuf.valid() &&
+                   static_cast<uint64_t>(n_out) * n_vocab * kF <= vbuf.bytes()) {
             lout = &vbuf;  // persistent verify logits (Slice 10)
         } else if (all_logits) {
             if (!ctx.alloc(static_cast<uint64_t>(n_out) * n_vocab * kF, &lbuf_all, err)) return false;
@@ -1188,26 +1340,6 @@ struct Qwen4Engine::Impl {
             return false;
         }
         const bool snap_here = take_snap && T >= 2;
-        // Engram worker (overlap only). Declared after ple_rows / ple_emb, so
-        // its destructor joins the thread on every exit path before the
-        // buffers it writes are freed.
-        struct Prefetch {
-            std::thread th;
-            bool ok = true;
-            std::string err;
-            void join() {
-                if (th.joinable()) th.join();
-            }
-            ~Prefetch() { join(); }
-        } pf;
-        auto gather_all = [this, &ple_rows, &ple_emb, &pf]() {
-            for (size_t s = 0; s < ple_rows.size(); ++s) {
-                if (!engram.gather_rows(ple_rows[s], ple_emb[s].data(), &pf.err)) {
-                    pf.ok = false;
-                    return;
-                }
-            }
-        };
         bool committed = false;  // a command buffer of this batch already reached the GPU
         // Small multi-token batches (2 <= T <= 17, e.g. speculative verify bursts)
         // avoid 32x32 MMA under-occupancy on wide-K HC projections (8192 -> 260).
@@ -1223,11 +1355,6 @@ struct Qwen4Engine::Impl {
             const MetalBuffer* ids = nullptr;
             if (!ctx.alloc_scratch(static_cast<uint64_t>(T) * 4, &ids, err, false)) return false;
             std::memcpy(ids->data(), toks, static_cast<size_t>(T) * 4);
-            std::vector<const MetalBuffer*> emb(ple_emb.size(), nullptr);
-            for (size_t s = 0; s < ple_emb.size(); ++s) {
-                if (!ctx.alloc_scratch(ple_emb[s].size() * kF, &emb[s], err, false)) return false;
-                if (!overlap) std::memcpy(emb[s]->data(), ple_emb[s].data(), ple_emb[s].size() * kF);
-            }
             // Large prefill chunks (T > persistent arena) get one batch-scoped
             // arena so arena_rewind recycles per-layer temporaries across all
             // layers instead of accumulating 40 layers of fallback buffers.
@@ -1250,15 +1377,8 @@ struct Qwen4Engine::Impl {
                 return false;
             }
             const uint64_t layer_mark = ctx.arena_mark();
-            if (overlap) {
-                // Every GPU allocation of this step is done: start the NVMe
-                // gather while layer 0 is encoded and executed.
-                try {
-                    pf.th = std::thread(gather_all);
-                } catch (const std::system_error&) {
-                    gather_all();  // no thread available: gather inline (same bits)
-                }
-            }
+            if (!gather.ticket.id && !stage(gather, {toks, T}, history, overlap, err)) return false;
+            if (!overlap && !gather.wait(err)) return false;
             if (!mtl::get_rows(ctx, tok_embd.type, tok_embd.buf, n, n_vocab, *ids, T, hc, res, err)) return false;
             for (uint32_t il = 0; il < layers.size(); ++il) {
                 Layer& L = layers[il];
@@ -1269,22 +1389,14 @@ struct Qwen4Engine::Impl {
                     // any error must invalidate the sequence state.
                     committed = true;
                     if (!ctx.commit_and_continue_batch(err)) return false;
-                    pf.join();
-                    if (!pf.ok) {
-                        set_err(err, pf.err);
-                        return false;
-                    }
-                    // Safe: the committed command buffer never reads emb[s] and
-                    // the one that does has not been committed yet.
-                    for (size_t s = 0; s < ple_emb.size(); ++s) {
-                        std::memcpy(emb[s]->data(), ple_emb[s].data(), ple_emb[s].size() * kF);
-                    }
+                    if (!gather.wait(err)) return false;
                     ++prefetch_overlaps;
                 }
                 const MetalBinding ple_snap =
                     snap_here && L.snap_ple.valid() ? MetalBinding(L.snap_ple) : MetalBinding();
                 if (L.ple_slot >= 0 &&
-                    !mtl::ple_metal_forward(ctx, ple_dims, L.ple_w(), res, *emb[static_cast<size_t>(L.ple_slot)], T,
+                    !mtl::ple_metal_forward(ctx, ple_dims, L.ple_w(), res,
+                                            MetalBinding(gather.emb, uint64_t(L.ple_slot) * T * ple_dims.emb_dim * kF), T,
                                             &L.ple_state, res, err, ple_snap)) {
                     return false;
                 }
@@ -1347,13 +1459,13 @@ struct Qwen4Engine::Impl {
             // recurrent / KV state, so the sequence state is invalid.
             std::string keep = err ? *err : std::string();
             if (ctx.in_batch()) ctx.abort_batch();  // waits for the committed prefix
-            pf.join();
             if (committed) {
                 state_ok = false;
                 if (err) *err = keep + " (layer 0 already committed; call reset_state())";
             }
             return false;
         }
+        if (next && !lookahead.empty()) prefetch(*next, {toks, T}, lookahead);
         if (!ctx.end_batch_and_wait(err)) {
             state_ok = false;  // the GPU may have partially advanced recurrent state
             return false;
@@ -1374,7 +1486,7 @@ struct Qwen4Engine::Impl {
     }
 
     bool forward(std::span<const int32_t> tokens, std::vector<float>* logits, std::string* err,
-                 ForwardMode mode, const std::function<bool()>& cancel_check) {
+                 ForwardMode mode, const std::function<bool()>& cancel_check, const ScoreBatchFn* score = nullptr) {
         const bool all_logits = mode == ForwardMode::AllLogits;
         if (!is_loaded) {
             set_err(err, "engine: not loaded");
@@ -1388,7 +1500,11 @@ struct Qwen4Engine::Impl {
             set_err(err, "engine: a speculative verify is pending; call commit_verify() or reset_state()");
             return false;
         }
-        if (tokens.empty() || (!logits && mode != ForwardMode::AdvanceState)) {
+        if (score && !*score) {
+            set_err(err, "engine: forward_scored requires a callback");
+            return false;
+        }
+        if (tokens.empty() || (!logits && !score && mode != ForwardMode::AdvanceState)) {
             set_err(err, "engine: forward needs at least one token");
             return false;
         }
@@ -1405,6 +1521,22 @@ struct Qwen4Engine::Impl {
             }
         }
         const size_t T = tokens.size();
+        const uint32_t ub = mtp_loaded ? std::min(opt.max_ubatch, hid_cap) : opt.max_ubatch;
+        MetalBuffer lbuf_batch;
+        std::vector<float> host;
+        if (score) {
+            const size_t count = std::min<size_t>(T, ub) * n_vocab;
+            if (!ctx.alloc(count * kF, &lbuf_batch, err) ||
+                !ctx.check_host_ram_floor(count * kF, "forward_scored", err)) return false;
+            try {
+                host.resize(count);
+            } catch (const std::bad_alloc&) {
+                set_err(err, "forward_scored: cannot allocate host logits buffer");
+                return false;
+            }
+        }
+        Gather a(engram), b(engram);
+        Gather *current = &a, *next = &b;
         if (logits) logits->assign(all_logits ? T * n_vocab : n_vocab, 0.0f);
         for (size_t t0 = 0; t0 < T;) {
             if (cancel_check && cancel_check()) {
@@ -1413,12 +1545,15 @@ struct Qwen4Engine::Impl {
                 set_err(err, "prefill cancelled");
                 return false;
             }
-            const uint32_t ub = mtp_loaded ? std::min(opt.max_ubatch, hid_cap) : opt.max_ubatch;
             const uint32_t c = static_cast<uint32_t>(std::min<size_t>(ub, T - t0));
             const ForwardMode chunk_mode = !all_logits && t0 + c < T ? ForwardMode::AdvanceState : mode;
             float* dst = logits ? logits->data() + (all_logits ? t0 * n_vocab : 0) : nullptr;
+            if (score) dst = host.data();
             std::vector<float> hid;
-            if (!forward_chunk(tokens.data() + t0, c, chunk_mode, dst, err, false, mtp_loaded ? &hid : nullptr)) {
+            const size_t ahead = opt.overlap_engram_prefetch && !hp.ple_layers.empty()
+                                     ? std::min<size_t>(ub, T - t0 - c) : 0;
+            if (!forward_chunk(tokens.data() + t0, c, chunk_mode, dst, err, false, mtp_loaded ? &hid : nullptr,
+                               score ? &lbuf_batch : nullptr, current, next, tokens.subspan(t0 + c, ahead))) {
                 if (logits) logits->clear();
                 if (t0 > 0) {
                     state_ok = false;
@@ -1429,7 +1564,13 @@ struct Qwen4Engine::Impl {
                 }
                 return false;
             }
+            current->emb.release();
+            std::swap(current, next);
             if (mtp_loaded) mtp_append(tokens.data() + t0, c, hid);
+            if (score && !(*score)(host.data(), c, err)) {
+                state_ok = false;
+                return false;
+            }
             t0 += c;
         }
         return true;
@@ -1444,7 +1585,6 @@ struct Qwen4Engine::Impl {
     // and PLE conv state, a (ratio - 1 + spec_max_draft + 1)-row idx_chunk
     // per indexer layer, plus the persistent verify logits buffer.
     bool alloc_spec_cache(std::string* err) {
-        const uint64_t before = ctx.allocated_bytes();
         const uint64_t K = opt.spec_max_draft;
         auto alloc_n = [&](uint64_t per_step, uint64_t steps, MetalBuffer* b) {
             if (per_step == 0 || steps == 0) return true;
@@ -1471,12 +1611,10 @@ struct Qwen4Engine::Impl {
             }
         }
         if (!alloc_n(static_cast<uint64_t>(n_vocab) * kF, K + 1, &vbuf)) return false;
-        spec_bytes = ctx.allocated_bytes() - before;
         return true;
     }
 
-    // MTP block blk.<base_layers()> + its QSA cache, idx_chunk slot and the
-    // hidden-state capture buffer. The base layout counters are untouched.
+    // Resolve the MTP block layout separately from the base layout counters.
     bool load_mtp(std::string* err) {
         if (hp.nextn_predict_layers < 1) {
             set_err(err,
@@ -1489,7 +1627,6 @@ struct Qwen4Engine::Impl {
             set_err(err, "load: MTP layer blk." + std::to_string(il) + " must be a full-attention (QSA) layer");
             return false;
         }
-        const uint64_t before = ctx.allocated_bytes();
         const EngineLayout saved = layout;
         const uint64_t n = hp.n_embd, HD = n * hp.hc_count;
         Layer& L = mtp;
@@ -1509,14 +1646,8 @@ struct Qwen4Engine::Impl {
         layout = saved;
         layout.mtp = true;
         layout.mtp_weight_bytes = w;
-        if (L.qsa.indexer() &&
-            !ctx.alloc(static_cast<uint64_t>(L.qsa.ratio) * L.qsa.idx_dim * kF, &L.snap_idx, err)) {
-            return false;
-        }
         hid_cap = std::max(std::min(opt.max_ubatch, kMtpMaxCapture), opt.spec_max_draft + 1);
-        if (!ctx.alloc(static_cast<uint64_t>(hid_cap) * HD * kF, &hid_gpu, err)) return false;
         mtp_loaded = true;
-        mtp_gpu_bytes = ctx.allocated_bytes() - before;
         mtp_clear_host();
         return true;
     }
@@ -1727,8 +1858,9 @@ struct Qwen4Engine::Impl {
         size_t done = 0;
         while (done < pairs) {
             const uint32_t c = static_cast<uint32_t>(std::min<size_t>(pairs - done, hid_cap));
-            if (!mtp_run(mtp_pend_h.data() + done * C, mtp_pend_tok.data() + done + 1, c, mtp_n, nullptr, nullptr,
-                         false, err)) {
+            std::vector<float> discarded;
+            if (!mtp_run(mtp_pend_h.data() + done * C, mtp_pend_tok.data() + done + 1, c, mtp_n, nullptr,
+                         opt.mtp_sync_full_block ? &discarded : nullptr, false, err)) {
                 return mtp_fail(err);
             }
             mtp_n += c;
@@ -1815,8 +1947,10 @@ struct Qwen4Engine::Impl {
             const MetalBinding idx_snap = snap_tail && L.snap_idx.valid() ? MetalBinding(L.snap_idx) : MetalBinding();
             if (!(mtl::hc_mix(ctx, hc_dims, L.hc_attn.view(), res, T, mixed, inj, err) &&
                   mtl::qsa_forward(ctx, L.qsa, L.qsa_w(), mixed, T, pos0, &L.qsa_cache, blk_out, err, MetalBinding(),
-                                   idx_snap) &&
-                  mtl::hc_post_combine(ctx, res, blk_out, inj, n, hc, T, res, err) &&
+                                   idx_snap))) return false;
+            // Cache sync consumes only the K/V and indexer writes.
+            if (!logits_out && !prev_out) return true;
+            if (!(mtl::hc_post_combine(ctx, res, blk_out, inj, n, hc, T, res, err) &&
                   mtl::hc_mix(ctx, hc_dims, L.hc_ffn.view(), res, T, mixed, inj, err) &&
                   mtp_ffn(L, mixed, T, blk_out, err) &&
                   mtl::hc_post_combine(ctx, res, blk_out, inj, n, hc, T, res, err))) {
@@ -1951,6 +2085,19 @@ struct Qwen4Engine::Impl {
     }
 };
 
+bool estimate_working_set(const GGUFModel& model, const EngineOptions& opt, WorkingSetEstimate* out, std::string* err) {
+    if (!out) {
+        set_err(err, "estimate_working_set: null output");
+        return false;
+    }
+    Qwen4Engine::Impl plan;
+    if (!plan.plan(model, opt, err)) return false;
+    *out = plan.est;
+    return true;
+}
+
+const WorkingSetEstimate& Qwen4Engine::working_set() const { return impl_->est; }
+
 Qwen4Engine::Qwen4Engine() : impl_(std::make_unique<Impl>()) {}
 Qwen4Engine::~Qwen4Engine() { impl_->release(); }
 
@@ -1974,6 +2121,10 @@ bool Qwen4Engine::forward(std::span<const int32_t> tokens, std::vector<float>* l
                           bool all_logits, const std::function<bool()>& cancel_check) {
     return impl_->forward(tokens, logits, err, all_logits ? ForwardMode::AllLogits : ForwardMode::LastLogits,
                           cancel_check);
+}
+bool Qwen4Engine::forward_scored(std::span<const int32_t> tokens, const ScoreBatchFn& on_batch, std::string* err,
+                                 const std::function<bool()>& cancel_check) {
+    return impl_->forward(tokens, nullptr, err, ForwardMode::AllLogits, cancel_check, &on_batch);
 }
 bool Qwen4Engine::forward_state(std::span<const int32_t> tokens, std::string* err,
                                 const std::function<bool()>& cancel_check) {

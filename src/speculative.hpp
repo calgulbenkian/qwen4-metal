@@ -25,6 +25,7 @@
 #pragma once
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <span>
@@ -104,16 +105,51 @@ struct SpecConfig {
     uint32_t ngram = 0;           // --spec-ngram K (0..16)
     uint32_t mtp = 0;             // --spec-mtp K (0..8)
     bool adaptive_ngram = true;   // AIMD + cooldown guard against low-overlap N-gram slowdowns
+    bool cost_adaptive = true;
     constexpr SpecConfig() noexcept = default;
-    explicit constexpr SpecConfig(uint32_t ng, uint32_t m = 0, bool adapt = true) noexcept
-        : ngram(ng), mtp(m), adaptive_ngram(adapt) {}
+    explicit constexpr SpecConfig(uint32_t ng, uint32_t m = 0, bool adapt = true, bool cost = true) noexcept
+        : ngram(ng), mtp(m), adaptive_ngram(adapt), cost_adaptive(cost) {}
     bool enabled() const { return ngram > 0 || mtp > 0; }
 };
 
 struct SpecStats {
     uint64_t drafted = 0, accepted = 0, verify_steps = 0, ngram_steps = 0, mtp_steps = 0;
+    uint64_t verified_accepted = 0, committed_accepted = 0, bonus_tokens = 0, rejected = 0;
+    double draft_ms = 0, verify_ms = 0, single_ms = 0;
     double accept_rate() const {
         return drafted ? 100.0 * static_cast<double>(accepted) / static_cast<double>(drafted) : 0.0;
+    }
+};
+
+// Compare work per committed token. Gather a real single-token baseline
+// even on a perfectly repeating input. Cooldown expires after eight singles,
+// allowing one new speculative probe, with a dead band for noisy timings.
+struct SpecCostGuard {
+    uint32_t singles = 0, bursts = 0, cooldown = 0, since_single = 0;
+    double single = 0, burst = 0;
+    bool slow = false;
+    double baseline_ms = 0;
+
+    bool need_single() const {
+        return cooldown || (bursts >= 6 && (singles < 6 || since_single >= 32));
+    }
+    void record_single(double ms) {
+        baseline_ms += ms;
+        single = singles++ ? single + 0.25 * (ms - single) : ms;
+        since_single = 0;
+        if (cooldown) --cooldown;
+    }
+    bool record_burst(double ms, uint32_t keep) {
+        const double cost = ms / (1 + keep);
+        burst = bursts++ ? burst + 0.25 * (cost - burst) : cost;
+        ++since_single;
+        // Require at least 10 us of measured baseline before timing can
+        // override acceptance feedback (sub-microsecond samples are noisy).
+        if (singles < 6 || bursts < 6 || baseline_ms < 0.01 || single <= 0) return false;
+        if (burst > 1.05 * single) slow = true;
+        else if (burst <= single) slow = false;
+        if (slow) cooldown = 8;
+        return slow;
     }
 };
 
@@ -155,6 +191,12 @@ bool spec_decode(Engine& eng, Sampler& sampler, NgramDrafter& ng, const SpecConf
     uint32_t ng_k = cfg.ngram;
     uint32_t ng_miss_streak = 0;
     uint32_t ng_cooldown = 0;
+    SpecCostGuard guard;
+    const bool measure = cfg.adaptive_ngram && cfg.cost_adaptive;
+    using Clock = std::chrono::steady_clock;
+    auto elapsed = [](Clock::time_point start) {
+        return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    };
     while (i < max_tokens) {
         int32_t x0 = anchor;
         anchor = -1;
@@ -171,15 +213,17 @@ bool spec_decode(Engine& eng, Sampler& sampler, NgramDrafter& ng, const SpecConf
         const uint32_t remaining = max_tokens - i;  // tokens still emittable after x0
         const uint32_t room = eng.max_ctx() > np + 1 ? eng.max_ctx() - np - 1 : 0;
         const uint32_t kmax = std::min(remaining > 0 ? remaining - 1 : 0u, room);
+        const bool single_probe = measure && guard.need_single();
+        const auto draft_start = Clock::now();
         SpecDraft dr;
         bool from_mtp = false;
         const bool in_cooldown = cfg.adaptive_ngram && cfg.ngram > 0 && ng_cooldown > 0;
-        if (kmax > 0 && cfg.ngram > 0 && !in_cooldown) {
+        if (!single_probe && kmax > 0 && cfg.ngram > 0 && !in_cooldown) {
             const uint32_t lim = cfg.adaptive_ngram ? std::min(ng_k, kmax) : std::min(cfg.ngram, kmax);
             const uint32_t min_m = (cfg.adaptive_ngram && ng_miss_streak >= 2) ? 4u : NgramDrafter::kMinMatch;
             dr.tokens = ng.draft(lim, min_m);
         }
-        if (dr.tokens.empty() && kmax > 0 && cfg.mtp > 0 && np > 0 && eng.has_mtp() && eng.mtp_draft_ready()) {
+        if (!single_probe && dr.tokens.empty() && kmax > 0 && cfg.mtp > 0 && np > 0 && eng.has_mtp() && eng.mtp_draft_ready()) {
             const uint32_t k = std::min(cfg.mtp, kmax);
             int32_t in = x0;
             for (uint32_t j = 0; j < k; ++j) {
@@ -205,17 +249,28 @@ bool spec_decode(Engine& eng, Sampler& sampler, NgramDrafter& ng, const SpecConf
         if (dr.tokens.empty()) {
             if (in_cooldown) --ng_cooldown;
             const int32_t one[1] = {x0};
+            const auto start = Clock::now();
             if (!eng.forward(one, logits, err)) return false;
+            const double single_ms = elapsed(start);
+            stats->single_ms += single_ms;
+            if (measure) guard.record_single(single_ms);
             continue;
         }
         batch.assign(1, x0);
         batch.insert(batch.end(), dr.tokens.begin(), dr.tokens.end());
+        const double draft_ms = elapsed(draft_start);
+        stats->draft_ms += draft_ms;
+        const auto verify_start = Clock::now();
         if (!eng.forward_verify(batch, &all, err)) return false;
         SpecVerifyResult vr;
         if (!spec_verify_step(dr, all, V, sp, rng, &vr, err)) {
             eng.commit_verify(0, nullptr);  // leave the engine consistent (x0 fed)
             return false;
         }
+        // Exclude user callbacks (e.g. blocking network I/O) from model cost.
+        double verify_ms = elapsed(verify_start);
+        stats->verified_accepted += vr.accepted;
+        stats->rejected += dr.tokens.size() - vr.accepted;
         stats->drafted += dr.tokens.size();
         stats->accepted += vr.accepted;
         ++stats->verify_steps;
@@ -255,9 +310,16 @@ bool spec_decode(Engine& eng, Sampler& sampler, NgramDrafter& ng, const SpecConf
             end = a;
             break;
         }
+        const auto commit_start = Clock::now();
         if (!eng.commit_verify(keep, err)) return false;
+        verify_ms += elapsed(commit_start);
+        stats->verify_ms += verify_ms;
+        stats->committed_accepted += keep;
+        if (measure && guard.record_burst(draft_ms + verify_ms, keep))
+            ng_k = std::max(ng_floor, ng_k / 2u);
         if (end == SpecAction::Error) return false;
         if (end == SpecAction::Stop) return true;
+        if (vr.accepted == dr.tokens.size()) ++stats->bonus_tokens;
         anchor = vr.emitted[vr.accepted];
     }
     return true;

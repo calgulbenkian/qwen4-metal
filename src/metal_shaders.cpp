@@ -760,7 +760,8 @@ inline float tg_sum(float v, threadgroup float* scratch, ushort sgid, ushort lan
 // y[row, i] = x[row, i] / sqrt(mean(x[row]^2) + eps) * w[(row * n + i) % w_len]
 // (x may alias y).
 inline void rms_norm_row(device const float* x, device const float* w, device float* y, constant RmsParams& p,
-                         threadgroup float* scratch, uint row, ushort tid, ushort ntg, ushort sgid, ushort lane) {
+                         threadgroup float* scratch, uint row, ushort tid, ushort ntg, ushort sgid, ushort lane,
+                         device const float* z = nullptr) {
     if (row >= p.n_rows) return;  // uniform per threadgroup
     device const float* xr = x + ulong(row) * p.n;
     device float* yr = y + ulong(row) * p.n;
@@ -773,8 +774,30 @@ inline void rms_norm_row(device const float* x, device const float* w, device fl
     const float inv = 1.0f / precise::sqrt(tot / float(p.n) + p.eps);
     for (uint i = tid; i < p.n; i += ntg) {
         const ulong wi = (ulong(row) * p.n + i) % ulong(p.w_len);
-        yr[i] = xr[i] * inv * w[wi];
+        const float norm = xr[i] * inv * w[wi];
+        yr[i] = z ? norm * sigmoid_f(z[ulong(row) * p.n + i]) : norm;
     }
+}
+
+struct HcPostParams { uint lr, hc, n_tok, want_inj; float inv_hc; };
+kernel void kernel_hc_post_proj(device const float* di [[buffer(0)]], device float* lo [[buffer(1)]],
+                                device float* inj [[buffer(2)]], constant HcPostParams& p [[buffer(3)]],
+                                uint gid [[thread_position_in_grid]]) {
+    const uint width = p.lr + p.hc;
+    const uint t = gid / width, i = gid % width;
+    if (t >= p.n_tok) return;
+    const float v = di[gid] * p.inv_hc;
+    if (i < p.lr) lo[t * p.lr + i] = v / (1.0f + precise::exp(-v));
+    else if (p.want_inj) inj[t * p.hc + i - p.lr] = v;
+}
+
+kernel void kernel_rms_norm_sigmoid_mul(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]],
+                                        device const float* z [[buffer(2)]], device float* y [[buffer(3)]],
+                                        constant RmsParams& p [[buffer(4)]], uint row [[threadgroup_position_in_grid]],
+                                        ushort tid [[thread_index_in_threadgroup]], ushort ntg [[threads_per_threadgroup]],
+                                        ushort sgid [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float scratch[32];
+    rms_norm_row(x, w, y, p, scratch, row, tid, ntg, sgid, lane, z);
 }
 
 kernel void kernel_rms_norm(device const float* x [[buffer(0)]],
@@ -1244,6 +1267,64 @@ kernel void kernel_l2_norm_rows(device float* x [[buffer(0)]],
 // order inside the kernel, so a chunk equals the same tokens one at a time:
 //   M *= exp(g); delta = (v[j] - M[j,:] . k) * beta; M[j,:] += delta * k;
 //   o[j] = (M[j,:] . q) * scale
+template <uint Width, bool Capture>
+inline void gdn_step_rows(device const float* qkv, device const float* beta, device const float* g,
+                          device float* state, device float* out, device float* snap_ssm,
+                          constant GdnParams& p, uint tgid, ushort sgid, ushort lane) {
+    const uint row = tgid * GDN_ROWS + sgid;
+    if (row >= p.n_v_heads * p.dv) return;  // uniform per SIMD-group
+    if (Width == 4 && p.dk != 128u) return;
+    const uint h = row / p.dv, j = row % p.dv;
+    const uint hq = h % p.n_k_heads, hk = h % p.n_k_heads;
+    const uint dk = Width == 4 ? 128u : p.dk;
+    const uint per = (dk + SIMD_W - 1) / SIMD_W;
+    device float* M = state + ulong(row) * dk;
+    float mr[Width];
+    for (uint m = 0; m < Width; ++m) {
+        const uint i = lane + SIMD_W * m;
+        mr[m] = (m < per && i < dk) ? M[i] : 0.0f;
+    }
+    const uint HV = p.n_v_heads * p.dv;
+    for (uint t = 0; t < p.n_tok; ++t) {
+        device const float* base = qkv + ulong(t) * p.qkv_stride;
+        device const float* qp = base + p.q_off + ulong(hq) * dk;
+        device const float* kp = base + p.k_off + ulong(hk) * dk;
+        const float vv = base[p.v_off + ulong(h) * p.dv + j];
+        const float decay = precise::exp(g[ulong(t) * p.n_v_heads + h]);
+        const float b = beta[ulong(t) * p.n_v_heads + h];
+        float kr[Width], qr[Width];
+        float dkp = 0.0f;
+        for (uint m = 0; m < Width; ++m) {
+            const uint i = lane + SIMD_W * m;
+            const bool ok = m < per && i < dk;
+            kr[m] = ok ? kp[i] : 0.0f;
+            qr[m] = ok ? qp[i] : 0.0f;
+            mr[m] = mr[m] * decay;
+            dkp += mr[m] * kr[m];
+        }
+        const float dot_k = simd_sum(dkp);
+        const float delta = (vv - dot_k) * b;
+        float dqp = 0.0f;
+        for (uint m = 0; m < Width; ++m) {
+            mr[m] = mr[m] + delta * kr[m];
+            dqp += mr[m] * qr[m];
+        }
+        const float dot_q = simd_sum(dqp);
+        if (lane == 0) out[ulong(t) * HV + ulong(h) * p.dv + j] = dot_q * p.scale;
+        if (Capture && t + 1 < p.n_tok) {
+            device float* S = snap_ssm + (ulong(t) * HV + row) * dk;
+            for (uint m = 0; m < Width; ++m) {
+                const uint i = lane + SIMD_W * m;
+                if (m < per && i < dk) S[i] = mr[m];
+            }
+        }
+    }
+    for (uint m = 0; m < Width; ++m) {
+        const uint i = lane + SIMD_W * m;
+        if (m < per && i < dk) M[i] = mr[m];
+    }
+}
+
 kernel void kernel_gdn_recurrence(device const float* qkv [[buffer(0)]],
                                   device const float* beta [[buffer(1)]],
                                   device const float* g [[buffer(2)]],
@@ -1253,49 +1334,19 @@ kernel void kernel_gdn_recurrence(device const float* qkv [[buffer(0)]],
                                   uint tgid [[threadgroup_position_in_grid]],
                                   ushort sgid [[simdgroup_index_in_threadgroup]],
                                   ushort lane [[thread_index_in_simdgroup]]) {
-    const uint row = tgid * GDN_ROWS + sgid;
-    if (row >= p.n_v_heads * p.dv) return;  // uniform per SIMD-group
-    const uint h = row / p.dv, j = row % p.dv;
-    const uint hq = h % p.n_k_heads, hk = h % p.n_k_heads;
-    const uint per = (p.dk + SIMD_W - 1) / SIMD_W;
-    device float* M = state + ulong(row) * p.dk;
-    float mr[GDN_PER];
-    for (uint m = 0; m < GDN_PER; ++m) {
-        const uint i = lane + SIMD_W * m;
-        mr[m] = (m < per && i < p.dk) ? M[i] : 0.0f;
-    }
-    const uint HV = p.n_v_heads * p.dv;
-    for (uint t = 0; t < p.n_tok; ++t) {
-        device const float* base = qkv + ulong(t) * p.qkv_stride;
-        device const float* qp = base + p.q_off + ulong(hq) * p.dk;
-        device const float* kp = base + p.k_off + ulong(hk) * p.dk;
-        const float vv = base[p.v_off + ulong(h) * p.dv + j];
-        const float decay = precise::exp(g[ulong(t) * p.n_v_heads + h]);
-        const float b = beta[ulong(t) * p.n_v_heads + h];
-        float kr[GDN_PER], qr[GDN_PER];
-        float dkp = 0.0f;
-        for (uint m = 0; m < GDN_PER; ++m) {
-            const uint i = lane + SIMD_W * m;
-            const bool ok = m < per && i < p.dk;
-            kr[m] = ok ? kp[i] : 0.0f;
-            qr[m] = ok ? qp[i] : 0.0f;
-            mr[m] = mr[m] * decay;
-            dkp += mr[m] * kr[m];
-        }
-        const float dot_k = simd_sum(dkp);
-        const float delta = (vv - dot_k) * b;
-        float dqp = 0.0f;
-        for (uint m = 0; m < GDN_PER; ++m) {
-            mr[m] = mr[m] + delta * kr[m];
-            dqp += mr[m] * qr[m];
-        }
-        const float dot_q = simd_sum(dqp);
-        if (lane == 0) out[ulong(t) * HV + ulong(h) * p.dv + j] = dot_q * p.scale;
-    }
-    for (uint m = 0; m < GDN_PER; ++m) {
-        const uint i = lane + SIMD_W * m;
-        if (m < per && i < p.dk) M[i] = mr[m];
-    }
+    gdn_step_rows<GDN_PER, false>(qkv, beta, g, state, out, nullptr, p, tgid, sgid, lane);
+}
+
+kernel void kernel_gdn_recurrence_dk128(device const float* qkv [[buffer(0)]],
+                                  device const float* beta [[buffer(1)]],
+                                  device const float* g [[buffer(2)]],
+                                  device float* state [[buffer(3)]],
+                                  device float* out [[buffer(4)]],
+                                  constant GdnParams& p [[buffer(5)]],
+                                  uint tgid [[threadgroup_position_in_grid]],
+                                  ushort sgid [[simdgroup_index_in_threadgroup]],
+                                  ushort lane [[thread_index_in_simdgroup]]) {
+    gdn_step_rows<4, false>(qkv, beta, g, state, out, nullptr, p, tgid, sgid, lane);
 }
 
 // Per-head RMSNorm (optional) + NeoX half-split RoPE over the first n_rot
@@ -1448,6 +1499,92 @@ kernel void kernel_index_select(device const float* scores [[buffer(0)]],
         run += tot;
     }
     for (uint b = n + tid; b < p.nb; b += ntg) m[b] = 0u;
+}
+
+// Exclusive rank in thread order, including prior SIMD groups.
+inline uint block_rank(uint flag, threadgroup uint* sums, ushort tid, ushort ntg, thread uint& total) {
+    const uint sg = tid / SIMD_W;
+    const uint local_rank = simd_prefix_exclusive_sum(flag);
+    const uint count = simd_sum(flag);
+    if (tid % SIMD_W == 0) sums[sg] = count;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint rank = local_rank;
+    total = 0;
+    for (uint i = 0; i < ntg / SIMD_W; ++i) {
+        if (i < sg) rank += sums[i];
+        total += sums[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return rank;
+}
+
+// Descend the four most-significant-byte histograms. rank is one-based
+// within the winning prefix, hence exactly the number of ties to keep
+// after the last digit. score_key preserves even signed zeros and NaN bits.
+kernel void kernel_index_select_compact(device const float* scores [[buffer(0)]],
+                                        device uint* blocks [[buffer(1)]], device uint* counts [[buffer(2)]],
+                                        device uint* mask [[buffer(3)]], constant SelectParams& p [[buffer(4)]],
+                                        uint t [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+                                        ushort ntg [[threads_per_threadgroup]]) {
+    threadgroup atomic_uint bins[256];
+    threadgroup uint sums[32], winner[2];
+    if (t >= p.n_tok) return;
+    const uint n = min((p.pos0 + t + 1) / p.ratio, p.nb);
+    device const float* s = scores + ulong(t) * p.nb;
+    device uint* dst = blocks + ulong(t) * p.budget;
+    if (tid == 0) counts[t] = min(n, p.budget);
+    const uint one = p.pad0 == 1 ? as_type<uint>(1.0f) : 1u;
+    if (n <= p.budget || !p.budget) {
+        for (uint b = tid; b < min(n, p.budget); b += ntg) dst[b] = b;
+        if (p.pad0) for (uint b = tid; b < p.nb; b += ntg)
+            mask[ulong(t) * p.nb + b] = b < min(n, p.budget) ? one : 0u;
+        return;
+    }
+    uint prefix = 0, known = 0, rank = p.budget;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (uint i = tid; i < 256; i += ntg) atomic_store_explicit(&bins[i], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint b = tid; b < n; b += ntg) {
+            const uint key = score_key(s[b]);
+            if ((key & known) == prefix)
+                atomic_fetch_add_explicit(&bins[(key >> shift) & 255], 1u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // One SIMD group scans the bins in descending order.
+        if (tid < SIMD_W) {
+            uint above = 0;
+            for (uint i = 0; i < 256; i += SIMD_W) {
+                const uint digit = 255 - i - tid;
+                const uint count = atomic_load_explicit(&bins[digit], memory_order_relaxed);
+                const uint before = above + simd_prefix_exclusive_sum(count);
+                if (before < rank && rank <= before + count) {
+                    winner[0] = digit;
+                    winner[1] = rank - before;
+                }
+                above += simd_sum(count);
+                if (above >= rank) break;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        prefix |= winner[0] << shift;
+        rank = winner[1];
+        known |= 255u << shift;
+    }
+    uint ties = 0, used = 0;
+    for (uint base = 0; base < n; base += ntg) {
+        const uint b = base + tid;
+        const uint key = b < n ? score_key(s[b]) : 0u;
+        const bool eq = b < n && key == prefix;
+        uint count;
+        const uint tie = ties + block_rank(uint(eq), sums, tid, ntg, count);
+        ties += count;
+        const bool take = b < n && (key > prefix || (eq && tie < rank));
+        const uint slot = used + block_rank(uint(take), sums, tid, ntg, count);
+        if (take) dst[slot] = b;
+        if (p.pad0 && b < n) mask[ulong(t) * p.nb + b] = take ? one : 0u;
+        used += count;
+    }
+    if (p.pad0) for (uint b = n + tid; b < p.nb; b += ntg) mask[ulong(t) * p.nb + b] = 0u;
 }
 
 // QSA causal GQA attention over the selected cells (kv head = h / (n_head / n_kv)),
@@ -1638,13 +1775,27 @@ inline uint fp4_e2m1_code(float x, float scale) {
 }
 
 // FP32 rows -> FP16 rows: dst[(pos0 + t) * n_cols + i] = half(src[t * src_stride + src_off + i]).
+inline void pack_f16(device const float* src, device half* dst, KvPackParams p, uint gid) {
+    if (gid >= p.n_cols * p.n_tok) return;
+    const uint t = gid / p.n_cols, i = gid % p.n_cols;
+    dst[(ulong(p.pos0) + t) * p.n_cols + i] = half(src[ulong(t) * p.src_stride + p.src_off + i]);
+}
+
 kernel void kernel_kv_pack_f16(device const float* src [[buffer(0)]],
                                device half* dst [[buffer(1)]],
                                constant KvPackParams& p [[buffer(2)]],
                                uint gid [[thread_position_in_grid]]) {
-    if (gid >= p.n_cols * p.n_tok) return;
-    const uint t = gid / p.n_cols, i = gid % p.n_cols;
-    dst[(ulong(p.pos0) + t) * p.n_cols + i] = half(src[ulong(t) * p.src_stride + p.src_off + i]);
+    pack_f16(src, dst, p, gid);
+}
+
+kernel void kernel_kv_pack_pair_f16(device const float* k [[buffer(0)]], device const float* v [[buffer(1)]],
+                                    device half* kc [[buffer(2)]], device half* vc [[buffer(3)]],
+                                    constant KvPackParams& p [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
+    KvPackParams kp = p;
+    kp.src_stride = p.n_cols;
+    kp.src_off = 0;
+    if (gid.y == 0) pack_f16(k, kc, kp, gid.x);
+    else pack_f16(v, vc, p, gid.x);
 }
 
 // FP32 rows -> packed NVFP4 heads. One thread per (t, kv head, 16-element
@@ -1654,10 +1805,7 @@ kernel void kernel_kv_pack_f16(device const float* src [[buffer(0)]],
 // largest finite FP16 so finite inputs never dequantize to NaN). Nibble
 // byte k of a head holds element 2k in bits [3:0] and 2k + 1 in [7:4]; the
 // FP16 scales follow at byte n_grp * 8 and the 4-byte pad is written as zero.
-kernel void kernel_kv_pack_nvfp4(device const float* src [[buffer(0)]],
-                                 device uchar* dst [[buffer(1)]],
-                                 constant KvPackParams& p [[buffer(2)]],
-                                 uint gid [[thread_position_in_grid]]) {
+inline void pack_nvfp4(device const float* src, device uchar* dst, KvPackParams p, uint gid) {
     const uint n_grp = p.head_dim / 16u;
     const uint per_tok = p.n_kv * n_grp;
     if (gid >= per_tok * p.n_tok) return;
@@ -1690,6 +1838,23 @@ kernel void kernel_kv_pack_nvfp4(device const float* src [[buffer(0)]],
     device half* scales = (device half*)(hb + n_grp * 8u);
     scales[g] = sh;
     if (g + 1u == n_grp && (n_grp & 1u) != 0u) scales[n_grp] = as_type<half>(ushort(0));
+}
+
+kernel void kernel_kv_pack_nvfp4(device const float* src [[buffer(0)]],
+                                 device uchar* dst [[buffer(1)]],
+                                 constant KvPackParams& p [[buffer(2)]],
+                                 uint gid [[thread_position_in_grid]]) {
+    pack_nvfp4(src, dst, p, gid);
+}
+
+kernel void kernel_kv_pack_pair_nvfp4(device const float* k [[buffer(0)]], device const float* v [[buffer(1)]],
+                                    device uchar* kc [[buffer(2)]], device uchar* vc [[buffer(3)]],
+                                    constant KvPackParams& p [[buffer(4)]], uint2 gid [[thread_position_in_grid]]) {
+    KvPackParams kp = p;
+    kp.src_stride = p.n_cols;
+    kp.src_off = 0;
+    if (gid.y == 0) pack_nvfp4(k, kc, kp, gid.x);
+    else pack_nvfp4(v, vc, p, gid.x);
 }
 
 // kernel_index_score over an FP16 pooled-key cache (each key element widened
@@ -1752,14 +1917,23 @@ struct QsaKvNvfp4 {
 // partials, NaN propagation), reading K / V through a compact KV reader.
 // head_dim == 256: lane owns dims [4 lane, 4 lane + 4) and
 // [128 + 4 lane, 128 + 4 lane + 4); otherwise dims lane + 32 m.
-template <typename KV>
+struct QsaKvF32 {
+    device const float* base;
+    ulong stride;
+    float4 ld4(uint c, uint o) const { return qsa_ld4(base + ulong(c) * stride + o); }
+    float ld1(uint c, uint i) const { return base[ulong(c) * stride + i]; }
+};
+
+// Sparse rows use nb as their block stride. Preserve c % 8 even
+// across skipped blocks to reproduce dense FP32 reduction order.
+template <bool Sparse, typename KV>
 inline void qsa_attn_compact(KV kr, KV vr, device const float* q, device const uint* mask,
                              device const float* gsrc, device float* out, constant AttnParams& p, uint h, uint t,
                              ushort tid, ushort sgid, ushort lane, threadgroup float* sm_mx,
-                             threadgroup float* sm_l, threadgroup float4* sm_acc4) {
+                             threadgroup float* sm_l, threadgroup float4* sm_acc4, device const uint* counts) {
     threadgroup float* sm_acc = (threadgroup float*)sm_acc4;
     const uint pos = p.pos0 + t;
-    const uint n_pool = p.use_mask != 0u ? (pos + 1) / p.ratio : 0u;
+    const uint n_pool = Sparse || p.use_mask != 0u ? (pos + 1) / p.ratio : 0u;
     const uint tail0 = n_pool * p.ratio;
     device const uint* mrow = mask + ulong(t) * p.nb;
     device const float* qr = q + (ulong(t) * p.n_head + h) * p.hd;
@@ -1767,22 +1941,28 @@ inline void qsa_attn_compact(KV kr, KV vr, device const float* q, device const u
     device float* orow = out + (ulong(t) * p.n_head + h) * p.hd;
     float mx = -INFINITY, l = 0.0f;
     float w[QSA_NSG];
+    const uint selected = Sparse ? counts[t] : 0u;
 
     if (p.hd == QSA_TILE) {
         const uint o0 = uint(lane) * 4u, o1 = QSA_TILE / 2 + uint(lane) * 4u;
         const float4 q0 = qsa_ld4(qr + o0), q1 = qsa_ld4(qr + o1);
         float4 a0 = float4(0.0f), a1 = float4(0.0f);
-        for (uint c = uint(sgid); c <= pos; c += QSA_NSG) {
-            if (c < tail0 && mrow[c / p.ratio] == 0u) continue;
-            const float d = qsa_dot4(q1, kr.ld4(c, o1), qsa_dot4(q0, kr.ld4(c, o0), 0.0f));
-            const float sc = simd_sum(d) * p.scale;
-            const float nm = max(mx, sc);
-            const float corr = precise::exp(mx - nm);
-            const float pe = precise::exp(sc - nm);
-            l = fma(l, corr, pe);
-            a0 = fma(float4(pe), vr.ld4(c, o0), a0 * corr);
-            a1 = fma(float4(pe), vr.ld4(c, o1), a1 * corr);
-            mx = nm;
+        for (uint r = 0; r <= selected; ++r) {
+            const uint start = !Sparse ? 0u : (r < selected ? mrow[r] * p.ratio : tail0);
+            const uint end = r < selected ? start + p.ratio : pos + 1;
+            const uint first = start + ((uint(sgid) - start) & (QSA_NSG - 1));
+            for (uint c = first; c < end; c += QSA_NSG) {
+                if (!Sparse && c < tail0 && mrow[c / p.ratio] == 0u) continue;
+                const float d = qsa_dot4(q1, kr.ld4(c, o1), qsa_dot4(q0, kr.ld4(c, o0), 0.0f));
+                const float sc = simd_sum(d) * p.scale;
+                const float nm = max(mx, sc);
+                const float corr = precise::exp(mx - nm);
+                const float pe = precise::exp(sc - nm);
+                l = fma(l, corr, pe);
+                a0 = fma(float4(pe), vr.ld4(c, o0), a0 * corr);
+                a1 = fma(float4(pe), vr.ld4(c, o1), a1 * corr);
+                mx = nm;
+            }
         }
         if (lane == 0) {
             sm_mx[sgid] = mx;
@@ -1805,23 +1985,28 @@ inline void qsa_attn_compact(KV kr, KV vr, device const float* q, device const u
         qv[m] = (m < per && i < p.hd) ? qr[i] : 0.0f;
         acc[m] = 0.0f;
     }
-    for (uint c = uint(sgid); c <= pos; c += QSA_NSG) {
-        if (c < tail0 && mrow[c / p.ratio] == 0u) continue;
-        float d = 0.0f;
-        for (uint m = 0; m < ATT_PER; ++m) {
-            const uint i = lane + SIMD_W * m;
-            if (m < per && i < p.hd) d = fma(qv[m], kr.ld1(c, i), d);
+    for (uint r = 0; r <= selected; ++r) {
+        const uint start = !Sparse ? 0u : (r < selected ? mrow[r] * p.ratio : tail0);
+        const uint end = r < selected ? start + p.ratio : pos + 1;
+        const uint first = start + ((uint(sgid) - start) & (QSA_NSG - 1));
+        for (uint c = first; c < end; c += QSA_NSG) {
+            if (!Sparse && c < tail0 && mrow[c / p.ratio] == 0u) continue;
+            float d = 0.0f;
+            for (uint m = 0; m < ATT_PER; ++m) {
+                const uint i = lane + SIMD_W * m;
+                if (m < per && i < p.hd) d = fma(qv[m], kr.ld1(c, i), d);
+            }
+            const float sc = simd_sum(d) * p.scale;
+            const float nm = max(mx, sc);
+            const float corr = precise::exp(mx - nm);
+            const float pe = precise::exp(sc - nm);
+            l = fma(l, corr, pe);
+            for (uint m = 0; m < ATT_PER; ++m) {
+                const uint i = lane + SIMD_W * m;
+                if (m < per && i < p.hd) acc[m] = fma(pe, vr.ld1(c, i), acc[m] * corr);
+            }
+            mx = nm;
         }
-        const float sc = simd_sum(d) * p.scale;
-        const float nm = max(mx, sc);
-        const float corr = precise::exp(mx - nm);
-        const float pe = precise::exp(sc - nm);
-        l = fma(l, corr, pe);
-        for (uint m = 0; m < ATT_PER; ++m) {
-            const uint i = lane + SIMD_W * m;
-            if (m < per && i < p.hd) acc[m] = fma(pe, vr.ld1(c, i), acc[m] * corr);
-        }
-        mx = nm;
     }
     if (lane == 0) {
         sm_mx[sgid] = mx;
@@ -1865,7 +2050,53 @@ kernel void kernel_qsa_attn_f16(device const float* q [[buffer(0)]],
     const ulong stride = ulong(p.n_kv) * p.hd;
     const QsaKvF16 kr{kc + ulong(kvh) * p.hd, stride};
     const QsaKvF16 vr{vc + ulong(kvh) * p.hd, stride};
-    qsa_attn_compact(kr, vr, q, mask, gsrc, out, p, h, t, tid, sgid, lane, sm_mx, sm_l, sm_acc4);
+    qsa_attn_compact<false>(kr, vr, q, mask, gsrc, out, p, h, t, tid, sgid, lane, sm_mx, sm_l, sm_acc4, nullptr);
+}
+
+kernel void kernel_qsa_attn_f16_sparse(device const float* q [[buffer(0)]],
+                                device const half* kc [[buffer(1)]],
+                                device const half* vc [[buffer(2)]],
+                                device const uint* mask [[buffer(3)]],
+                                device const float* gsrc [[buffer(4)]],
+                                device float* out [[buffer(5)]],
+                                device const uint* counts [[buffer(6)]],
+                                constant AttnParams& p [[buffer(7)]],
+                                uint2 tg [[threadgroup_position_in_grid]],
+                                ushort tid [[thread_index_in_threadgroup]],
+                                ushort sgid [[simdgroup_index_in_threadgroup]],
+                                ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float sm_mx[QSA_NSG], sm_l[QSA_NSG];
+    threadgroup float4 sm_acc4[QSA_NSG * QSA_TILE / 4];
+    const uint h = tg.x, t = tg.y;
+    if (h >= p.n_head || t >= p.n_tok) return;  // uniform per threadgroup
+    const uint kvh = h / (p.n_head / p.n_kv);
+    const ulong stride = ulong(p.n_kv) * p.hd;
+    const QsaKvF16 kr{kc + ulong(kvh) * p.hd, stride};
+    const QsaKvF16 vr{vc + ulong(kvh) * p.hd, stride};
+    qsa_attn_compact<true>(kr, vr, q, mask, gsrc, out, p, h, t, tid, sgid, lane, sm_mx, sm_l, sm_acc4, counts);
+}
+
+kernel void kernel_qsa_attn_sparse(device const float* q [[buffer(0)]],
+                                device const float* kc [[buffer(1)]],
+                                device const float* vc [[buffer(2)]],
+                                device const uint* mask [[buffer(3)]],
+                                device const float* gsrc [[buffer(4)]],
+                                device float* out [[buffer(5)]],
+                                device const uint* counts [[buffer(6)]],
+                                constant AttnParams& p [[buffer(7)]],
+                                uint2 tg [[threadgroup_position_in_grid]],
+                                ushort tid [[thread_index_in_threadgroup]],
+                                ushort sgid [[simdgroup_index_in_threadgroup]],
+                                ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float sm_mx[QSA_NSG], sm_l[QSA_NSG];
+    threadgroup float4 sm_acc4[QSA_NSG * QSA_TILE / 4];
+    const uint h = tg.x, t = tg.y;
+    if (h >= p.n_head || t >= p.n_tok) return;  // uniform per threadgroup
+    const uint kvh = h / (p.n_head / p.n_kv);
+    const ulong stride = ulong(p.n_kv) * p.hd;
+    const QsaKvF32 kr{kc + ulong(kvh) * p.hd, stride};
+    const QsaKvF32 vr{vc + ulong(kvh) * p.hd, stride};
+    qsa_attn_compact<true>(kr, vr, q, mask, gsrc, out, p, h, t, tid, sgid, lane, sm_mx, sm_l, sm_acc4, counts);
 }
 
 // QSA attention over a packed NVFP4 KV cache [max_ctx, n_kv, head_bytes].
@@ -1891,7 +2122,33 @@ kernel void kernel_qsa_attn_nvfp4(device const float* q [[buffer(0)]],
     const ulong stride = ulong(p.n_kv) * head_bytes;
     const QsaKvNvfp4 kr{kc + ulong(kvh) * head_bytes, stride, nib};
     const QsaKvNvfp4 vr{vc + ulong(kvh) * head_bytes, stride, nib};
-    qsa_attn_compact(kr, vr, q, mask, gsrc, out, p, h, t, tid, sgid, lane, sm_mx, sm_l, sm_acc4);
+    qsa_attn_compact<false>(kr, vr, q, mask, gsrc, out, p, h, t, tid, sgid, lane, sm_mx, sm_l, sm_acc4, nullptr);
+}
+
+kernel void kernel_qsa_attn_nvfp4_sparse(device const float* q [[buffer(0)]],
+                                  device const uchar* kc [[buffer(1)]],
+                                  device const uchar* vc [[buffer(2)]],
+                                  device const uint* mask [[buffer(3)]],
+                                  device const float* gsrc [[buffer(4)]],
+                                  device float* out [[buffer(5)]],
+                                  device const uint* counts [[buffer(6)]],
+                                constant AttnParams& p [[buffer(7)]],
+                                  uint2 tg [[threadgroup_position_in_grid]],
+                                  ushort tid [[thread_index_in_threadgroup]],
+                                  ushort sgid [[simdgroup_index_in_threadgroup]],
+                                  ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float sm_mx[QSA_NSG], sm_l[QSA_NSG];
+    threadgroup float4 sm_acc4[QSA_NSG * QSA_TILE / 4];
+    const uint h = tg.x, t = tg.y;
+    if (h >= p.n_head || t >= p.n_tok) return;  // uniform per threadgroup
+    const uint kvh = h / (p.n_head / p.n_kv);
+    const uint n_grp = p.hd / 16u;
+    const uint nib = n_grp * 8u;
+    const uint head_bytes = nib + ((n_grp * 2u + 3u) / 4u) * 4u;
+    const ulong stride = ulong(p.n_kv) * head_bytes;
+    const QsaKvNvfp4 kr{kc + ulong(kvh) * head_bytes, stride, nib};
+    const QsaKvNvfp4 vr{vc + ulong(kvh) * head_bytes, stride, nib};
+    qsa_attn_compact<true>(kr, vr, q, mask, gsrc, out, p, h, t, tid, sgid, lane, sm_mx, sm_l, sm_acc4, counts);
 }
 )MSL";
 
@@ -2218,56 +2475,20 @@ kernel void kernel_gdn_recurrence_snap(device const float* qkv [[buffer(0)]],
                                        uint tgid [[threadgroup_position_in_grid]],
                                        ushort sgid [[simdgroup_index_in_threadgroup]],
                                        ushort lane [[thread_index_in_simdgroup]]) {
-    const uint row = tgid * GDN_ROWS + sgid;
-    if (row >= p.n_v_heads * p.dv) return;  // uniform per SIMD-group
-    const uint h = row / p.dv, j = row % p.dv;
-    const uint hq = h % p.n_k_heads, hk = h % p.n_k_heads;
-    const uint per = (p.dk + SIMD_W - 1) / SIMD_W;
-    device float* M = state + ulong(row) * p.dk;
-    float mr[GDN_PER];
-    for (uint m = 0; m < GDN_PER; ++m) {
-        const uint i = lane + SIMD_W * m;
-        mr[m] = (m < per && i < p.dk) ? M[i] : 0.0f;
-    }
-    const uint HV = p.n_v_heads * p.dv;
-    for (uint t = 0; t < p.n_tok; ++t) {
-        device const float* base = qkv + ulong(t) * p.qkv_stride;
-        device const float* qp = base + p.q_off + ulong(hq) * p.dk;
-        device const float* kp = base + p.k_off + ulong(hk) * p.dk;
-        const float vv = base[p.v_off + ulong(h) * p.dv + j];
-        const float decay = precise::exp(g[ulong(t) * p.n_v_heads + h]);
-        const float b = beta[ulong(t) * p.n_v_heads + h];
-        float kr[GDN_PER], qr[GDN_PER];
-        float dkp = 0.0f;
-        for (uint m = 0; m < GDN_PER; ++m) {
-            const uint i = lane + SIMD_W * m;
-            const bool ok = m < per && i < p.dk;
-            kr[m] = ok ? kp[i] : 0.0f;
-            qr[m] = ok ? qp[i] : 0.0f;
-            mr[m] = mr[m] * decay;
-            dkp += mr[m] * kr[m];
-        }
-        const float dot_k = simd_sum(dkp);
-        const float delta = (vv - dot_k) * b;
-        float dqp = 0.0f;
-        for (uint m = 0; m < GDN_PER; ++m) {
-            mr[m] = mr[m] + delta * kr[m];
-            dqp += mr[m] * qr[m];
-        }
-        const float dot_q = simd_sum(dqp);
-        if (lane == 0) out[ulong(t) * HV + ulong(h) * p.dv + j] = dot_q * p.scale;
-        if (t + 1 < p.n_tok) {
-            device float* S = snap_ssm + (ulong(t) * HV + row) * p.dk;
-            for (uint m = 0; m < GDN_PER; ++m) {
-                const uint i = lane + SIMD_W * m;
-                if (m < per && i < p.dk) S[i] = mr[m];
-            }
-        }
-    }
-    for (uint m = 0; m < GDN_PER; ++m) {
-        const uint i = lane + SIMD_W * m;
-        if (m < per && i < p.dk) M[i] = mr[m];
-    }
+    gdn_step_rows<GDN_PER, true>(qkv, beta, g, state, out, snap_ssm, p, tgid, sgid, lane);
+}
+
+kernel void kernel_gdn_recurrence_snap_dk128(device const float* qkv [[buffer(0)]],
+                                       device const float* beta [[buffer(1)]],
+                                       device const float* g [[buffer(2)]],
+                                       device float* state [[buffer(3)]],
+                                       device float* out [[buffer(4)]],
+                                       device float* snap_ssm [[buffer(5)]],
+                                       constant GdnParams& p [[buffer(6)]],
+                                       uint tgid [[threadgroup_position_in_grid]],
+                                       ushort sgid [[simdgroup_index_in_threadgroup]],
+                                       ushort lane [[thread_index_in_simdgroup]]) {
+    gdn_step_rows<4, true>(qkv, beta, g, state, out, snap_ssm, p, tgid, sgid, lane);
 }
 
 // Intermediate Gated DeltaNet conv histories: for every step t < n_tok - 1
@@ -2435,6 +2656,15 @@ const std::vector<std::string>& metal_forward_kernel_names() {
         }
         return v;
     }();
+    return names;
+}
+
+const std::vector<std::string>& metal_s12b_kernel_names() {
+    static const std::vector<std::string> names = {
+        "kernel_hc_post_proj", "kernel_rms_norm_sigmoid_mul", "kernel_gdn_recurrence_dk128",
+        "kernel_gdn_recurrence_snap_dk128", "kernel_index_select_compact", "kernel_qsa_attn_sparse",
+        "kernel_qsa_attn_f16_sparse", "kernel_qsa_attn_nvfp4_sparse", "kernel_kv_pack_pair_f16",
+        "kernel_kv_pack_pair_nvfp4"};
     return names;
 }
 

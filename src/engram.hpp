@@ -17,6 +17,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <string>
 #include <vector>
@@ -77,7 +78,7 @@ inline constexpr uint64_t kEngramMaxCacheBytes = 4096ull << 20;
 
 class EngramTable {
 public:
-    EngramTable() = default;
+    EngramTable();
     ~EngramTable();
     EngramTable(const EngramTable&) = delete;
     EngramTable& operator=(const EngramTable&) = delete;
@@ -107,8 +108,15 @@ public:
     // partitioned evenly over up to min(8, hardware_concurrency) worker
     // threads (each with its own row buffer, writing a disjoint dst slice);
     // the first error is captured atomically and returned after every worker
-    // has joined. The output is bit-identical to the single-threaded path.
+    // has finished. The output is bit-identical to the single-threaded path.
     bool gather_rows(std::span<const uint32_t> rows, float* dst, std::string* err);
+
+    // Single producer, one outstanding job. Keep rows and dst alive until
+    // wait_gather or close (which drains the job before closing the file).
+    struct GatherTicket { uint64_t id = 0; };
+    bool submit_gather(std::span<const uint32_t> rows, float* dst, GatherTicket* ticket, std::string* err);
+    bool wait_gather(GatherTicket ticket, std::string* err);
+    bool check_extent(std::string* err) const;
 
     GGMLType type() const { return type_; }
     uint64_t n_rows() const { return n_rows_; }
@@ -136,6 +144,9 @@ private:
     void cache_insert(uint32_t row, const uint8_t* raw);
     void cache_free();
 
+    struct Pool;
+    std::unique_ptr<Pool> pool_;
+    uint64_t sequence_ = 0;
     EngramIo io_{};
     int fd_ = -1;
     std::string path_;
