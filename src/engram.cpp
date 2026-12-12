@@ -177,14 +177,25 @@ struct EngramTable::Pool {
             lock.unlock();
             uint64_t count = 0;
             std::string error;
-            for (size_t k = begin; k < end && !failed.load(std::memory_order_relaxed); ++k) {
-                const size_t i = table.cache_sets_ ? jobs[k] : k;
-                if (!table.read_row(rows[i], raw.data(), dst + i * table.row_elems_, &error)) {
-                    if (!failed.exchange(true)) first_err = error;
-                    break;
+            try {
+                for (size_t k = begin; k < end && !failed.load(std::memory_order_relaxed); ++k) {
+                    const size_t i = table.cache_sets_ ? jobs[k] : k;
+                    if (!table.read_row(rows[i], raw.data(), dst + i * table.row_elems_, &error)) {
+                        if (!failed.exchange(true)) first_err = std::move(error);
+                        break;
+                    }
+                    if (!staging.empty()) std::memcpy(staging.data() + k * raw.size(), raw.data(), raw.size());
+                    ++count;
                 }
-                if (!staging.empty()) std::memcpy(staging.data() + k * raw.size(), raw.data(), raw.size());
-                ++count;
+            } catch (const std::exception& ex) {
+                if (!failed.exchange(true)) {
+                    try {
+                        first_err = ex.what();
+                    } catch (...) {
+                    }
+                }
+            } catch (...) {
+                failed.exchange(true);
             }
             lock.lock();
             completed += count;
@@ -537,7 +548,7 @@ bool EngramTable::wait_gather(GatherTicket ticket, std::string* err) {
     rows_read_ += p.completed;
     bytes_read_ += p.completed * row_bytes_;
     if (p.failed) {
-        set_err(err, p.first_err);
+        set_err(err, p.first_err.empty() ? std::string("EngramTable::gather_rows: worker failed") : p.first_err);
     } else if (cache_sets_) {
         for (const auto& [i, src] : p.dups)
             std::memcpy(p.dst + i * row_elems_, p.dst + src * row_elems_, row_elems_ * sizeof(float));

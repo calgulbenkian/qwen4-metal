@@ -1273,6 +1273,7 @@ inline void gdn_step_rows(device const float* qkv, device const float* beta, dev
                           constant GdnParams& p, uint tgid, ushort sgid, ushort lane) {
     const uint row = tgid * GDN_ROWS + sgid;
     if (row >= p.n_v_heads * p.dv) return;  // uniform per SIMD-group
+    if (Width == 4 && p.dk != 128u) return;
     const uint h = row / p.dv, j = row % p.dv;
     const uint hq = h % p.n_k_heads, hk = h % p.n_k_heads;
     const uint dk = Width == 4 ? 128u : p.dk;

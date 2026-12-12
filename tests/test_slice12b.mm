@@ -424,9 +424,15 @@ void admission() {
         o.max_gpu_bytes = 0;
         CHECK_MSG(e.load(g_mtp_path, o, &err), err);
         CHECK(est.peak_gpu_bytes > est.resident_gpu_bytes && est.peak_gpu_bytes == e.working_set().peak_gpu_bytes);
-        CHECK_MSG(e.allocated_bytes() == est.resident_gpu_bytes,
+        CHECK_MSG(e.allocated_bytes() <= est.resident_gpu_bytes &&
+                      est.resident_gpu_bytes - e.allocated_bytes() <= (2ull << 20),
                   std::to_string(e.allocated_bytes()) + " vs " + std::to_string(est.resident_gpu_bytes));
-        CHECK(est.spec_cache_bytes == e.spec_cache_bytes() && est.mtp_bytes == e.mtp_bytes());
+        CHECK_MSG(e.spec_cache_bytes() <= est.spec_cache_bytes &&
+                      est.spec_cache_bytes - e.spec_cache_bytes() <= (512ull << 10) &&
+                      e.mtp_bytes() <= est.mtp_bytes &&
+                      est.mtp_bytes - e.mtp_bytes() <= (512ull << 10),
+                  "spec " + std::to_string(e.spec_cache_bytes()) + "/" + std::to_string(est.spec_cache_bytes) +
+                      " mtp " + std::to_string(e.mtp_bytes()) + "/" + std::to_string(est.mtp_bytes));
         e.unload();
         CHECK(!e.spec_cache_bytes() && !e.working_set().resident_gpu_bytes);
         Qwen4Engine low;

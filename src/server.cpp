@@ -1947,12 +1947,19 @@ struct Server::Impl {
                     pf.splits.emplace_back(sys, [this, &ids, sys] {
                         if (!snapshot_fits("prefix snapshot", opt.prefix_snap_max_host_bytes, prefix_stats)) return;
                         prefix_snap.clear();  // single slot: drop the old one before copying the new one
+                        EngineSnapshot next_snap;
                         std::string serr;
-                        if (!eng.save_snapshot(&prefix_snap.snap, &serr)) {
-                            prefix_snap.clear();
+                        if (!eng.save_snapshot(&next_snap, &serr)) {
                             log("completions: prefix snapshot skipped (" + serr + ")");
                             return;
                         }
+                        if (opt.prefix_snap_max_host_bytes > 0 &&
+                            next_snap.host_bytes() > opt.prefix_snap_max_host_bytes) {
+                            ++prefix_stats.skips_cap;
+                            log("completions: prefix snapshot skipped (exceeds host byte cap)");
+                            return;
+                        }
+                        prefix_snap.snap = std::move(next_snap);
                         prefix_snap.tokens.assign(ids.begin(), ids.begin() + static_cast<std::ptrdiff_t>(sys));
                         char buf[160];
                         std::snprintf(buf, sizeof(buf), "completions: prefix snapshot %zu tok (%.1f MB host RAM)", sys,

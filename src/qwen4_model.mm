@@ -662,11 +662,12 @@ struct Qwen4Engine::Impl {
     }
 
     bool estimate(std::string* err) {
-        // Apple shared buffers larger than a page are charged in whole VM
-        // pages. Actual Metal allocatedSize remains authoritative at allocation.
+        // Round every non-zero Metal buffer conservatively to a whole VM page
+        // so preflight never under-counts paravirtualized GPUs that page-align
+        // small buffers; actual Metal allocatedSize remains authoritative.
         using Size = __uint128_t;
         const Size page = getpagesize();
-        auto charge = [page](Size n) { return n <= page ? n : (n + page - 1) / page * page; };
+        auto charge = [page](Size n) { return n == 0 ? Size(0) : (n + page - 1) / page * page; };
         Size base = 0, state = 0, next = 0, spec = 0, scores = 0;
         for (size_t i = 0; i < weights.size(); ++i)
             (i < base_weights ? base : next) += charge(weights[i].bytes);
