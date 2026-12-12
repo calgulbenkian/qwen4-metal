@@ -295,6 +295,38 @@ struct AppTests {
         } catch FailureBanner.stale { check(true, "stale_revision") }
         let edit = Packet(id: packet.id, bytes: packet.bytes + Data([32]), fields: packet.fields, unresolved: false)
         check(!ExportValidator.validateExport([edit], job: job).clean && job.approved.isEmpty, "invalidate on byte edit")
+        // Same-packet non-adjacent split credential must be blocked.
+        let splitSame = try await job.compilePacket(.architectureDecision, fields: PacketFields(
+            question: "ghp", minimalContext: "decoy text", publicInterfaces: "_AbCdEf1234567890"
+        ))
+        check(!ExportValidator.validateExport([splitSame], job: job).clean, "same-packet non-adjacent split blocked")
+        // Semantic finding overlapping a deterministic marker trims around the marker and still redacts adjacent leak.
+        let filteredOverlap = job.scanner.filter(file.path + " secret-project-alpha", map: job.map)
+        let tightened = job.applySemanticFindings([
+            SemanticFinding(startUTF8: 0, endUTF8: filteredOverlap.text.utf8.count, category: "ENTITY", reason: "project")
+        ], to: filteredOverlap)
+        check(tightened.text.contains(alias) && !tightened.text.contains("secret-project-alpha"),
+              "semantic overlap keeps marker and redacts adjacent leak")
+        // Built-in Verification commands reject symlinks and never echo source lines on SyntaxError.
+        let badPy = root.appendingPathComponent("bad.py")
+        try Data("PRIVATE_CANARY_999 = (\n".utf8).write(to: badPy)
+        func runVerifyCmd(_ key: String, arg: String) throws -> (Int32, String) {
+            let argv = Verification.commands[key]! + [arg]
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: argv[0])
+            p.arguments = Array(argv.dropFirst())
+            let pipe = Pipe()
+            p.standardOutput = pipe
+            p.standardError = pipe
+            try p.run()
+            p.waitUntilExit()
+            let out = String(decoding: (try? pipe.fileHandleForReading.readToEnd()) ?? Data(), as: UTF8.self)
+            return (p.terminationStatus, out)
+        }
+        let (symRc, _) = try runVerifyCmd("text", arg: link.path)
+        check(symRc != 0, "verification helper rejects symlink")
+        let (synRc, synOut) = try runVerifyCmd("python_syntax", arg: badPy.path)
+        check(synRc != 0 && !synOut.contains("PRIVATE_CANARY_999"), "python_syntax suppresses private source line")
         reject("expired packet") { _ = try parse(validData) }
         job.end()
         check(job.map.entries.isEmpty && !job.active, "drop map")

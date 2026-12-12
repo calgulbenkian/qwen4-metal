@@ -134,15 +134,29 @@ final class Workbench {
     }
 
     func preview() {
-        clearPrivateState()
+        packet = nil
+        clean = false
+        copied = false
         failure = nil
         processing = true
         Task {
             defer { processing = false }
             do {
                 let scanner = DeterministicScanner(people: Self.lines(people), entities: Self.lines(entities), hosts: Self.lines(hosts))
-                let boundary = try DecompileJob(brief: brief, scanner: scanner)
-                job = boundary
+                let boundary: DecompileJob
+                let canon = try canonicalWorkspace(brief.workspacePath)
+                if let existing = job, existing.active,
+                   existing.workspace == canon,
+                   existing.scanner.people == scanner.people,
+                   existing.scanner.entities == scanner.entities,
+                   existing.scanner.hosts == scanner.hosts {
+                    boundary = existing
+                } else {
+                    job?.end()
+                    let fresh = try DecompileJob(brief: brief, scanner: scanner)
+                    job = fresh
+                    boundary = fresh
+                }
                 let review: (String) async throws -> [SemanticFinding] = { [engine] text in
                     let prompt = """
                     Report additional private UTF-8 spans. Return only a JSON array of objects with

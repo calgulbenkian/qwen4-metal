@@ -59,13 +59,36 @@ struct CompiledLocalPlan {
     }
 }
 
-// Fixed, read-only checks. Neither executes project code. The broker supplies
-// the reviewed file list separately from the model's tool arguments.
+// Fixed, read-only checks. Neither executes project code, follows symlinks,
+// reads beyond 4 MiB, or echoes private source lines on syntax error.
 enum Verification {
+    private static let safeRead = """
+    import os, stat, sys
+    LIMIT = 4 * 1024 * 1024
+    def safe_read(p):
+        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > LIMIT:
+                raise ValueError('unsupported file')
+            data = os.read(fd, LIMIT + 1)
+            if len(data) > LIMIT:
+                raise ValueError('file too large')
+            return data
+        finally:
+            os.close(fd)
+    """
     static let commands = [
         "text": ["/usr/bin/python3", "-I", "-B", "-S", "-c",
-                 "import sys; [open(p, encoding='utf8').read() for p in sys.argv[1:]]"],
+                 safeRead + "\nfor p in sys.argv[1:]: safe_read(p).decode('utf8')"],
         "python_syntax": ["/usr/bin/python3", "-I", "-B", "-S", "-c",
-                          "import sys; [compile(open(p, 'rb').read(), p, 'exec') for p in sys.argv[1:]]"]
+                          safeRead + """
+                          for p in sys.argv[1:]:
+                              try:
+                                  compile(safe_read(p), '<checked>', 'exec')
+                              except SyntaxError as exc:
+                                  sys.stderr.write(f'SyntaxError at line {exc.lineno}\\n')
+                                  sys.exit(1)
+                          """]
     ]
 }

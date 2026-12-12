@@ -89,7 +89,6 @@ final class DecompileJob {
     private(set) var approved = [String: Packet]()
     private(set) var approvalOrder = [String]()
     private(set) var packets = [String: Packet]()
-    private(set) var excerpts = [String: PacketFields]()
 
     init(brief: BriefDocument, scanner: DeterministicScanner = .init()) throws {
         jobID = try randomHex(16)
@@ -109,7 +108,6 @@ final class DecompileJob {
         approved.removeAll()
         approvalOrder.removeAll()
         packets.removeAll()
-        excerpts.removeAll()
         map.clear()
     }
 
@@ -119,27 +117,64 @@ final class DecompileJob {
         approved[id] = nil
         approvalOrder.removeAll { $0 == id }
         packets[id] = nil
-        excerpts[id] = nil
     }
 
     func applySemanticFindings(_ findings: [SemanticFinding], to filtered: FilteredText) -> FilteredText {
         let bytes = Array(filtered.text.utf8)
+        let openMarker = Array("⟦".utf8)
+        let closeMarker = Array("⟧".utf8)
+        var protected = [Range<Int>]()
+        var pos = 0
+        while pos + openMarker.count <= bytes.count {
+            if Array(bytes[pos..<(pos + openMarker.count)]) == openMarker {
+                var end = pos + openMarker.count
+                while end + closeMarker.count <= bytes.count {
+                    if Array(bytes[end..<(end + closeMarker.count)]) == closeMarker {
+                        protected.append(pos..<(end + closeMarker.count))
+                        pos = end + closeMarker.count
+                        break
+                    }
+                    end += 1
+                }
+                if end + closeMarker.count > bytes.count {
+                    protected.append(pos..<bytes.count)
+                    break
+                }
+            } else {
+                pos += 1
+            }
+        }
         var spans = [Finding]()
         var unresolved = filtered.unresolved
         for finding in findings {
             let category = finding.category.uppercased()
             guard let kind = AliasKind(rawValue: category == "SECRET" ? AliasKind.secret.rawValue : category) else { continue }
             let a = finding.startUTF8, b = finding.endUTF8
-            guard a >= 0, b <= bytes.count, a < b, let slice = String(bytes: bytes[a..<b], encoding: .utf8) else {
+            guard a >= 0, b <= bytes.count, a < b, String(bytes: bytes[a..<b], encoding: .utf8) != nil else {
                 unresolved = true
                 continue
             }
-            // Never overwrite, split, or reinterpret a deterministic marker.
-            let prefix = String(decoding: bytes[..<a], as: UTF8.self)
-            if slice.contains("⟦") || slice.contains("⟧") || prefix.last(where: { $0 == "⟦" || $0 == "⟧" }) == "⟦" {
-                continue
+            // Subtract deterministic marker ranges so semantic review strictly
+            // tightens adjacent leaks without ever modifying existing markers.
+            var pieces = [a..<b]
+            for marker in protected {
+                var next = [Range<Int>]()
+                for piece in pieces {
+                    if piece.upperBound <= marker.lowerBound || piece.lowerBound >= marker.upperBound {
+                        next.append(piece)
+                    } else {
+                        if piece.lowerBound < marker.lowerBound { next.append(piece.lowerBound..<marker.lowerBound) }
+                        if piece.upperBound > marker.upperBound { next.append(marker.upperBound..<piece.upperBound) }
+                    }
+                }
+                pieces = next
             }
-            spans.append(Finding(range: a..<b, kind: kind))
+            for piece in pieces where !piece.isEmpty {
+                if let sub = String(bytes: bytes[piece], encoding: .utf8),
+                   !sub.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    spans.append(Finding(range: piece, kind: kind))
+                }
+            }
         }
         return FilteredText(text: scanner.render(filtered.text, spans: spans, map: map), unresolved: unresolved)
     }
@@ -187,7 +222,6 @@ final class DecompileJob {
         let bytes = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys, .prettyPrinted, .withoutEscapingSlashes])
         let packet = Packet(id: id, bytes: bytes, fields: values, unresolved: filtered.contains(where: \.unresolved), semanticReviewed: reviewed)
         packets[id] = packet
-        excerpts[id] = fields
         return packet
     }
 
@@ -240,15 +274,13 @@ struct ExportValidator {
             guard fields.allSatisfy(clean), clean(fields.joined()) else { return blocked }
             joins.append(fields)
         }
-        // Check contiguous user data independently of JSON framing and field order.
-        guard clean(joins.flatMap { $0 }.joined()) else { return blocked }
-        for i in joins.indices {
-            for j in joins.indices where i != j {
-                for a in joins[i] where !a.isEmpty {
-                    for b in joins[j] where !b.isEmpty {
-                        guard clean(a + b) else { return blocked }
-                    }
-                }
+        // Check contiguous user data independently of JSON framing and field order,
+        // covering both non-adjacent fields inside one packet and cross-packet pairs.
+        let allFields = joins.flatMap { $0 }.filter { !$0.isEmpty }
+        guard clean(allFields.joined()) else { return blocked }
+        for i in allFields.indices {
+            for j in allFields.indices where i != j {
+                guard clean(allFields[i] + allFields[j]) else { return blocked }
             }
         }
         return Self(clean: true)

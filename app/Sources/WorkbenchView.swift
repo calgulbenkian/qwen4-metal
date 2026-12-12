@@ -15,8 +15,9 @@ struct WorkbenchView: View {
                         if let failure = model.failure {
                             Label(failure == .stale ? "Workspace revision changed. Rebuild the brief before running." : failure.rawValue,
                                   systemImage: "exclamationmark.triangle.fill")
+                                .foregroundStyle(model.theme.warningInk)
                                 .padding(12).frame(maxWidth: .infinity, alignment: .leading)
-                                .background(.orange.opacity(0.14), in: RoundedRectangle(cornerRadius: 6))
+                                .background(model.theme.warningFill, in: RoundedRectangle(cornerRadius: 6))
                         }
                         if model.processing { ProgressView("Processing locally…") }
                         if model.stage != .draft {

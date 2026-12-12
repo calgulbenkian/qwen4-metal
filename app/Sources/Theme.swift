@@ -16,6 +16,18 @@ extension AppAppearanceTheme {
         case .tottoriSlate: return Color(red: 0.12, green: 0.29, blue: 0.44)
         }
     }
+    var warningInk: Color {
+        switch self {
+        case .snowCountry, .tottoriSlate: return Color(red: 0.56, green: 0.18, blue: 0.03)
+        case .cedarDark: return Color(red: 0.98, green: 0.78, blue: 0.48)
+        }
+    }
+    var warningFill: Color {
+        switch self {
+        case .snowCountry, .tottoriSlate: return Color(red: 0.96, green: 0.90, blue: 0.84)
+        case .cedarDark: return Color(red: 0.24, green: 0.16, blue: 0.10)
+        }
+    }
 }
 
 extension Font {

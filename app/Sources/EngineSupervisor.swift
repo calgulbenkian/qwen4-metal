@@ -101,10 +101,25 @@ private final class Child {
     func readiness() throws -> Ready {
         let file = auxiliary.fileHandleForReading
         defer { try? file.close() }
-        var descriptor = pollfd(fd: file.fileDescriptor, events: Int16(POLLIN), revents: 0)
-        guard poll(&descriptor, 1, 15000) > 0, let line = try file.read(upToCount: 4096),
-              line.last == 10, line.filter({ $0 == 10 }).count == 1 else { throw FailureBanner.unavailable }
-        return try JSONDecoder.wire.decode(Ready.self, from: line)
+        let limit = 4096
+        let deadline = Date().addingTimeInterval(15.0)
+        var buffer = Data()
+        while buffer.count <= limit {
+            let remainingMs = Int32(max(0, deadline.timeIntervalSinceNow * 1000.0))
+            if remainingMs == 0 { break }
+            var descriptor = pollfd(fd: file.fileDescriptor, events: Int16(POLLIN), revents: 0)
+            let rc = poll(&descriptor, 1, remainingMs)
+            if rc < 0 && errno == EINTR { continue }
+            guard rc > 0 else { break }
+            let want = limit + 1 - buffer.count
+            guard let chunk = try file.read(upToCount: want) else { break }
+            if chunk.isEmpty { break }
+            buffer.append(chunk)
+            if buffer.contains(10) { break }
+        }
+        guard !buffer.isEmpty, buffer.count <= limit, buffer.last == 10,
+              buffer.filter({ $0 == 10 }).count == 1 else { throw FailureBanner.unavailable }
+        return try JSONDecoder.wire.decode(Ready.self, from: buffer)
     }
 
     var running: Bool {
@@ -254,14 +269,19 @@ actor EngineSupervisor {
         try Child.send(data + Data([10]), to: child.auxiliary.fileHandleForWriting)
     }
 
+    private func stopActiveGeneration(expectedSession: URLSession?) async {
+        guard expectedSession === session else { return }
+        if let h = try? await health(), expectedSession === session, h.busy, h.generationId > 0 {
+            _ = try? await request(.stop, ["generation_id": h.generationId])
+        }
+    }
+
     func stop() async {
         let current = session
         if let child = agent {
             try? Child.send(Data("{\"cmd\":\"cancel\"}\n".utf8), to: child.auxiliary.fileHandleForWriting)
         }
-        if let h = try? await health(), current === session, h.generationId > 0 {
-            _ = try? await request(.stop, ["generation_id": h.generationId])
-        }
+        await stopActiveGeneration(expectedSession: current)
     }
 
     func run(script: String, goal: String, plan: CompiledLocalPlan, budget: Budget, requireApproval: Bool = true,
@@ -281,11 +301,8 @@ actor EngineSupervisor {
                                        "commands": budget.maxCommands, "seconds": budget.timeoutSeconds]
         let data = try JSONSerialization.data(withJSONObject: envelope, options: .sortedKeys)
         let child = try Child(path: "/usr/bin/python3", args: args, token: token, agent: true)
+        let currentSession = session
         agent = child
-        defer {
-            child.terminate()
-            if child === agent { agent = nil }
-        }
         let input = child.input.fileHandleForWriting
         DispatchQueue.global().async {
             try? Child.send(data, to: input)
@@ -294,16 +311,30 @@ actor EngineSupervisor {
         let output = child.output.fileHandleForReading
         var runID: String?
         var seq = 0
+        var finalStatus = "interrupted"
         do {
             for try await line in output.bytes.lines {
                 let event = try AgentEvent.parse(Data(line.utf8))
-                guard event.seq == seq + 1, runID == nil || runID == event.runId else { return "interrupted" }
+                guard event.seq == seq + 1, runID == nil || runID == event.runId else {
+                    finalStatus = "interrupted"
+                    break
+                }
                 runID = event.runId
                 seq = event.seq
                 await receive(event)
-                if event.type == "run.finished" { return event.data.status ?? "interrupted" }
+                if event.type == "run.finished" {
+                    finalStatus = event.data.status ?? "interrupted"
+                    break
+                }
             }
-        } catch { return "interrupted" }
-        return "interrupted"
+        } catch {
+            finalStatus = "interrupted"
+        }
+        child.terminate()
+        if finalStatus != "verified" {
+            await stopActiveGeneration(expectedSession: currentSession)
+        }
+        if child === agent { agent = nil }
+        return finalStatus
     }
 }

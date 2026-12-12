@@ -35,11 +35,15 @@ struct BriefDocument {
     var exportPolicy = Set(PacketKind.allCases)
 
     var goal: String {
-        [objective, "Deliverables: " + deliverables.joined(separator: ", "),
-         "Forbidden: " + forbiddenActions.joined(separator: ", "),
-         "Facts: " + knownFacts.map(\.text).joined(separator: ", "),
-         "Assumptions: " + assumptions.map(\.text).joined(separator: ", "),
-         "Acceptance: " + acceptanceCriteria.joined(separator: ", ")].joined(separator: "\n")
+        let factTexts = knownFacts.map { $0.text }
+        let assumptionTexts = assumptions.map { $0.text }
+        var lines: [String] = [objective]
+        lines.append("Deliverables: " + deliverables.joined(separator: ", "))
+        lines.append("Forbidden: " + forbiddenActions.joined(separator: ", "))
+        lines.append("Facts: " + factTexts.joined(separator: ", "))
+        lines.append("Assumptions: " + assumptionTexts.joined(separator: ", "))
+        lines.append("Acceptance: " + acceptanceCriteria.joined(separator: ", "))
+        return lines.joined(separator: "\n")
     }
 }
 

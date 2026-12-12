@@ -1133,6 +1133,8 @@ def main(argv=None):
         exc.close()
         if args.workbench_brief:
             status = {409: "busy", 503: "memory"}.get(exc.code, "failed")
+        if not args.quiet:
+            print(f"Run failed ({type(exc).__name__})", file=sys.stderr)
     except StaleRevision:
         status = "stale_revision"
     except KeyboardInterrupt:
