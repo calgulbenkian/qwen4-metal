@@ -673,45 +673,52 @@ int run_ppl(const GenOptions& o) {
     double nll = 0.0, fwd_s = 0.0;
     uint64_t scored = 0, fed = 0;
     size_t next_target = 1;  // first target not scored yet
-    std::vector<float> logits;
     for (size_t start = 0;;) {
         const size_t end = std::min(start + L, N);
         if (end - start < 2) break;
         const size_t len = end - start;
         if (!eng.reset_state(&err)) return ppl_fail(err);
         const auto tf = std::chrono::steady_clock::now();
-        // Row j of the logits predicts ids[start + j + 1].
-        if (!eng.forward(std::span<const int32_t>(ids.data() + start, len - 1), &logits, &err, /*all_logits=*/true)) {
-            return ppl_fail(err);
-        }
-        fwd_s += secs_since(tf);
-        fed += len - 1;
-        if (logits.size() != (len - 1) * V) return ppl_fail("unexpected logits size");
-        for (size_t j = 0; j + 1 < len; ++j) {
-            const size_t target = start + j + 1;
-            if (target < next_target) continue;  // already scored with more context
-            const float* row = logits.data() + j * V;
-            double mx = -INFINITY;
-            for (size_t v = 0; v < V; ++v) {
-                if (!std::isfinite(row[v])) {
-                    return ppl_fail("non-finite logit at corpus position " + std::to_string(target - 1));
+        size_t offset = 0;
+        double score_s = 0;
+        auto score = [&](const float* logits, uint32_t count, std::string* error) {
+            const auto ts = std::chrono::steady_clock::now();
+            auto reject = [&](const std::string& reason) {
+                *error = reason;
+                return false;
+            };
+            for (size_t j = 0; j < count; ++j) {
+                const size_t target = start + offset + j + 1;
+                if (target < next_target) continue;  // already scored with more context
+                const float* row = logits + j * V;
+                double mx = -INFINITY;
+                for (size_t v = 0; v < V; ++v) {
+                    if (!std::isfinite(row[v])) {
+                        return reject("non-finite logit at corpus position " + std::to_string(target - 1));
+                    }
+                    mx = std::max(mx, static_cast<double>(row[v]));
                 }
-                mx = std::max(mx, static_cast<double>(row[v]));
+                double sum = 0.0;
+                for (size_t v = 0; v < V; ++v) sum += std::exp(static_cast<double>(row[v]) - mx);
+                const double lse = mx + std::log(sum);
+                // The tokenizer may know more ids than the model's output rows:
+                // never index past the logits row.
+                if (ids[target] < 0 || static_cast<uint32_t>(ids[target]) >= V) {
+                    return reject("target token id " + std::to_string(ids[target]) + " at corpus position " +
+                                    std::to_string(target) + " is outside the model vocabulary (" + std::to_string(V) + ")");
+                }
+                const double tl_ = static_cast<double>(row[static_cast<size_t>(ids[target])]);
+                if (!std::isfinite(lse)) return reject("non-finite log-sum-exp");
+                nll += lse - tl_;
+                ++scored;
             }
-            double sum = 0.0;
-            for (size_t v = 0; v < V; ++v) sum += std::exp(static_cast<double>(row[v]) - mx);
-            const double lse = mx + std::log(sum);
-            // The tokenizer may know more ids than the model's output rows:
-            // never index past the logits row.
-            if (ids[target] < 0 || static_cast<uint32_t>(ids[target]) >= V) {
-                return ppl_fail("target token id " + std::to_string(ids[target]) + " at corpus position " +
-                                std::to_string(target) + " is outside the model vocabulary (" + std::to_string(V) + ")");
-            }
-            const double tl_ = static_cast<double>(row[static_cast<size_t>(ids[target])]);
-            if (!std::isfinite(lse)) return ppl_fail("non-finite log-sum-exp");
-            nll += lse - tl_;
-            ++scored;
-        }
+            offset += count;
+            score_s += secs_since(ts);
+            return true;
+        };
+        if (!eng.forward_scored({ids.data() + start, len - 1}, score, &err)) return ppl_fail(err);
+        fwd_s += secs_since(tf) - score_s;
+        fed += len - 1;
         next_target = std::max(next_target, end);
         if (end == N) break;
         start += o.ppl_stride > 0 ? o.ppl_stride : L;

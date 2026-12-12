@@ -25,7 +25,7 @@
 //    the snapshot fingerprint covers its shards and the table type.
 //  * MTP GGUFs (§3.2): only the hp.base_layers() base layers are loaded and
 //    run; trailing qwen4exp.nextn_predict_layers blocks are ignored.
-//  * T == 1 decode with no PLE at layer 0 (§3.4.5): layer 0 is committed to
+//  * T <= 17 with no PLE at layer 0 (§3.4.5): layer 0 is committed to
 //    the GPU in its own command buffer while a worker thread preads the
 //    Engram rows; bit-identical to the synchronous path. An Engram failure
 //    after that commit leaves the state invalid (reset_state() required).
@@ -111,7 +111,7 @@ struct EngineOptions {
     // replaces the main model's table. Streamed with F_NOCACHE + pread like
     // the embedded table. Empty = use the main model's embedded table.
     std::string ple_gguf_path;
-    // Overlap the single-token (T == 1) decode's Engram NVMe gather with the
+    // Overlap next-chunk Engram I/O with prefill, or small gathers with the
     // GPU's layer-0 work (§3.4.5). Bit-identical either way; false runs the
     // synchronous gather (ablation / tests).
     bool overlap_engram_prefetch = true;
@@ -124,6 +124,8 @@ struct EngineOptions {
     // (false = off: no MTP weight / KV bytes). Fails closed when the GGUF has
     // no nextn layer or any MTP tensor is missing.
     bool enable_mtp = false;
+    // Diagnostic ablation for comparing cache-only sync with the full block.
+    bool mtp_sync_full_block = false;
 };
 
 // Host-RAM copy of an engine's complete sequence state (see the contract
@@ -167,10 +169,21 @@ struct EngineLayout {
     uint64_t mtp_weight_bytes = 0;
 };
 
+struct WorkingSetEstimate {
+    uint64_t weights_bytes = 0, kv_state_bytes = 0, mtp_bytes = 0;
+    uint64_t spec_cache_bytes = 0, scratch_arena_bytes = 0, peak_prefill_extra = 0;
+    uint64_t resident_gpu_bytes = 0, peak_gpu_bytes = 0;
+};
+
+bool estimate_working_set(const GGUFModel& model, const EngineOptions& opt, WorkingSetEstimate* out, std::string* err);
+
+using ScoreBatchFn = std::function<bool(const float* logits, uint32_t count, std::string* err)>;
+
 enum class ForwardMode { AdvanceState, LastLogits, AllLogits };
 
 class Qwen4Engine {
 public:
+    using ScoreBatchFn = q4m::ScoreBatchFn;
     Qwen4Engine();
     ~Qwen4Engine();
     Qwen4Engine(const Qwen4Engine&) = delete;
@@ -206,6 +219,10 @@ public:
     // forward() calls until reset_state() when GPU state may be partial.
     bool forward(std::span<const int32_t> tokens, std::vector<float>* logits, std::string* err,
                  bool all_logits = false, const std::function<bool()>& cancel_check = {});
+    // Rows are valid only during the callback. A refused batch invalidates the sequence.
+    bool forward_scored(std::span<const int32_t> tokens, const ScoreBatchFn& on_batch, std::string* err,
+                        const std::function<bool()>& cancel_check = {});
+    const WorkingSetEstimate& working_set() const;
     // Advance all sequence and MTP state without projecting logits. Cancellation
     // returns false with "prefill cancelled". Reset before reusing a partial sequence.
     bool forward_state(std::span<const int32_t> tokens, std::string* err,
@@ -233,8 +250,7 @@ public:
     // from EngineOptions::ple_gguf_path (false when unloaded).
     GGMLType engram_type() const;
     bool external_ple() const;
-    // T == 1 decode steps that overlapped the Engram gather with layer 0
-    // since load (diagnostics / tests).
+    // Gathers overlapped with layer 0 or the preceding batch since load.
     uint64_t engram_prefetch_overlaps() const;
 
     // ---- Slice 10 speculative decoding (see the contract above) -----------
@@ -245,13 +261,12 @@ public:
     // [0, T - 1]); out of range fails closed and leaves the verify pending.
     bool commit_verify(uint32_t accept_draft, std::string* err);
     bool verify_pending() const;
-    // GPU bytes of the VerifyStepCache + verify logits buffer (0 when
-    // spec_max_draft == 0).
+    // VerifyStepCache, verify logits and optional MTP hidden capture buffer.
     uint64_t spec_cache_bytes() const;
 
     // True iff the MTP block and its KV cache are loaded.
     bool has_mtp() const;
-    // GPU bytes of the MTP weights, KV cache and buffers (0 when not loaded).
+    // MTP weights, KV and indexer buffers. Hidden capture is in spec_cache_bytes().
     uint64_t mtp_bytes() const;
     // True when mtp_draft_step(.., use_base_hidden = true) can run now (MTP
     // healthy, no verify pending, a base hidden state for n_past - 1).
@@ -273,6 +288,7 @@ public:
     bool mtp_base_hidden(std::vector<float>* out) const;
 
 private:
+    friend bool estimate_working_set(const GGUFModel&, const EngineOptions&, WorkingSetEstimate*, std::string*);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

@@ -59,6 +59,8 @@ const std::vector<std::string>& metal_opt_kernel_names();
 // per-stream concatenation). Its own list so the five lists above keep their
 // pinned contents and counts; init loads all six.
 const std::vector<std::string>& metal_spec_kernel_names();
+// Slice 12B fusions, compact selection, sparse attention and paired KV packing.
+const std::vector<std::string>& metal_s12b_kernel_names();
 
 // Kernel-name suffix for a weight format ("f32", "q4_k", ...), or nullptr if
 // the Metal matmul / dequant kernels do not support that format.
@@ -301,6 +303,14 @@ struct MetalScoreParams {
 };
 static_assert(sizeof(MetalScoreParams) == 32);
 
+struct MetalHcPostParams {
+    uint32_t lr, hc, n_tok, want_inj;
+    float inv_hc;
+};
+static_assert(sizeof(MetalHcPostParams) == 20);
+
+// Compact selection uses pad0 as write_mask (0 disabled, 1 float, 2 legacy uint).
+// Sparse attention reuses MetalAttnParams with nb = selected row stride (budget).
 struct MetalSelectParams {
     uint32_t n_tok;
     uint32_t pos0;

@@ -5,13 +5,16 @@
 #include <atomic>
 #include <cerrno>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <new>
 #include <thread>
 #include <unordered_map>
 
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "dequant.hpp"
@@ -146,9 +149,66 @@ bool pread_exact(const EngramIo& io, int fd, void* buf, size_t n, uint64_t off, 
     return true;
 }
 
+struct EngramTable::Pool {
+    std::mutex mu;
+    std::condition_variable ready, done;
+    std::vector<std::thread> workers;
+    uint64_t generation = 0;
+    unsigned active = 0, remaining = 0;
+    bool stop = false, pending = false;
+    std::span<const uint32_t> rows;
+    float* dst = nullptr;
+    std::vector<size_t> jobs;
+    std::vector<std::pair<size_t, size_t>> dups;
+    std::vector<uint8_t> staging;
+    std::atomic<bool> failed{false};
+    std::string first_err;
+    uint64_t completed = 0;
+
+    void worker(EngramTable& table, unsigned id, uint64_t seen, std::vector<uint8_t> raw) {
+        std::unique_lock lock(mu);
+        for (;;) {
+            ready.wait(lock, [&] { return stop || generation != seen; });
+            if (stop) return;
+            seen = generation;
+            if (id >= active) continue;
+            const size_t n = table.cache_sets_ ? jobs.size() : rows.size();
+            const size_t begin = n * id / active, end = n * (id + 1) / active;
+            lock.unlock();
+            uint64_t count = 0;
+            std::string error;
+            for (size_t k = begin; k < end && !failed.load(std::memory_order_relaxed); ++k) {
+                const size_t i = table.cache_sets_ ? jobs[k] : k;
+                if (!table.read_row(rows[i], raw.data(), dst + i * table.row_elems_, &error)) {
+                    if (!failed.exchange(true)) first_err = error;
+                    break;
+                }
+                if (!staging.empty()) std::memcpy(staging.data() + k * raw.size(), raw.data(), raw.size());
+                ++count;
+            }
+            lock.lock();
+            completed += count;
+            if (--remaining == 0) done.notify_one();
+        }
+    }
+
+    ~Pool() {
+        {
+            std::lock_guard lock(mu);
+            stop = true;
+        }
+        ready.notify_all();
+        for (auto& t : workers) t.join();
+    }
+};
+
+EngramTable::EngramTable() = default;
 EngramTable::~EngramTable() { close(); }
 
 void EngramTable::close() {
+    if (pool_ && pool_->pending) wait_gather({sequence_}, nullptr);
+    pool_.reset();
+    std::vector<uint8_t>().swap(row_buf_);
     if (fd_ >= 0 && io_.close_fn) io_.close_fn(fd_);
     fd_ = -1;
     cache_free();
@@ -235,7 +295,7 @@ bool EngramTable::open(const GGUFModel& model, const Qwen4HParams& hp, std::stri
         return false;
     }
 
-    // Optional scale tensor (small; read once with plain pread).
+    // Optional scale tensor (small; one uncached read).
     if (const GGUFTensorInfo* sc = model.find_tensor(kEngramScaleName)) {
         if (sc->type != GGMLType::F32 && sc->type != GGMLType::F16 && sc->type != GGMLType::BF16) {
             set_err(err, "EngramTable: per_layer_token_embd.scale must be F32/F16/BF16");
@@ -248,6 +308,11 @@ bool EngramTable::open(const GGUFModel& model, const Qwen4HParams& hp, std::stri
         const int sfd = io_.open_ro(model.shard_path(sc->shard_index).c_str());
         if (sfd < 0) {
             set_err(err, std::string("EngramTable: cannot open scale shard: ") + std::strerror(errno));
+            return false;
+        }
+        if (io_.set_nocache(sfd) == -1) {
+            io_.close_fn(sfd);
+            set_err(err, "EngramTable: F_NOCACHE failed for scale shard");
             return false;
         }
         std::vector<uint8_t> raw(static_cast<size_t>(sc->nbytes));
@@ -373,45 +438,46 @@ void EngramTable::cache_insert(uint32_t row, const uint8_t* raw) {
     meta = static_cast<uint8_t>(w == 0 ? (meta | 4u) : (meta & ~4u));
 }
 
-bool EngramTable::gather_rows(std::span<const uint32_t> rows, float* dst, std::string* err) {
-    if (fd_ < 0) {
-        set_err(err, "EngramTable::gather_rows: table is not open");
+bool EngramTable::check_extent(std::string* err) const {
+    struct stat st{};
+    if (::fstat(fd_, &st) || st.st_size < 0 || uint64_t(st.st_size) < tensor_end_) {
+        set_err(err, "EngramTable: missing or truncated table");
         return false;
     }
-    const bool cache_on = cache_sets_ > 0;
-    const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
-    auto workers_for = [&](size_t disk_rows) -> unsigned {
-        if (!io_.thread_safe || disk_rows < kEngramParallelMinRows) return 1;
-        return static_cast<unsigned>(std::min<size_t>({kEngramMaxGatherThreads, hw, disk_rows}));
-    };
+    return true;
+}
 
-    // Cache off and single-threaded: the original strict loop (every row is
-    // one pread, accounted as it completes).
-    if (!cache_on && workers_for(rows.size()) <= 1) {
+bool EngramTable::gather_rows(std::span<const uint32_t> rows, float* dst, std::string* err) {
+    if (fd_ < 0 || (!dst && !rows.empty()) || (pool_ && pool_->pending)) {
+        set_err(err, "EngramTable::gather_rows: table is not open, busy or missing destination");
+        return false;
+    }
+    if (!cache_sets_ && (!io_.thread_safe || rows.size() < kEngramParallelMinRows)) {
         for (size_t i = 0; i < rows.size(); ++i) {
-            const uint64_t row = rows[i];
-            if (!check_row(row, err)) return false;
-            if (!pread_exact(io_, fd_, row_buf_.data(), row_buf_.size(), abs_offset_ + row * row_bytes_, err)) {
-                return false;
-            }
-            if (!decode_row(row_buf_.data(), dst + i * row_elems_, err)) return false;
+            if (!check_row(rows[i], err) || !read_row(rows[i], row_buf_.data(), dst + i * row_elems_, err)) return false;
             ++rows_read_;
             bytes_read_ += row_bytes_;
         }
         return true;
     }
+    GatherTicket ticket;
+    return submit_gather(rows, dst, &ticket, err) && wait_gather(ticket, err);
+}
 
-    // Validate every row id before any I/O.
-    for (const uint32_t row : rows) {
-        if (!check_row(row, err)) return false;
+bool EngramTable::submit_gather(std::span<const uint32_t> rows, float* dst, GatherTicket* ticket, std::string* err) {
+    if (!ticket || fd_ < 0 || (!dst && !rows.empty()) || (pool_ && pool_->pending)) {
+        set_err(err, "EngramTable: invalid or overlapping gather");
+        return false;
     }
-
-    // Disk jobs: output index of each row that must be read. With the cache
-    // on, lookups see the cache as it was on entry; each distinct missing
-    // row is read once and its duplicates are copied afterwards (served from
-    // RAM, counted as hits), so the result never depends on thread timing.
-    std::vector<size_t> jobs;
-    std::vector<std::pair<size_t, size_t>> dups;  // (dst index, index of its first occurrence)
+    for (uint32_t row : rows) if (!check_row(row, err)) return false;
+    if (!pool_) pool_ = std::make_unique<Pool>();
+    Pool& p = *pool_;
+    auto& jobs = p.jobs;
+    auto& dups = p.dups;
+    jobs.clear();
+    dups.clear();
+    const bool cache_on = cache_sets_ > 0;
+    // Cache lookups and ordered insertion are confined to the producer.
     if (cache_on) {
         std::unordered_map<uint32_t, size_t> first_miss;
         for (size_t i = 0; i < rows.size(); ++i) {
@@ -430,69 +496,58 @@ bool EngramTable::gather_rows(std::span<const uint32_t> rows, float* dst, std::s
                 ++cache_hits_;
             }
         }
-    } else {
-        jobs.resize(rows.size());
-        for (size_t i = 0; i < rows.size(); ++i) jobs[i] = i;
+        p.staging.resize(jobs.size() * row_bytes_);
     }
-
-    // Raw bytes of each read row, kept only to fill the cache afterwards.
-    std::vector<uint8_t> staging;
-    if (cache_on) staging.resize(jobs.size() * static_cast<size_t>(row_bytes_));
-
-    const unsigned n_workers = workers_for(jobs.size());
-    std::atomic<bool> failed{false};
-    std::atomic<uint64_t> rows_done{0};
-    std::string first_err;
-    auto run = [&](size_t begin, size_t end) {
-        std::vector<uint8_t> raw(static_cast<size_t>(row_bytes_));  // this worker's own row buffer
-        uint64_t done = 0;
-        for (size_t k = begin; k < end && !failed.load(std::memory_order_relaxed); ++k) {
-            const size_t i = jobs[k];
-            std::string e;
-            if (!read_row(rows[i], raw.data(), dst + i * row_elems_, &e)) {
-                bool expected = false;
-                if (failed.compare_exchange_strong(expected, true)) first_err = e;  // first error wins
-                break;
-            }
-            if (!staging.empty()) std::memcpy(staging.data() + k * row_bytes_, raw.data(), raw.size());
-            ++done;
-        }
-        rows_done.fetch_add(done);
-    };
-    if (n_workers <= 1) {
-        run(0, jobs.size());
-    } else {
-        // Even contiguous partition of the disk rows; worker 0 runs on the
-        // calling thread. A worker that cannot be spawned runs inline.
-        const size_t per = (jobs.size() + n_workers - 1) / n_workers;
-        std::vector<std::thread> threads;
-        threads.reserve(n_workers - 1);
-        for (unsigned w = 1; w < n_workers; ++w) {
-            const size_t b = std::min(jobs.size(), w * per), e = std::min(jobs.size(), (w + 1) * per);
-            if (b >= e) break;
+    const size_t n = cache_on ? jobs.size() : rows.size();
+    const unsigned workers = io_.thread_safe && n >= kEngramParallelMinRows
+        ? std::min(kEngramMaxGatherThreads, std::max(1u, std::thread::hardware_concurrency())) : 1u;
+    {
+        std::lock_guard lock(p.mu);
+        while (p.workers.size() < workers) {
             try {
-                threads.emplace_back(run, b, e);
-            } catch (...) {
-                run(b, e);
+                p.workers.emplace_back(&Pool::worker, &p, std::ref(*this), unsigned(p.workers.size()),
+                                       p.generation, std::vector<uint8_t>(row_bytes_));
+            } catch (const std::system_error& e) {
+                if (!p.workers.empty()) break;
+                set_err(err, std::string("EngramTable: cannot start worker: ") + e.what());
+                return false;
             }
         }
-        run(0, std::min(jobs.size(), per));
-        for (std::thread& t : threads) t.join();
+        p.rows = rows;
+        p.dst = dst;
+        p.completed = 0;
+        p.failed = false;
+        p.pending = true;
+        p.active = p.remaining = std::min(workers, unsigned(p.workers.size()));
+        ticket->id = p.generation = ++sequence_;
     }
-    const uint64_t n_read = rows_done.load();
-    rows_read_ += n_read;
-    bytes_read_ += n_read * row_bytes_;
-    if (failed.load()) {
-        set_err(err, first_err);
+    p.ready.notify_all();
+    return true;
+}
+
+bool EngramTable::wait_gather(GatherTicket ticket, std::string* err) {
+    if (!pool_ || !pool_->pending || ticket.id != sequence_) {
+        set_err(err, "EngramTable: invalid gather ticket");
         return false;
     }
-    for (const auto& [i, src] : dups) {
-        std::memcpy(dst + i * row_elems_, dst + src * row_elems_, static_cast<size_t>(row_elems_) * sizeof(float));
+    Pool& p = *pool_;
+    std::unique_lock lock(p.mu);
+    p.done.wait(lock, [&] { return !p.remaining; });
+    p.pending = false;
+    rows_read_ += p.completed;
+    bytes_read_ += p.completed * row_bytes_;
+    if (p.failed) {
+        set_err(err, p.first_err);
+    } else if (cache_sets_) {
+        for (const auto& [i, src] : p.dups)
+            std::memcpy(p.dst + i * row_elems_, p.dst + src * row_elems_, row_elems_ * sizeof(float));
+        for (size_t k = 0; k < p.jobs.size(); ++k)
+            cache_insert(p.rows[p.jobs[k]], p.staging.data() + k * row_bytes_);
     }
-    if (cache_on) {
-        for (size_t k = 0; k < jobs.size(); ++k) cache_insert(rows[jobs[k]], staging.data() + k * row_bytes_);
-    }
-    return true;
+    std::vector<uint8_t>().swap(p.staging);
+    p.rows = {};
+    p.dst = nullptr;
+    return !p.failed;
 }
 
 // ---------------------------------------------------------------------------

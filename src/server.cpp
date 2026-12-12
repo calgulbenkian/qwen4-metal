@@ -722,6 +722,21 @@ struct Server::Impl {
     std::atomic<uint64_t> start_ts{0};  // /v1/models "created"
 
     // Lock-free snapshot for /health and the watchdog.
+    struct SnapshotStats {
+        std::atomic<uint64_t> tokens{0}, bytes{0}, hits{0}, skips_cap{0}, skips_ram{0};
+        void publish(const PrefixSnap& slot) {
+            tokens.store(slot.tokens.size());
+            bytes.store(slot.snap.host_bytes());
+        }
+        void report(Value& v, const std::string& prefix) const {
+            v.set(prefix + "_tokens", tokens.load());
+            v.set(prefix + "_bytes", bytes.load());
+            v.set(prefix + "_hits", hits.load());
+            v.set(prefix + "_skips_cap", skips_cap.load());
+            v.set(prefix + "_skips_ram", skips_ram.load());
+        }
+    } prefix_stats, turn_stats;
+    std::atomic<uint64_t> s_spec_bytes{0};
     std::atomic<bool> s_loaded{false};
     std::atomic<uint64_t> next_gen_id{0}, active_gen_id{0}, cancelled_gen_id{0};
     std::atomic<uint64_t> s_gpu{0}, s_rows{0}, s_bytes{0};
@@ -770,6 +785,9 @@ struct Server::Impl {
     // gen_mu held.
     void update_snapshot() {
         const bool ld = eng.loaded();
+        prefix_stats.publish(prefix_snap);
+        turn_stats.publish(turn_snap);
+        s_spec_bytes.store(ld ? eng.spec_cache_bytes() : 0);
         s_loaded.store(ld);
         s_gpu.store(eng.allocated_bytes());
         s_rows.store(ld ? eng.engram_rows_read() : 0);
@@ -1281,6 +1299,23 @@ struct Server::Impl {
             v.set("device", device);
         }
         v.set("profile", opt.profile.empty() ? std::string("custom") : opt.profile);
+        HostRamInfo ram{};
+        if (opt.ram_probe) {
+            // The injectable probe supplies only the aggregate. Do not mix
+            // synthetic headroom with unrelated machine page counts.
+            std::string error;
+            if (opt.ram_probe(&ram.available_bytes, &error)) ram.free_unused_bytes = ram.available_bytes;
+            else ram = {};
+        } else {
+            host_ram_info(&ram, nullptr);
+        }
+        v.set("host_available_ram_bytes", ram.available_bytes);
+        v.set("host_free_unused_bytes", ram.free_unused_bytes);
+        v.set("host_reclaimable_bytes", ram.speculative_bytes + ram.inactive_bytes);
+        v.set("spec_cache_bytes", s_spec_bytes.load());
+        prefix_stats.report(v, "prefix_snap");
+        turn_stats.report(v, "turn_snap");
+        v.set("turn_snap_max_host_bytes", opt.turn_snap_max_host_bytes);
         v.set("gpu_resident_bytes", s_gpu.load());
         v.set("max_gpu_bytes", opt.engine.max_gpu_bytes);
         v.set("min_free_ram_bytes", opt.engine.min_free_ram_bytes);
@@ -1777,11 +1812,21 @@ struct Server::Impl {
         return body_ids.size();
     }
 
-    bool snapshot_fits(const char* what, uint64_t cap) {
+    bool snapshot_fits(const char* what, uint64_t cap, SnapshotStats& stats, std::string* reason = nullptr) {
         const uint64_t bytes = eng.snapshot_bytes();
+        if (!bytes) return false;
+        if (bytes > cap) {
+            ++stats.skips_cap;
+            if (reason) *reason = "cap";
+            return false;
+        }
         std::string err;
-        return bytes && bytes <= cap &&
-               eng.context().check_host_ram_floor(bytes, what, &err);
+        if (!eng.context().check_host_ram_floor(bytes, what, &err)) {
+            ++stats.skips_ram;
+            if (reason) *reason = "ram";
+            return false;
+        }
+        return true;
     }
 
     // Local OpenAI-compatible endpoint: stateless semantics (every reply
@@ -1856,10 +1901,13 @@ struct Server::Impl {
         // only tokens whose exact sequence is already in the engine (or in a
         // host-RAM snapshot) are skipped.
         Prefill pf;
+        std::string snapshot_status = "full_prefill", turn_reason = "ineligible";
+        bool turn_saved = false;
         size_t sys_split = 0;
         const size_t turn_end = prompt_body_tokens(msgs, tr, think, text, ids);
         if (!live_ids.empty() && eng.n_past() == live_ids.size() && ids.size() > live_ids.size() &&
             std::equal(live_ids.begin(), live_ids.end(), ids.begin())) {
+            snapshot_status = "live_extend";
             pf.skip = live_ids.size();  // Fast Path 1: exact append-only extension
         } else {
             invalidate_reuse(false);
@@ -1874,6 +1922,9 @@ struct Server::Impl {
                 }
                 std::string rerr;
                 if (eng.restore_snapshot(s.snap, &rerr)) {
+                    const bool turn = &s == &turn_snap;
+                    ++(turn ? turn_stats : prefix_stats).hits;
+                    snapshot_status = turn ? "turn_snap_hit" : "prefix_snap_hit";
                     pf.skip = n;
                     return true;
                 }
@@ -1894,7 +1945,7 @@ struct Server::Impl {
                 if (sys >= kPrefixMinTokens && sys <= kPrefixMaxTokens && sys < ids.size()) {
                     sys_split = sys;
                     pf.splits.emplace_back(sys, [this, &ids, sys] {
-                        if (!snapshot_fits("prefix snapshot", kTurnSnapMaxHostBytes)) return;
+                        if (!snapshot_fits("prefix snapshot", opt.prefix_snap_max_host_bytes, prefix_stats)) return;
                         prefix_snap.clear();  // single slot: drop the old one before copying the new one
                         std::string serr;
                         if (!eng.save_snapshot(&prefix_snap.snap, &serr)) {
@@ -1917,12 +1968,18 @@ struct Server::Impl {
         // and min_free_ram_bytes headroom BEFORE allocating any host memory.
         if (opt.turn_snap_max_host_bytes > 0 && turn_end >= kPrefixMinTokens && turn_end <= kTurnSnapMaxTokens &&
             turn_end > pf.skip && turn_end > sys_split && turn_end < ids.size()) {
-            pf.splits.emplace_back(turn_end, [this, &ids, turn_end] {
-                if (!snapshot_fits("turn snapshot", opt.turn_snap_max_host_bytes)) return;
+            pf.splits.emplace_back(turn_end, [this, &ids, turn_end, &turn_reason, &turn_saved] {
+                if (!snapshot_fits("turn snapshot", opt.turn_snap_max_host_bytes, turn_stats, &turn_reason)) return;
                 EngineSnapshot next_snap;
                 std::string serr;
                 if (!eng.save_snapshot(&next_snap, &serr)) return;
-                if (next_snap.host_bytes() > opt.turn_snap_max_host_bytes) return;
+                if (next_snap.host_bytes() > opt.turn_snap_max_host_bytes) {
+                    ++turn_stats.skips_cap;
+                    turn_reason = "cap";
+                    return;
+                }
+                turn_saved = true;
+                turn_reason = "none";
                 turn_snap.snap = std::move(next_snap);
                 turn_snap.tokens.assign(ids.begin(), ids.begin() + static_cast<std::ptrdiff_t>(turn_end));
             });
@@ -2032,6 +2089,9 @@ struct Server::Impl {
         usage.set("total_tokens", static_cast<uint64_t>(res.prompt_tokens) + res.completion_tokens);
         Value details = Value::object();
         details.set("cached_tokens", res.cached_tokens);
+        details.set("snapshot_status", snapshot_status);
+        details.set("turn_snap_saved", turn_saved);
+        details.set("turn_snap_skip_reason", turn_reason);
         usage.set("prompt_tokens_details", details);
         if (stream) {
             if (!alive) return;

@@ -74,30 +74,37 @@ bool sampler_candidates(std::span<const float> logits, const SamplerParams& p_,
         return true;
     }
     const double inv_t = 1.0 / static_cast<double>(p_.temperature);
-    double mx = -INFINITY;
-    for (float l : logits) {
-        if (!std::isfinite(l)) {
+    const bool bounded = p_.top_k > 0 && static_cast<size_t>(p_.top_k) < logits.size();
+    size_t keep = bounded ? static_cast<size_t>(p_.top_k) : logits.size();
+    std::vector<int32_t> ids;
+    ids.reserve(keep);
+    auto better = [&](int32_t a, int32_t b) {
+        return logits[a] > logits[b] || (logits[a] == logits[b] && a < b);
+    };
+    // The heap root is the worst retained candidate. Validate even the
+    // logits that can never win a slot.
+    for (int32_t i = 0; i < static_cast<int32_t>(logits.size()); ++i) {
+        if (!std::isfinite(logits[i])) {
             set_err(err, "sampler: non-finite logits");
             return false;
         }
-        mx = std::max(mx, static_cast<double>(l) * inv_t);
+        if (ids.size() < keep) {
+            ids.push_back(i);
+            if (bounded && ids.size() == keep) std::make_heap(ids.begin(), ids.end(), better);
+        } else if (better(i, ids.front())) {
+            std::pop_heap(ids.begin(), ids.end(), better);
+            ids.back() = i;
+            std::push_heap(ids.begin(), ids.end(), better);
+        }
     }
-    // Sorted by probability (== scaled logit) descending, ties by id.
-    std::vector<int32_t> ids(logits.size());
-    std::iota(ids.begin(), ids.end(), 0);
-    auto by_logit = [&](int32_t a, int32_t b) {
-        return logits[a] > logits[b] || (logits[a] == logits[b] && a < b);
-    };
-    size_t keep = ids.size();
-    if (p_.top_k > 0 && static_cast<size_t>(p_.top_k) < keep) {
-        keep = static_cast<size_t>(p_.top_k);
-        std::partial_sort(ids.begin(), ids.begin() + static_cast<std::ptrdiff_t>(keep), ids.end(), by_logit);
-    } else {
-        std::sort(ids.begin(), ids.end(), by_logit);
+    std::sort(ids.begin(), ids.end(), better);
+    const double mx = static_cast<double>(logits[ids.front()]) * inv_t;
+    // The full partition function cancels in top-k renormalization.
+    double z = 1.0;
+    if (!bounded) {
+        z = 0.0;
+        for (float l : logits) z += std::exp(static_cast<double>(l) * inv_t - mx);
     }
-    // Softmax over the full vocabulary (temperature-scaled).
-    double z = 0.0;
-    for (float l : logits) z += std::exp(static_cast<double>(l) * inv_t - mx);
     std::vector<double> p(keep);
     for (size_t i = 0; i < keep; ++i) p[i] = std::exp(static_cast<double>(logits[ids[i]]) * inv_t - mx) / z;
     // top_k renormalization precedes top_p (HF warper order).

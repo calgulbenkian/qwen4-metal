@@ -383,6 +383,10 @@ bool gguf_parse_shard(const std::string& path, GGUFShard* out, std::string* err,
         return false;
     }
     FdCloser closer{fd};
+    if (::fcntl(fd, F_NOCACHE, 1) == -1) {
+        set_err(err, "F_NOCACHE failed on " + path + ": " + std::strerror(errno));
+        return false;
+    }
     struct stat st;
     if (::fstat(fd, &st) != 0) {
         set_err(err, "fstat failed on " + path + ": " + std::strerror(errno));
