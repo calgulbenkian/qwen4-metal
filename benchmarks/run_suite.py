@@ -1,16 +1,22 @@
 #!/usr/bin/env python3
 """Reproducible hardware benchmark suite for qwen4-metal (stdlib-only Python 3.9+).
 
-Runs controlled, deterministic measurements on a single Apple Silicon host and
-writes machine-readable JSON + CSV artifacts (numeric telemetry only; never
-logs prompt or completion text):
+Runs controlled, deterministic measurements on an Apple Silicon host and writes
+machine-readable JSON + CSV artifacts (numeric telemetry only; never logs prompt
+or completion text):
 
-  --exp ctx    : Context-length prefill & decode tok/s scaling (short..32K)
-  --exp kvram  : GPU resident RAM scaling curve across f32/f16/nvfp4 (4K..128K)
-  --exp ssd    : IOBlockStorageDriver hardware SSD read/write wear telemetry
-  --exp ppl    : Deterministic WikiText-2 FP64 perplexity (--ppl) ablations
-  --exp spec   : Lossless speculative decoding (N-gram / MTP / Hybrid) + SHA-256
-                 greedy parity verification on code-refactor & prose workloads
+  --exp ctx      : Context-length prefill & decode tok/s scaling (short..30K)
+  --exp kvram    : GPU resident RAM scaling curve across f32/f16/nvfp4 (4K..128K)
+  --exp longctx  : Genuinely populated long-context runs (32K..124K) with real
+                   decoded tokens, peak RSS, host RAM headroom, and swap deltas
+  --exp ssd      : IOBlockStorageDriver hardware SSD read/write wear telemetry +
+                   exact server gpu_resident_bytes and Engram row/byte deltas
+  --exp ppl      : Deterministic WikiText-2 FP64 perplexity (--ppl) ablations
+  --exp longppl  : Long-window streaming PPL (>2048 tokens) exercising active
+                   QSA sparse block selection across f32/f16/nvfp4
+  --exp spec     : Lossless speculative decoding (N-gram adaptive vs fixed /
+                   MTP / Hybrid) with multi-trial medians and strict SHA-256
+                   greedy parity verification (never hashes failed/empty runs)
 
 All commands respect the caller-selected --profile guardrail (e.g. --profile
 studio keeps a 16 GiB free-RAM floor so production Ollama is never disturbed).
@@ -25,10 +31,11 @@ import hashlib
 import json
 import os
 import re
-import socket
+import select
+import statistics
 import subprocess
 import sys
-import tempfile
+import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -63,8 +70,6 @@ PROSE_SYSTEMS_PROMPT = (
     "without altering the output distribution."
 )
 
-# Deterministic varied filler paragraph for context-scaling prompts (not trivial
-# single-word repeats, so Engram n-grams exercise realistic distinct table rows).
 _CTX_SNIPPETS = [
     "Section {i}: Unified memory architecture couples CPU and GPU caches over a single high-bandwidth fabric, eliminating PCIe staging copies while requiring disciplined working-set caps when coexisting with resident desktop services.",
     "Module {i}: Gated DeltaNet updates a fixed-size recurrent matrix per value head using sigmoid-gated normalization and an exponential decay factor, keeping state memory constant regardless of sequence depth.",
@@ -75,14 +80,13 @@ _CTX_SNIPPETS = [
 
 
 def build_context_prompt(target_tokens: int) -> str:
-    """Builds a deterministic prompt close to target_tokens (approx 4 chars/tok)."""
+    """Builds a deterministic prompt close to target_tokens (approx 42 tok/snippet)."""
     if target_tokens <= 96:
         return (
             "Summarize in three concise bullet points how F_NOCACHE direct NVMe "
             "streaming avoids macOS page-cache bloat during local LLM inference."
         )
     parts = ["Read the technical notes below and reply with one concise sentence summarizing the key theme.\n\n"]
-    # Roughly 42-48 tokens per snippet.
     n_snips = max(1, (target_tokens - 40) // 42)
     for i in range(n_snips):
         parts.append(_CTX_SNIPPETS[i % len(_CTX_SNIPPETS)].format(i=i + 1))
@@ -92,9 +96,22 @@ def build_context_prompt(target_tokens: int) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Hardware & macOS IORegistry telemetry helpers
+# Provenance & macOS telemetry helpers
 # ---------------------------------------------------------------------------
-def get_host_info(host_label: str = "") -> Dict[str, Any]:
+def sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def get_host_info(host_label: str = "", binary: str = "") -> Dict[str, Any]:
+    repo_root = Path(__file__).resolve().parent.parent
+
     def sysctl(key: str) -> str:
         try:
             return subprocess.check_output(["sysctl", "-n", key], text=True).strip()
@@ -104,6 +121,12 @@ def get_host_info(host_label: str = "") -> Dict[str, Any]:
     os_ver = "unknown"
     try:
         os_ver = subprocess.check_output(["sw_vers", "-productVersion"], text=True).strip()
+    except Exception:
+        pass
+
+    clang_ver = "unknown"
+    try:
+        clang_ver = subprocess.check_output(["/usr/bin/clang++", "--version"], text=True).splitlines()[0].strip()
     except Exception:
         pass
 
@@ -117,13 +140,15 @@ def get_host_info(host_label: str = "") -> Dict[str, Any]:
         pass
 
     git_sha = "unknown"
+    dirty = None
     try:
         git_sha = subprocess.check_output(
-            ["git", "rev-parse", "--short", "HEAD"],
-            cwd=str(Path(__file__).resolve().parent.parent),
-            text=True,
-            stderr=subprocess.DEVNULL,
+            ["git", "rev-parse", "--short", "HEAD"], cwd=str(repo_root), text=True, stderr=subprocess.DEVNULL
         ).strip()
+        st = subprocess.check_output(
+            ["git", "status", "--porcelain"], cwd=str(repo_root), text=True, stderr=subprocess.DEVNULL
+        ).strip()
+        dirty = bool(st)
     except Exception:
         pass
 
@@ -133,24 +158,52 @@ def get_host_info(host_label: str = "") -> Dict[str, Any]:
         host_label = slug or "apple-silicon"
 
     mem_bytes = int(sysctl("hw.memsize") or "0")
-    return {
+    info: Dict[str, Any] = {
         "host_label": host_label,
         "git_sha": git_sha,
+        "git_dirty": dirty,
+        "runner_sha256": sha256_file(str(Path(__file__).resolve()))[:16],
+        "binary_sha256": sha256_file(binary)[:16] if binary and os.path.isfile(binary) else "unknown",
+        "clang_version": clang_ver,
         "chip": chip,
         "gpu_cores": gpu_cores,
         "ram_gib": round(mem_bytes / (1024 ** 3), 1),
         "macos_version": os_ver,
         "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
     }
+    return info
+
+
+def read_vm_stats() -> Dict[str, int]:
+    """Reads non-overlapping host available RAM (free + speculative + inactive), compressor, and swapouts."""
+    out = subprocess.check_output(["vm_stat"], text=True)
+    m_page = re.search(r"page size of (\d+) bytes", out)
+    page = int(m_page.group(1)) if m_page else 16384
+
+    def get_pages(label: str) -> int:
+        m = re.search(rf"{re.escape(label)}:\s+(\d+)\.", out)
+        return int(m.group(1)) if m else 0
+
+    # Note: vm_stat prints (free_count - speculative_count) as "Pages free",
+    # so free + speculative + inactive == XNU (free_count + inactive_count).
+    free_p = get_pages("Pages free")
+    spec_p = get_pages("Pages speculative")
+    inact_p = get_pages("Pages inactive")
+    comp_p = get_pages("Pages occupied by compressor")
+    swapouts = get_pages("Swapouts")
+    avail_bytes = (free_p + spec_p + inact_p) * page
+    return {
+        "page_bytes": page,
+        "avail_bytes": avail_bytes,
+        "compressor_bytes": comp_p * page,
+        "swapouts": swapouts,
+    }
 
 
 def read_io_block_stats() -> Dict[str, int]:
     """Reads aggregate IOBlockStorageDriver Bytes (Read) / Bytes (Write) / Operations."""
     out = subprocess.check_output(["ioreg", "-r", "-c", "IOBlockStorageDriver", "-w", "0"], text=True)
-    bytes_read = 0
-    bytes_write = 0
-    ops_read = 0
-    ops_write = 0
+    bytes_read = bytes_write = ops_read = ops_write = 0
     for line in out.splitlines():
         if '"Statistics"' not in line:
             continue
@@ -192,35 +245,64 @@ _RE_PPL = re.compile(
     r"ppl:\s+tokens=(\d+)\s+scored=(\d+)\s+nll=([0-9.]+)\s+ppl=([0-9.]+)\s+"
     r"prefill_tok_s=([0-9.]+)\s+kv=(\S+)\s+engram=(\S+)\s+elapsed_s=([0-9.]+)"
 )
+_RE_PEAK_FOOTPRINT = re.compile(r"(\d+)\s+peak memory footprint")
+_RE_MAX_RSS = re.compile(r"(\d+)\s+maximum resident set size")
+
+
+def _classify_error(err_msg: str) -> str:
+    low = err_msg.lower()
+    if any(k in low for k in ("max_gpu_bytes", "min_free_ram_bytes", "resident_gpu_bytes", "refusing")):
+        return "guardrail_refused"
+    return "failed"
 
 
 def run_q4m(
     binary: str,
     args: List[str],
     measure_ssd: bool = False,
-    timeout_s: int = 900,
+    measure_mem: bool = False,
+    timeout_s: int = 1800,
 ) -> Dict[str, Any]:
     ssd0 = read_io_block_stats() if measure_ssd else None
+    vm0 = read_vm_stats() if measure_mem else None
+    cmd = (["/usr/bin/time", "-l", binary] + args) if measure_mem else ([binary] + args)
     t0 = time.monotonic()
-    proc = subprocess.run(
-        [binary] + args,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        timeout=timeout_s,
-    )
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout_s)
     wall_s = time.monotonic() - t0
     ssd1 = read_io_block_stats() if measure_ssd else None
+    vm1 = read_vm_stats() if measure_mem else None
     stderr_txt = proc.stderr.decode("utf-8", errors="replace")
-    stdout_sha = hashlib.sha256(proc.stdout).hexdigest()
+
     rec: Dict[str, Any] = {
         "rc": proc.returncode,
+        "status": "ok" if proc.returncode == 0 else "failed",
         "wall_s": round(wall_s, 3),
         "stdout_bytes": len(proc.stdout),
-        "stdout_sha256": stdout_sha,
     }
+
+    if measure_mem:
+        mf = _RE_PEAK_FOOTPRINT.search(stderr_txt)
+        mr = _RE_MAX_RSS.search(stderr_txt)
+        if mf:
+            rec["peak_footprint_mb"] = round(int(mf.group(1)) / 1048576.0, 1)
+        if mr:
+            rec["max_rss_mb"] = round(int(mr.group(1)) / 1048576.0, 1)
+        if vm0 and vm1:
+            rec["host_avail_before_mb"] = round(vm0["avail_bytes"] / 1048576.0, 1)
+            rec["host_avail_after_mb"] = round(vm1["avail_bytes"] / 1048576.0, 1)
+            rec["compressor_delta_mb"] = round((vm1["compressor_bytes"] - vm0["compressor_bytes"]) / 1048576.0, 1)
+            rec["swapouts_delta"] = max(0, vm1["swapouts"] - vm0["swapouts"])
+
     if proc.returncode != 0:
-        rec["error"] = stderr_txt.strip().splitlines()[-1] if stderr_txt.strip() else f"exit {proc.returncode}"
+        err_lines = [ln.strip() for ln in stderr_txt.splitlines() if ln.strip() and "real" not in ln and "maximum resident" not in ln and "peak memory" not in ln and "instructions" not in ln and "cycles" not in ln and "reclaims" not in ln and "faults" not in ln and "swaps" not in ln and "block" not in ln and "messages" not in ln and "signals" not in ln and "context switches" not in ln]
+        err_msg = err_lines[-1] if err_lines else f"exit {proc.returncode}"
+        rec["error"] = err_msg
+        rec["status"] = _classify_error(err_msg)
+        rec["stdout_sha256"] = None
         return rec
+
+    # Only hash non-empty successful stdout so failed/empty runs can never compare equal.
+    rec["stdout_sha256"] = hashlib.sha256(proc.stdout).hexdigest() if len(proc.stdout) > 0 else None
 
     ml = _RE_LOAD.search(stderr_txt)
     if ml:
@@ -269,6 +351,74 @@ def run_q4m(
     return rec
 
 
+def _start_ready_server(
+    binary: str, base_args: List[str], timeout_s: float = 240.0
+) -> Tuple[subprocess.Popen, Dict[str, Any], List[str]]:
+    """Launches --serve with --port 0 --ready-fd and drains stderr continuously."""
+    r_fd, w_fd = os.pipe()
+    os.set_inheritable(w_fd, True)
+    stderr_lines: List[str] = []
+
+    cmd = [binary] + base_args + ["--serve", "--port", "0", "--ready-fd", str(w_fd)]
+    proc = subprocess.Popen(
+        cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, pass_fds=(w_fd,)
+    )
+    os.close(w_fd)
+
+    def _drain() -> None:
+        assert proc.stderr is not None
+        for raw in proc.stderr:
+            stderr_lines.append(raw.decode("utf-8", errors="replace").rstrip())
+            if len(stderr_lines) > 200:
+                del stderr_lines[:-200]
+
+    th = threading.Thread(target=_drain, daemon=True)
+    th.start()
+
+    buf = b""
+    deadline = time.monotonic() + timeout_s
+    try:
+        while time.monotonic() < deadline:
+            rem = max(0.05, min(0.5, deadline - time.monotonic()))
+            rlist, _, _ = select.select([r_fd], [], [], rem)
+            if rlist:
+                chunk = os.read(r_fd, 4096)
+                if not chunk:
+                    break
+                buf += chunk
+                if b"\n" in buf:
+                    break
+            elif proc.poll() is not None:
+                break
+    finally:
+        os.close(r_fd)
+
+    if b"\n" not in buf:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        th.join(timeout=2)
+        raise RuntimeError("server failed readiness: " + " | ".join(stderr_lines[-5:]))
+
+    ready = json.loads(buf.split(b"\n", 1)[0].decode("utf-8"))
+    return proc, ready, stderr_lines
+
+
+def _http_json(
+    port: int, method: str, path: str, body: Optional[Dict[str, Any]] = None, timeout: int = 300
+) -> Dict[str, Any]:
+    url = f"http://127.0.0.1:{port}{path}"
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    headers = {"Content-Type": "application/json"} if data is not None else {}
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
 # ---------------------------------------------------------------------------
 # Experiments
 # ---------------------------------------------------------------------------
@@ -294,7 +444,7 @@ def exp_ctx(args: argparse.Namespace) -> List[Dict[str, Any]]:
                 "--prompt", prompt_text,
             ]
             print(f"[ctx] kv={kv} bucket={label}...", flush=True)
-            r = run_q4m(args.binary, cmd)
+            r = run_q4m(args.binary, cmd, measure_mem=True)
             r["experiment"] = "ctx"
             r["kv_mode"] = kv
             r["bucket"] = label
@@ -302,9 +452,9 @@ def exp_ctx(args: argparse.Namespace) -> List[Dict[str, Any]]:
             r["profile"] = args.profile
             rows.append(r)
             print(
-                f"      rc={r['rc']} prefill={r.get('prefill_tokens','?')}@{r.get('prefill_tps','?')} tok/s "
+                f"      status={r['status']} prefill={r.get('prefill_tokens','?')}@{r.get('prefill_tps','?')} tok/s "
                 f"decode={r.get('decode_tokens','?')}@{r.get('decode_tps','?')} tok/s "
-                f"gpu={r.get('gpu_mb','?')} MB",
+                f"gpu={r.get('gpu_mb','?')} MB peak={r.get('peak_footprint_mb','?')} MB",
                 flush=True,
             )
     return rows
@@ -327,7 +477,7 @@ def exp_kvram(args: argparse.Namespace) -> List[Dict[str, Any]]:
                 "--prompt", "Hello",
             ]
             print(f"[kvram] kv={kv} max_ctx={c}...", flush=True)
-            r = run_q4m(args.binary, cmd)
+            r = run_q4m(args.binary, cmd, measure_mem=True)
             r["experiment"] = "kvram"
             r["kv_mode"] = kv
             r["requested_max_ctx"] = c
@@ -335,34 +485,64 @@ def exp_kvram(args: argparse.Namespace) -> List[Dict[str, Any]]:
             r["profile"] = args.profile
             rows.append(r)
             print(
-                f"        rc={r['rc']} gpu={r.get('gpu_mb', r.get('load_gpu_mb', 'FAIL'))} MB "
+                f"        status={r['status']} gpu={r.get('gpu_mb', r.get('load_gpu_mb', 'FAIL'))} MB "
                 f"err={r.get('error', '')}",
                 flush=True,
             )
     return rows
 
 
-def _free_loopback_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
+def exp_longctx(args: argparse.Namespace) -> List[Dict[str, Any]]:
+    """Genuinely populated long-context capacity & decode runs (32K..124K)."""
+    rows: List[Dict[str, Any]] = []
+    kv_modes = args.longctx_kv_modes.split(",")
+    # (target_prompt_tokens, configured_max_ctx, label)
+    default_points = [
+        (31000, 32768, "32k"),
+        (63000, 65536, "64k"),
+        (95000, 98304, "96k"),
+        (124000, 131072, "128k"),
+    ]
+    if args.longctx_points:
+        wanted = set(args.longctx_points.split(","))
+        points = [p for p in default_points if p[2] in wanted]
+    else:
+        points = default_points
 
-
-def _http_json(port: int, method: str, path: str, body: Optional[Dict[str, Any]] = None, timeout: int = 300) -> Dict[str, Any]:
-    url = f"http://127.0.0.1:{port}{path}"
-    data = json.dumps(body).encode("utf-8") if body is not None else None
-    headers = {"Content-Type": "application/json"} if data is not None else {}
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    for kv in kv_modes:
+        for target_tok, max_ctx, label in points:
+            prompt_text = build_context_prompt(target_tok)
+            cmd = [
+                "--model", args.model,
+                "--profile", args.profile,
+                "--max-ctx", str(max_ctx),
+                "--kv-cache", kv,
+                "--no-think",
+                "--temp", "0",
+                "--max-tokens", str(args.longctx_decode_tokens),
+                "--prompt", prompt_text,
+            ]
+            print(f"[longctx] kv={kv} target={label} (max_ctx={max_ctx})...", flush=True)
+            r = run_q4m(args.binary, cmd, measure_mem=True, timeout_s=3600)
+            r["experiment"] = "longctx"
+            r["kv_mode"] = kv
+            r["bucket"] = label
+            r["requested_max_ctx"] = max_ctx
+            r["model"] = os.path.basename(args.model)
+            r["profile"] = args.profile
+            rows.append(r)
+            print(
+                f"          status={r['status']} prefill={r.get('prefill_tokens','?')}@{r.get('prefill_tps','?')} tok/s "
+                f"decode={r.get('decode_tokens','?')}@{r.get('decode_tps','?')} tok/s "
+                f"gpu={r.get('gpu_mb','?')} MB peak={r.get('peak_footprint_mb','?')} MB "
+                f"swapouts={r.get('swapouts_delta','?')} err={r.get('error','')}",
+                flush=True,
+            )
+    return rows
 
 
 def exp_ssd(args: argparse.Namespace) -> List[Dict[str, Any]]:
-    """Measures pure inference-time SSD read/write wear against a warm --serve instance.
-
-    Isolates F_NOCACHE Engram streaming I/O from initial model weight upload.
-    """
+    """Measures warm-server SSD I/O telemetry with exact gpu_resident_bytes and Engram deltas."""
     rows: List[Dict[str, Any]] = []
     configs: List[Tuple[str, List[str]]] = [
         ("zero_ram_native", ["--engram-cache-mb", "0"]),
@@ -379,19 +559,20 @@ def exp_ssd(args: argparse.Namespace) -> List[Dict[str, Any]]:
     ]
 
     for label, extra in configs:
-        port = _free_loopback_port()
-        cmd = [
-            args.binary,
+        base_args = [
             "--model", args.model,
             "--profile", args.profile,
             "--max-ctx", "8192",
             "--kv-cache", "nvfp4",
             "--no-think",
             "--temp", "0",
-            "--serve",
-            "--port", str(port),
         ] + extra
-        srv = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        try:
+            srv, ready, _stderr = _start_ready_server(args.binary, base_args)
+        except Exception as exc:
+            rows.append({"experiment": "ssd", "config": label, "rc": 1, "status": "failed", "error": str(exc)})
+            continue
+        port = int(ready["port"])
         try:
             # Wait for eager load to complete.
             deadline = time.monotonic() + 180.0
@@ -408,11 +589,9 @@ def exp_ssd(args: argparse.Namespace) -> List[Dict[str, Any]]:
                     pass
                 time.sleep(0.5)
             if not health0:
-                err_txt = srv.stderr.read().decode("utf-8", errors="replace") if srv.stderr else ""
-                rows.append({"experiment": "ssd", "config": label, "rc": 1, "error": err_txt[-200:]})
+                rows.append({"experiment": "ssd", "config": label, "rc": 1, "status": "failed", "error": "health not loaded"})
                 continue
 
-            # Let OS background I/O settle after model load.
             time.sleep(1.5)
             for wname, prompt_txt, max_tok in workloads:
                 print(f"[ssd] {label} / {wname} (warm server)...", flush=True)
@@ -435,6 +614,9 @@ def exp_ssd(args: argparse.Namespace) -> List[Dict[str, Any]]:
                 wall_s = time.monotonic() - t0
                 ssd1 = read_io_block_stats()
                 h_after = _http_json(port, "GET", "/health", timeout=10)
+                gpu_bytes = h_after.get("gpu_resident_bytes")
+                if not isinstance(gpu_bytes, int) or gpu_bytes <= 0:
+                    raise RuntimeError(f"missing or invalid gpu_resident_bytes in /health: {gpu_bytes}")
                 usage = resp.get("usage", {})
                 r: Dict[str, Any] = {
                     "experiment": "ssd",
@@ -442,13 +624,17 @@ def exp_ssd(args: argparse.Namespace) -> List[Dict[str, Any]]:
                     "workload": wname,
                     "model": os.path.basename(args.model),
                     "rc": 0,
+                    "status": "ok",
                     "wall_s": round(wall_s, 3),
                     "prompt_tokens": usage.get("prompt_tokens", 0),
                     "completion_tokens": usage.get("completion_tokens", 0),
                     "prefill_tps": h_after.get("last_prefill_tps", 0.0),
                     "decode_tps": h_after.get("last_decode_tps", 0.0),
-                    "gpu_mb": h_after.get("gpu_resident_mb", 0.0),
+                    "gpu_resident_bytes": gpu_bytes,
+                    "gpu_mb": round(gpu_bytes / 1048576.0, 1),
                     "engram_type": h_after.get("engram_type", ""),
+                    "engram_rows_delta": max(0, h_after.get("engram_rows_read", 0) - h_before.get("engram_rows_read", 0)),
+                    "engram_bytes_delta": max(0, h_after.get("engram_bytes_read", 0) - h_before.get("engram_bytes_read", 0)),
                     "engram_cache_hits": max(0, h_after.get("engram_cache_hits", 0) - h_before.get("engram_cache_hits", 0)),
                     "engram_cache_misses": max(0, h_after.get("engram_cache_misses", 0) - h_before.get("engram_cache_misses", 0)),
                     "engram_cache_bytes": h_after.get("engram_cache_bytes", 0),
@@ -459,10 +645,9 @@ def exp_ssd(args: argparse.Namespace) -> List[Dict[str, Any]]:
                 }
                 rows.append(r)
                 print(
-                    f"      rc=0 prefill={r['prefill_tps']} dec={r['decode_tps']} "
-                    f"hits={r['engram_cache_hits']} misses={r['engram_cache_misses']} "
-                    f"ssd_rd_MB={round(r['ssd_read_bytes']/1e6, 2)} "
-                    f"ssd_wr_MB={round(r['ssd_write_bytes']/1e6, 3)}",
+                    f"      rc=0 gpu={r['gpu_mb']} MB prefill={r['prefill_tps']} dec={r['decode_tps']} "
+                    f"engram_rows={r['engram_rows_delta']} hits={r['engram_cache_hits']} misses={r['engram_cache_misses']} "
+                    f"ssd_rd_MB={round(r['ssd_read_bytes']/1e6, 2)} ssd_wr_MB={round(r['ssd_write_bytes']/1e6, 3)}",
                     flush=True,
                 )
         finally:
@@ -475,10 +660,41 @@ def exp_ssd(args: argparse.Namespace) -> List[Dict[str, Any]]:
     return rows
 
 
-def exp_ppl(args: argparse.Namespace) -> List[Dict[str, Any]]:
+def exp_ppl(args: argparse.Namespace, long_mode: bool = False) -> List[Dict[str, Any]]:
     if not args.ppl_file or not os.path.exists(args.ppl_file):
         raise SystemExit(f"--ppl-file not found: {args.ppl_file}")
     rows: List[Dict[str, Any]] = []
+    if long_mode:
+        # Streaming long-window PPL past 2,048 tokens so QSA top-2048 sparse selection is active.
+        windows = [int(x) for x in args.longppl_ctxs.split(",")]
+        kv_list = ["f32", "f16", "nvfp4"]
+        for w in windows:
+            for kv in kv_list:
+                label = f"long_{w}_{kv}"
+                cmd = [
+                    "--model", args.model,
+                    "--profile", args.profile,
+                    "--max-ctx", str(max(args.max_ctx, w)),
+                    "--kv-cache", kv,
+                    "--ppl", args.ppl_file,
+                    "--ppl-ctx", str(w),
+                    "--ppl-max-tokens", str(args.longppl_max_tokens),
+                ]
+                print(f"[longppl] {label}...", flush=True)
+                r = run_q4m(args.binary, cmd, measure_mem=True, timeout_s=3600)
+                r["experiment"] = "longppl"
+                r["config"] = label
+                r["kv_mode"] = kv
+                r["ppl_window"] = w
+                r["model"] = os.path.basename(args.model)
+                rows.append(r)
+                print(
+                    f"          status={r['status']} ppl={r.get('ppl','?')} nll={r.get('nll','?')} "
+                    f"scored={r.get('ppl_scored','?')} peak={r.get('peak_footprint_mb','?')} MB",
+                    flush=True,
+                )
+        return rows
+
     configs: List[Tuple[str, str, List[str]]] = [
         ("native_f32", args.model, ["--kv-cache", "f32"]),
         ("native_f16", args.model, ["--kv-cache", "f16"]),
@@ -501,13 +717,14 @@ def exp_ppl(args: argparse.Namespace) -> List[Dict[str, Any]]:
             "--ppl-max-tokens", str(args.ppl_max_tokens),
         ] + extra
         print(f"[ppl] {label} ({os.path.basename(model_path)})...", flush=True)
-        r = run_q4m(args.binary, cmd)
+        r = run_q4m(args.binary, cmd, measure_mem=True)
         r["experiment"] = "ppl"
         r["config"] = label
+        r["ppl_window"] = args.ppl_ctx
         r["model"] = os.path.basename(model_path)
         rows.append(r)
         print(
-            f"      rc={r['rc']} ppl={r.get('ppl','?')} nll={r.get('nll','?')} "
+            f"      status={r['status']} ppl={r.get('ppl','?')} nll={r.get('nll','?')} "
             f"gpu={r.get('load_gpu_mb','?')} MB engram={r.get('engram_type','?')}",
             flush=True,
         )
@@ -520,12 +737,12 @@ def exp_spec(args: argparse.Namespace) -> List[Dict[str, Any]]:
         ("code_refactor", CODE_REFACTOR_PROMPT),
         ("tech_prose", PROSE_SYSTEMS_PROMPT),
     ]
-    # Primary model: N-gram sweep
     primary_modes: List[Tuple[str, List[str]]] = [
         ("baseline", []),
         ("ngram_4", ["--spec-ngram", "4"]),
         ("ngram_6", ["--spec-ngram", "6"]),
         ("ngram_8", ["--spec-ngram", "8"]),
+        ("ngram_6_fixed", ["--spec-ngram", "6", "--no-adaptive-ngram"]),
     ]
     models_to_run: List[Tuple[str, str, List[Tuple[str, List[str]]]]] = [
         ("primary", args.model, primary_modes),
@@ -541,16 +758,14 @@ def exp_spec(args: argparse.Namespace) -> List[Dict[str, Any]]:
         ]
         models_to_run.append(("mtp", args.mtp_model, mtp_modes))
 
+    reps = max(1, int(args.repeats))
     for mtag, model_path, modes in models_to_run:
         for wname, prompt in workloads:
             base_sha: Optional[str] = None
             base_tps: Optional[float] = None
             for mlabel, extra in modes:
-                # Run twice for steady warm-cache timing, keep median/second run
-                # (first run warms GGUF pages if switching models).
-                reps = 2 if args.repeats >= 2 else 1
-                best_r: Optional[Dict[str, Any]] = None
-                for rep in range(reps):
+                trials: List[Dict[str, Any]] = []
+                for _ in range(reps):
                     cmd = [
                         "--model", model_path,
                         "--profile", args.profile,
@@ -561,26 +776,51 @@ def exp_spec(args: argparse.Namespace) -> List[Dict[str, Any]]:
                         "--max-tokens", str(args.spec_tokens),
                         "--prompt", prompt,
                     ] + extra
-                    r = run_q4m(args.binary, cmd)
-                    best_r = r
-                assert best_r is not None
-                r = best_r
+                    trials.append(run_q4m(args.binary, cmd))
+
+                ok_trials = [t for t in trials if t["rc"] == 0 and t.get("stdout_sha256") and t.get("decode_tokens", 0) > 0]
+                if not ok_trials:
+                    r = dict(trials[-1])
+                    r["trials_count"] = len(trials)
+                    r["greedy_exact_match"] = False
+                else:
+                    # Pick median decode_tps trial while preserving all trial numbers.
+                    ok_sorted = sorted(ok_trials, key=lambda t: t.get("decode_tps", 0.0))
+                    med_idx = len(ok_sorted) // 2
+                    r = dict(ok_sorted[med_idx])
+                    r["trials_count"] = len(trials)
+                    r["trial_decode_tps"] = [t.get("decode_tps", 0.0) for t in ok_trials]
+                    r["trial_prefill_tps"] = [t.get("prefill_tps", 0.0) for t in ok_trials]
+                    r["decode_tps_median"] = round(statistics.median(r["trial_decode_tps"]), 2)
+                    r["decode_tps_min"] = round(min(r["trial_decode_tps"]), 2)
+                    r["decode_tps_max"] = round(max(r["trial_decode_tps"]), 2)
+                    r["all_trials_identical_sha"] = len({t["stdout_sha256"] for t in ok_trials}) == 1
+
                 if mlabel == "baseline":
-                    base_sha = r.get("stdout_sha256")
-                    base_tps = r.get("decode_tps")
+                    if r["rc"] == 0 and r.get("stdout_sha256"):
+                        base_sha = r["stdout_sha256"]
+                        base_tps = r.get("decode_tps_median", r.get("decode_tps"))
                 r["experiment"] = "spec"
                 r["model_tag"] = mtag
                 r["model"] = os.path.basename(model_path)
                 r["workload"] = wname
                 r["mode"] = mlabel
-                r["greedy_exact_match"] = (r.get("stdout_sha256") == base_sha) if base_sha else False
-                if base_tps and r.get("decode_tps"):
-                    r["speedup_vs_base"] = round(r["decode_tps"] / base_tps, 3)
+                r["greedy_exact_match"] = bool(
+                    r["rc"] == 0
+                    and r.get("stdout_bytes", 0) > 0
+                    and r.get("stdout_sha256") is not None
+                    and base_sha is not None
+                    and r["stdout_sha256"] == base_sha
+                    and r.get("all_trials_identical_sha", True)
+                )
+                med_tps = r.get("decode_tps_median", r.get("decode_tps"))
+                if base_tps and med_tps:
+                    r["speedup_vs_base"] = round(med_tps / base_tps, 3)
                 rows.append(r)
                 print(
-                    f"[spec] {mtag}/{wname}/{mlabel}: rc={r['rc']} dec={r.get('decode_tps','?')} tok/s "
-                    f"({r.get('speedup_vs_base','?')}x) acc={r.get('spec_accept_rate',0)}% "
-                    f"exact={r['greedy_exact_match']}",
+                    f"[spec] {mtag}/{wname}/{mlabel} (n={reps}): status={r['status']} "
+                    f"dec={r.get('decode_tps','?')} tok/s ({r.get('speedup_vs_base','?')}x) "
+                    f"acc={r.get('spec_accept_rate',0)}% exact={r['greedy_exact_match']}",
                     flush=True,
                 )
     return rows
@@ -593,65 +833,79 @@ def write_outputs(out_prefix: Path, host: Dict[str, Any], rows: List[Dict[str, A
     payload = {"host": host, "rows": rows}
     json_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
-    # Collect union of keys in stable order for CSV
     keys: List[str] = []
     for r in rows:
         for k in r.keys():
             if k not in keys:
                 keys.append(k)
     with csv_path.open("w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=["host_label", "git_sha", "chip"] + keys)
+        w = csv.DictWriter(f, fieldnames=keys)
         w.writeheader()
         for r in rows:
-            flat = {"host_label": host["host_label"], "git_sha": host.get("git_sha", "unknown"), "chip": host["chip"]}
-            flat.update(r)
+            flat = {k: (json.dumps(v) if isinstance(v, (list, dict)) else v) for k, v in r.items()}
             w.writerow(flat)
     print(f"Wrote {json_path} and {csv_path} ({len(rows)} rows)", flush=True)
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Reproducible qwen4-metal benchmark runner")
+    ap = argparse.ArgumentParser(description="qwen4-metal reproducible hardware benchmark suite")
     ap.add_argument("--binary", default="./build/qwen4-metal")
     ap.add_argument("--model", required=True)
-    ap.add_argument("--mtp-model", default="")
+    ap.add_argument("--profile", required=True, choices=["studio", "macbook", "m1-32gb"])
+    ap.add_argument("--host-label", default="")
     ap.add_argument("--ple-gguf", default="")
-    ap.add_argument("--profile", required=True)
+    ap.add_argument("--mtp-model", default="")
+    ap.add_argument("--ppl-file", default="")
+    ap.add_argument("--exp", default="ctx,kvram,ssd,spec",
+                    help="Comma-separated experiments: ctx,kvram,longctx,ssd,ppl,longppl,spec")
     ap.add_argument("--max-ctx", type=int, default=32768)
-    ap.add_argument("--exp", required=True, help="Comma list from: ctx,kvram,ssd,ppl,spec")
+    ap.add_argument("--decode-tokens", type=int, default=128)
     ap.add_argument("--ctx-buckets", default="")
     ap.add_argument("--ctx-kv-modes", default="nvfp4")
     ap.add_argument("--kvram-ctxs", default="4096,16384,32768,65536,131072")
-    ap.add_argument("--decode-tokens", type=int, default=64)
-    ap.add_argument("--spec-tokens", type=int, default=128)
-    ap.add_argument("--repeats", type=int, default=2)
-    ap.add_argument("--ppl-file", default=os.path.expanduser("~/qwen4-benchmarks/wikitext2_test.txt"))
+    ap.add_argument("--longctx-kv-modes", default="nvfp4")
+    ap.add_argument("--longctx-points", default="32k,64k,96k,128k")
+    ap.add_argument("--longctx-decode-tokens", type=int, default=32)
     ap.add_argument("--ppl-ctx", type=int, default=2048)
     ap.add_argument("--ppl-max-tokens", type=int, default=4096)
-    ap.add_argument("--host-label", default="", help="Neutral host label for output artifacts (default: chip slug)")
+    ap.add_argument("--longppl-ctxs", default="4096,8192")
+    ap.add_argument("--longppl-max-tokens", type=int, default=8192)
+    ap.add_argument("--spec-tokens", type=int, default=128)
+    ap.add_argument("--repeats", type=int, default=3)
+    ap.add_argument("--allow-failures", action="store_true")
     ap.add_argument("--out", required=True, help="Output path prefix (writes .json and .csv)")
     args = ap.parse_args()
 
-    host = get_host_info(args.host_label)
-    print(f"Host: {host['chip']} ({host['gpu_cores']} GPU cores, {host['ram_gib']} GiB, macOS {host['macos_version']})", flush=True)
-
-    all_rows: List[Dict[str, Any]] = []
+    host = get_host_info(args.host_label, binary=args.binary)
     exps = [e.strip() for e in args.exp.split(",") if e.strip()]
-    dispatch = {
-        "ctx": exp_ctx,
-        "kvram": exp_kvram,
-        "ssd": exp_ssd,
-        "ppl": exp_ppl,
-        "spec": exp_spec,
-    }
-    for e in exps:
-        if e not in dispatch:
-            raise SystemExit(f"Unknown experiment: {e}")
-        all_rows.extend(dispatch[e](args))
-        # Checkpoint after every experiment so partial progress is durable.
-        write_outputs(Path(args.out), host, all_rows)
+    rows: List[Dict[str, Any]] = []
+    out_prefix = Path(args.out)
 
+    for e in exps:
+        if e == "ctx":
+            rows.extend(exp_ctx(args))
+        elif e == "kvram":
+            rows.extend(exp_kvram(args))
+        elif e == "longctx":
+            rows.extend(exp_longctx(args))
+        elif e == "ssd":
+            rows.extend(exp_ssd(args))
+        elif e == "ppl":
+            rows.extend(exp_ppl(args, long_mode=False))
+        elif e == "longppl":
+            rows.extend(exp_ppl(args, long_mode=True))
+        elif e == "spec":
+            rows.extend(exp_spec(args))
+        else:
+            raise SystemExit(f"Unknown experiment: {e}")
+        write_outputs(out_prefix, host, rows)
+
+    unexpected_failures = [r for r in rows if r.get("status") == "failed"]
+    if unexpected_failures and not args.allow_failures:
+        print(f"ERROR: {len(unexpected_failures)} unexpected benchmark failures", file=sys.stderr)
+        return 1
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())

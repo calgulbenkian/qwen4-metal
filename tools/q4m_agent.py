@@ -503,7 +503,8 @@ class Q4MAgent:
                  repair_max_cmds=4, repair_timeout_s=120, max_tokens=4096,
                  plan_max_tokens=2048, compact_ratio=.75, plan_think=True,
                  temperature=.1, verbose=True, events=None, control=None,
-                 require_approval=False, no_disk_artifacts=False, default_verify_id=None):
+                 require_approval=False, no_disk_artifacts=False, default_verify_id=None,
+                 fallback_recovery=True):
         self.client = client
         self.broker = broker
         self.max_steps_per_task = max_steps_per_task
@@ -523,6 +524,7 @@ class Q4MAgent:
         self.require_approval = require_approval
         self.no_disk_artifacts = no_disk_artifacts
         self.default_verify_id = default_verify_id
+        self.fallback_recovery = fallback_recovery
         self.tools = AGENT_TOOLS + ([SHELL_TOOL] if broker.allow_unsafe_shell else [])
         self.state = TaskStateRecord(evidence=broker.evidence)
         self.deadline = None
@@ -781,7 +783,7 @@ class Q4MAgent:
         if "<tool_call>" in (content or ""):
             if calls != [] or reason != "stop":
                 return [], "Unexpected raw tool tag"
-            calls = extract_fallback_tool_calls(content, step)
+            calls = extract_fallback_tool_calls(content, step) if self.fallback_recovery else []
             if not calls:
                 return [], "No complete structured call"
         if reason == "tool_calls" and not calls:
@@ -1043,6 +1045,7 @@ def parse_args(argv=None):
     p.add_argument("--cmd-timeout", type=int, default=60)
     p.add_argument("--temp", type=float, default=.1)
     p.add_argument("--no-plan-think", action="store_true")
+    p.add_argument("--no-fallback-recovery", action="store_true")
     p.add_argument("--report-json")
     p.add_argument("--quiet", action="store_true")
     return p.parse_args(argv)
@@ -1095,7 +1098,8 @@ def main(argv=None):
                 plan_think=not args.no_plan_think, temperature=args.temp, verbose=not args.quiet,
                 events=events, control=control, require_approval=args.require_approval,
                 no_disk_artifacts=args.no_disk_artifacts,
-                default_verify_id=profiles[0].id if profiles else None)
+                default_verify_id=profiles[0].id if profiles else None,
+                fallback_recovery=not args.no_fallback_recovery)
             if args.workbench_brief:
                 if (not args.goal_stdin or not args.no_disk_artifacts or args.allow_unsafe_shell
                         or args.plan_json or args.final_verify or len(profiles) != 1):

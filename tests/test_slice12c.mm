@@ -114,6 +114,7 @@ void cli() {
         std::vector<std::string> args{g_bin, "--model", g_unmerged_path, "--serve", "--lazy-load",
                                       "--port", "0", "--profile", "macbook", "--max-ctx", "512",
                                       "--max-gpu-gb", "1", "--min-free-gb", "0",
+                                      "--turn-snap-mb", "0", "--no-adaptive-ngram",
                                       "--ready-fd", std::to_string(ready[1]), "--auth-token-fd", std::to_string(auth[0])};
         std::vector<char*> av;
         for (auto& arg : args) av.push_back(arg.data());
@@ -150,6 +151,10 @@ void cli() {
                 CHECK(request("Authorization: Bearer " + token + "\r\n").status ==
                       (path == "/v1/chat/completions" ? 400 : 200));
             }
+            const auto hresp = s7_http(port, "GET", "/health", "", "Authorization: Bearer " + token + "\r\n");
+            json::Value hv;
+            CHECK(hresp.status == 200 && json::parse(hresp.body, &hv, nullptr));
+            CHECK(hv.find("turn_snap_max_host_bytes") && jnum(hv.find("turn_snap_max_host_bytes")) == 0);
         } else CHECK(line.empty());
         if (!token.empty() || !line.empty()) kill(pid, SIGTERM);
         int status = 0;
