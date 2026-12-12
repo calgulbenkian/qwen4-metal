@@ -23,9 +23,9 @@ if __name__ == "__main__":
     sys.dont_write_bytecode = True
 
 if __package__:
-    from .q4m_broker import VerifyCommand, WorkspaceBroker, path_parts
+    from .q4m_broker import StaleRevision, VerifyCommand, WorkspaceBroker, path_parts
 else:
-    from q4m_broker import VerifyCommand, WorkspaceBroker, path_parts
+    from q4m_broker import StaleRevision, VerifyCommand, WorkspaceBroker, path_parts
 
 # Kept strictly identical across all build tasks so Slice 7's single-slot
 # host-RAM prefix snapshot (>= 64 tokens) hits on every task switch.
@@ -527,6 +527,7 @@ class Q4MAgent:
         self.state = TaskStateRecord(evidence=broker.evidence)
         self.deadline = None
         self.remaining_commands = None
+        self.reviewed_files = None
         self.previous_cap = False
         self.repair_failures = set()
 
@@ -536,11 +537,14 @@ class Q4MAgent:
         if self.deadline is not None and time.monotonic() >= self.deadline:
             raise TimeoutError
 
-    def _approve(self, tool):
+    def _approve(self, tool, path=None):
         if not self.require_approval:
             return True
         aid = secrets.token_hex(8)
-        self.events.emit("approval.required", id=aid, tool=tool)
+        detail = {}
+        if self.reviewed_files is not None and path is not None:
+            detail["file_index"] = sorted(self.reviewed_files, key=str.encode).index(path)
+        self.events.emit("approval.required", id=aid, tool=tool, **detail)
         while True:
             decision = self.control.poll(aid)
             if self.control.cancelled:
@@ -683,11 +687,16 @@ class Q4MAgent:
     def _tool(self, name, args, task):
         if name in ("run_verify", "run_cmd"):
             return self._command(name, args)
+        if self.reviewed_files is not None:
+            if name == "list_files":
+                return {"files": sorted(self.reviewed_files)}
+            if args.get("path") not in self.reviewed_files:
+                return {"error": "outside reviewed scope"}
         if name in ("write_file", "edit_file"):
             path = args["path"]
             if task["files"] and path not in task["files"]:
                 return {"error": "outside task scope"}
-            if not self._approve(name):
+            if not self._approve(name, path):
                 return {"error": "declined"}
             self._check()
             result = getattr(self.broker, name)(**args)
@@ -955,7 +964,10 @@ class Q4MAgent:
         self.state.goal = goal
         self.state.constraints = {k: health.get(k) for k in ("kv_cache", "turn_snap_max_host_bytes")}
         self.state.constraints["max_ctx"] = self.tel.max_ctx
-        if plan_file:
+        if self.reviewed_files is not None:
+            raw = [dict(id="T1", title="Implement the reviewed brief", files=sorted(self.reviewed_files),
+                        verify_id=self.default_verify_id)]
+        elif plan_file:
             with open(plan_file, encoding="utf-8") as f:
                 raw = extract_plan_tasks(f.read(), goal)
         else:
@@ -1011,6 +1023,8 @@ def parse_args(argv=None):
     goals.add_argument("--goal-stdin", action="store_true")
     p.add_argument("--base-url", default="http://127.0.0.1:8484")
     p.add_argument("--plan-json")
+    p.add_argument("--workbench-brief", action="store_true",
+                   help="Read a revision-bound local brief on stdin and restrict tools to its reviewed scope")
     p.add_argument("--final-verify", help="Trusted operator command parsed as fixed argv")
     p.add_argument("--verify-cmd", action="append", default=[], metavar="ID=ARGV_JSON")
     p.add_argument("--allow-unsafe-shell", action="store_true")
@@ -1082,6 +1096,26 @@ def main(argv=None):
                 events=events, control=control, require_approval=args.require_approval,
                 no_disk_artifacts=args.no_disk_artifacts,
                 default_verify_id=profiles[0].id if profiles else None)
+            if args.workbench_brief:
+                if (not args.goal_stdin or not args.no_disk_artifacts or args.allow_unsafe_shell
+                        or args.plan_json or args.final_verify or len(profiles) != 1):
+                    raise ValueError("invalid workbench options")
+                brief = json.loads(goal)
+                goal = brief["goal"]
+                files = brief["revisions"]
+                if (not isinstance(goal, str) or not goal.strip() or not isinstance(files, dict)
+                        or not 1 <= len(files) <= 32 or type(brief["seconds"]) is not int
+                        or type(brief["commands"]) is not int or min(brief["commands"], brief["seconds"]) < 1):
+                    raise ValueError("invalid brief")
+                for path in files:
+                    path_parts(path)
+                broker.bind_revisions(files)
+                agent.reviewed_files = files
+                agent.remaining_commands = brief["commands"]
+                agent.deadline = client.deadline = time.monotonic() + brief["seconds"]
+                # Exclude every default project command in workbench mode.
+                cmd = profiles[0]
+                broker.commands = {cmd.id: VerifyCommand(cmd.id, [*cmd.argv, *sorted(files)], cmd.id, cmd.timeout_s)}
             tel = agent.run(goal, plan_file=args.plan_json, final_verify=args.final_verify)
             report = json.dumps(tel.to_dict(), indent=2)
             if args.report_json and not args.no_disk_artifacts:
@@ -1095,6 +1129,14 @@ def main(argv=None):
                 status = "verified"
     except Cancelled:
         status = "cancelled"
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        if args.workbench_brief:
+            status = {409: "busy", 503: "memory"}.get(exc.code, "failed")
+        if not args.quiet:
+            print(f"Run failed ({type(exc).__name__})", file=sys.stderr)
+    except StaleRevision:
+        status = "stale_revision"
     except KeyboardInterrupt:
         status = "interrupted"
     except Exception as exc:

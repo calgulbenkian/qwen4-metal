@@ -1,0 +1,145 @@
+import Foundation
+import Security
+
+enum FactProvenance: String, Codable { case userProvided, locallyObserved, inferred, confirmed }
+
+struct BriefFact: Codable {
+    var text: String
+    var provenance: FactProvenance
+}
+
+struct Budget: Codable, Equatable {
+    var maxTurns = 8
+    var maxCommands = 4
+    var timeoutSeconds = 180
+}
+
+enum PacketKind: String, CaseIterable, Codable {
+    case architectureDecision, algorithmAnalysis, interfaceDesign, implementationProposal, testDesign, independentReview
+}
+
+struct BriefDocument {
+    let originalRequest: String
+    var objective: String
+    var objectiveSource: FactProvenance = .userProvided
+    var deliverables: [String] = []
+    var workspacePath: String
+    var allowedPaths: [String] = []
+    var forbiddenActions = ["Shell", "Network", "Outside selected files"]
+    var knownFacts: [BriefFact] = []
+    var assumptions: [BriefFact] = []
+    var openQuestions: [String] = []
+    var acceptanceCriteria: [String] = []
+    var verifyIDs = ["text"]
+    var budget = Budget()
+    var exportPolicy = Set(PacketKind.allCases)
+
+    var goal: String {
+        let factTexts = knownFacts.map { $0.text }
+        let assumptionTexts = assumptions.map { $0.text }
+        var lines: [String] = [objective]
+        lines.append("Deliverables: " + deliverables.joined(separator: ", "))
+        lines.append("Forbidden: " + forbiddenActions.joined(separator: ", "))
+        lines.append("Facts: " + factTexts.joined(separator: ", "))
+        lines.append("Assumptions: " + assumptionTexts.joined(separator: ", "))
+        lines.append("Acceptance: " + acceptanceCriteria.joined(separator: ", "))
+        return lines.joined(separator: "\n")
+    }
+}
+
+enum HostProfileSpec: String, CaseIterable, Codable {
+    case m1 = "m1-32gb", macbook, studio
+
+    static func detect(bytes: UInt64) -> Self {
+        switch bytes >> 30 {
+        case 0...36: return .m1
+        case 37...64: return .macbook
+        default: return .studio
+        }
+    }
+
+    static var current: Self {
+        var bytes: UInt64 = 0
+        var size = MemoryLayout.size(ofValue: bytes)
+        guard sysctlbyname("hw.memsize", &bytes, &size, nil, 0) == 0 else { return .studio }
+        return detect(bytes: bytes)
+    }
+
+    var context: Int { self == .m1 ? 4096 : 32768 }
+
+    func minimumFreeGB(_ requested: Int?, host: Self = .current) -> Int {
+        max(requested ?? 2, self == .studio || host == .studio ? 16 : 0)
+    }
+}
+
+struct HealthSnapshot: Decodable {
+    let loaded, busy: Bool
+    let generationId: UInt64
+    let profile, device, kvCache, bind: String
+    let port, maxCtx, nPast, idleUnloadSec: Int
+    let idleSeconds, lastDecodeTps, lastPrefillTps: Double
+    let hostAvailableRamBytes, hostFreeUnusedBytes, hostReclaimableBytes: UInt64
+    let gpuResidentBytes, maxGpuBytes, minFreeRamBytes, specCacheBytes, engramCacheBytes: UInt64
+    let prefixSnapBytes, prefixSnapTokens, prefixSnapHits, prefixSnapSkipsCap, prefixSnapSkipsRam: UInt64
+    let turnSnapBytes, turnSnapTokens, turnSnapHits, turnSnapSkipsCap, turnSnapSkipsRam, turnSnapMaxHostBytes: UInt64
+}
+
+struct AgentEvent: Decodable {
+    struct Payload: Decodable {
+        let id, tool, status: String?
+        let passed, accepted: Bool?
+        let turn, testedRevision, exitCode, count, tasks, fileIndex: Int?
+    }
+    let v, seq, elapsedMs, revision: Int
+    let runId, type: String
+    let taskId: String?
+    let data: Payload
+
+    static func parse(_ line: Data) throws -> AgentEvent {
+        guard line.count <= 1024 else { throw FailureBanner.interrupted }
+        let event = try JSONDecoder.wire.decode(Self.self, from: line)
+        guard event.v == 1, event.seq > 0, !event.runId.isEmpty else { throw FailureBanner.interrupted }
+        return event
+    }
+}
+
+extension JSONDecoder {
+    static var wire: JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return decoder
+    }
+}
+
+func randomHex(_ count: Int) throws -> String {
+    var bytes = [UInt8](repeating: 0, count: count)
+    guard SecRandomCopyBytes(kSecRandomDefault, count, &bytes) == errSecSuccess else { throw FailureBanner.unavailable }
+    return bytes.map { String(format: "%02x", $0) }.joined()
+}
+
+enum AppAppearanceTheme: String, CaseIterable {
+    case snowCountry = "Snow Country", cedarDark = "Cedar Dark", tottoriSlate = "Tottori Slate"
+}
+
+enum WorkbenchStage: String {
+    case draft = "Draft", ready = "Ready", running = "Running", waitingApproval = "Waiting for approval"
+    case reviewing = "Reviewing", exporting = "Exporting", importing = "Importing", complete = "Complete", error = "Error"
+}
+
+enum FailureBanner: String, Error {
+    case unauthorized = "Engine authentication refused."
+    case memory = "Model admission refused (503). Check free RAM and model compatibility."
+    case unavailable = "Engine unavailable or stopped. Start a local engine."
+    case busy = "Engine busy (409). Wait for the current operation."
+    case interrupted = "Run interrupted. Review any partial changes."
+    case cancelled = "Run cancelled. Applied changes remain on disk."
+    case stale = "stale_revision"
+    case verification = "Verification failed or incomplete. Review changes before continuing."
+    case declined = "Approval declined. The requested action was blocked."
+    case unresolved = "Unresolved export findings. Revise the selection and recheck."
+    case expired = "Packet or placeholder mapping expired. Create a new packet."
+    case invalid = "Invalid or unauthorized proposal. Check the schema, targets and verification IDs."
+    case scope = "Choose a workspace and explicit relative UTF-8 files within it."
+    case clipboard = "Clipboard transfer failed. Review the packet again."
+    case offline = "Local refinement unavailable. Kept the deterministic brief."
+}

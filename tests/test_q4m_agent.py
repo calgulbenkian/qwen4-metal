@@ -483,7 +483,7 @@ class TestController(unittest.TestCase):
                 self.assertEqual(tel.repair_attempts, int(opts.get("repair_steps") != 0))
                 self.assertEqual(len(self.state.script), int(0 in opts.values()))
 
-    def cli(self, *opts, cmd=None):
+    def cli(self, *opts, cmd=None, goal="private goal"):
         ar, aw = os.pipe()
         cr, cw = os.pipe()
         os.write(aw, b"test-credential\r\n")
@@ -502,7 +502,7 @@ class TestController(unittest.TestCase):
             except OSError:
                 pass
         self.addCleanup(close_cw)
-        proc.stdin.write("private goal")
+        proc.stdin.write(goal)
         proc.stdin.close()
         self.addCleanup(proc.stdout.close)
         self.addCleanup(proc.stderr.close)
@@ -524,6 +524,38 @@ class TestController(unittest.TestCase):
         for secret in ("private", "test-credential", str(self.ws), "/host/path"):
             self.assertNotIn(secret, "".join(lines))
         return set(kinds)
+
+    def test_workbench_reviewed_plan(self):
+        goal = json.dumps(dict(goal="private goal", revisions={"a.py": "missing"}, commands=1, seconds=10))
+        self.state.script = [reply(write("pass"), verify(), FINISH)]
+        proc, fd = self.cli("--workbench-brief", "--require-approval", goal=goal,
+                            cmd=[sys.executable, "-I", "-B", "-S", "-c", "import sys; assert sys.argv[1:] == ['a.py']"])
+        lines = []
+        for line in proc.stdout:
+            lines.append(line)
+            e = json.loads(line)
+            if e["type"] == "approval.required":
+                if e["data"]["tool"] == "write_file":
+                    self.assertEqual(e["data"]["file_index"], 0)
+                os.write(fd, (json.dumps(dict(cmd="approve", id=e["data"]["id"])) + "\n").encode())
+        self.check_events(lines, "verified")
+        self.assertEqual(os.listdir(self.ws), ["a.py"])
+        self.assertEqual((self.ws / "a.py").read_text(), "pass")
+        proc, _ = self.cli("--workbench-brief", goal=goal)
+        self.check_events(proc.stdout.readlines(), "stale_revision")
+
+    def test_workbench_scope_and_concurrent_change(self):
+        agent = self.agent()
+        agent.reviewed_files = {"allowed": "missing"}
+        self.b.bind_revisions(agent.reviewed_files)
+        self.assertEqual(agent._tool("list_files", {}, {}), {"files": ["allowed"]})
+        for name in ("write_file", "edit_file", "read_file"):
+            self.assertEqual(agent._tool(name, {"path": "other"}, {})["error"], "outside reviewed scope")
+        self.b.write_file("allowed", "first")
+        (self.ws / "allowed").write_text("external change")
+        with self.assertRaises(qa.StaleRevision):
+            self.b.write_file("allowed", "second")
+        self.assertEqual((self.ws / "allowed").read_text(), "external change")
 
     def test_private_cli_events_and_approval(self):
         self.state.script = [plan(dict(TASK, id="/host/path", title="private title")),
