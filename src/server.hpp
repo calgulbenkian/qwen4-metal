@@ -88,6 +88,10 @@ struct ServerOptions {
     uint32_t spec_ngram = 0;
     uint32_t spec_mtp = 0;
 
+    // Optional inherited control pipes. The server owns ready_fd once started.
+    std::string auth_token;  // empty disables bearer authentication
+    int ready_fd = -1;
+
     // Hardening knobs.
     size_t max_body_bytes = 1u << 20;   // larger bodies get 413
     uint32_t io_timeout_ms = 15000;     // per-socket recv/send timeout and request-read deadline

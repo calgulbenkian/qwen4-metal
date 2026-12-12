@@ -978,8 +978,13 @@ static void test_s9_prefetch() {
         MetalBuffer p4, p512;
         CHECK_MSG(g_ctx->alloc(4, &p4, &err) && g_ctx->alloc(512, &p512, &err), err);
         const uint64_t c4 = p4.charged_bytes(), c512 = p512.charged_bytes();
+        // Slice 12B admission rounds the resident estimate up independently
+        // of this device's actual charges. Set the exact runtime cap on the
+        // context so this test reaches staging even on sub-page allocators.
         Qwen4Engine e;
-        CHECK_MSG(s9_load(e, g_unmerged_path, "", &err, 64, true, A + c4), err);
+        CHECK_MSG(e.context().init(&err, A + c4), err);
+        CHECK_MSG(s9_load(e, g_unmerged_path, "", &err), err);
+        CHECK(e.context().max_gpu_bytes() == A + c4);
         CHECK(e.allocated_bytes() == A);
         std::vector<float> l;
         err.clear();
@@ -990,7 +995,9 @@ static void test_s9_prefetch() {
         CHECK_MSG(e.save_snapshot(&s, &err), err);  // state still valid
         // The bracket: ids + emb fit with one more emb-sized allowance.
         Qwen4Engine f;
-        CHECK_MSG(s9_load(f, g_unmerged_path, "", &err, 64, true, A + c4 + c512), err);
+        CHECK_MSG(f.context().init(&err, A + c4 + c512), err);
+        CHECK_MSG(s9_load(f, g_unmerged_path, "", &err), err);
+        CHECK(f.context().max_gpu_bytes() == A + c4 + c512);
         CHECK_MSG(f.forward({&g_prompt[0], 1}, &l, &err), "cap A + ids + emb: " + err);
         CHECK(f.engram_prefetch_overlaps() == 1);
     }
