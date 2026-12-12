@@ -2,7 +2,6 @@ import SwiftUI
 
 struct WorkbenchView: View {
     @Bindable var model: Workbench
-    @State private var inspecting = true
 
     var body: some View {
         NavigationSplitView {
@@ -40,13 +39,13 @@ struct WorkbenchView: View {
                 }
                 .foregroundStyle(model.theme.ink).lineLimit(1).padding(.horizontal, 16).frame(height: 30)
             }
-            .inspector(isPresented: $inspecting) {
+            .inspector(isPresented: $model.inspecting) {
                 inspector.inspectorColumnWidth(min: 224, ideal: 260, max: 340)
             }
             .toolbar {
                 ToolbarItemGroup(placement: .primaryAction) {
                     primary
-                    Button { inspecting.toggle() } label: { Image(systemName: "sidebar.right") }.help("Toggle inspector")
+                    Button { model.inspecting.toggle() } label: { Image(systemName: "sidebar.right") }.help("Toggle inspector")
                 }
             }
         }

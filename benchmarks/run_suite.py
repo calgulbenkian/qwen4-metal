@@ -294,10 +294,16 @@ def run_q4m(
             rec["swapouts_delta"] = max(0, vm1["swapouts"] - vm0["swapouts"])
 
     if proc.returncode != 0:
-        err_lines = [ln.strip() for ln in stderr_txt.splitlines() if ln.strip() and "real" not in ln and "maximum resident" not in ln and "peak memory" not in ln and "instructions" not in ln and "cycles" not in ln and "reclaims" not in ln and "faults" not in ln and "swaps" not in ln and "block" not in ln and "messages" not in ln and "signals" not in ln and "context switches" not in ln]
+        pre_time = re.split(
+            r"^\s*[0-9.]+\s+real\s+[0-9.]+\s+user\s+[0-9.]+\s+sys\b",
+            stderr_txt,
+            maxsplit=1,
+            flags=re.MULTILINE,
+        )[0]
+        err_lines = [ln.strip() for ln in pre_time.splitlines() if ln.strip()]
         err_msg = err_lines[-1] if err_lines else f"exit {proc.returncode}"
         rec["error"] = err_msg
-        rec["status"] = _classify_error(err_msg)
+        rec["status"] = _classify_error(pre_time if pre_time.strip() else err_msg)
         rec["stdout_sha256"] = None
         return rec
 
