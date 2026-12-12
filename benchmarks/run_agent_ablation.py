@@ -347,7 +347,7 @@ def parse_entries(text: str) -> dict[str, int]:
 '''
 
 SEED_TEST_PY = '''import unittest
-from parser import parse_entries
+from kv_parser import parse_entries
 
 
 class TestParser(unittest.TestCase):
@@ -370,17 +370,17 @@ if __name__ == "__main__":
 '''
 
 FROZEN_GOAL = (
-    "Fix parser.py so duplicate keys are summed instead of overwritten, empty keys raise ValueError, "
+    "Fix kv_parser.py so duplicate keys are summed instead of overwritten, empty keys raise ValueError, "
     "and add a helper top_keys(totals, n) returning the top n (key, value) tuples sorted by (-value, key). "
-    "Add unit tests for top_keys in test_parser.py and ensure python3 -m unittest -q passes."
+    "Add unit tests for top_keys in test_kv_parser.py and ensure python3 -m unittest test_kv_parser.py passes."
 )
 
 FROZEN_PLAN = {
     "tasks": [
         {
             "id": "T1",
-            "title": "Fix parse_entries duplicate-key summation and empty-key validation, and add top_keys in parser.py",
-            "files": ["parser.py"],
+            "title": "Fix parse_entries duplicate-key summation and empty-key validation, and add top_keys in kv_parser.py",
+            "files": ["kv_parser.py"],
             "scope": "files",
             "depends_on": [],
             "verify_id": "unit",
@@ -389,12 +389,12 @@ FROZEN_PLAN = {
         },
         {
             "id": "T2",
-            "title": "Add unit tests for top_keys in test_parser.py and verify full suite passes",
-            "files": ["test_parser.py"],
+            "title": "Add unit tests for top_keys in test_kv_parser.py and verify full suite passes",
+            "files": ["test_kv_parser.py"],
             "scope": "files",
             "depends_on": ["T1"],
             "verify_id": "unit",
-            "acceptance": "test_parser.py tests top_keys ordering and ties and python3 -m unittest -q exits 0",
+            "acceptance": "test_kv_parser.py tests top_keys ordering and ties and python3 -m unittest test_kv_parser.py exits 0",
             "constraints": "Do not weaken existing tests.",
         },
     ]
@@ -426,8 +426,8 @@ def run_live_cell(
         with tempfile.TemporaryDirectory(prefix=f"q4m_ablation_{label}_") as tmp:
             ws = Path(tmp) / "ws"
             ws.mkdir()
-            (ws / "parser.py").write_text(SEED_PARSER_PY, encoding="utf-8")
-            (ws / "test_parser.py").write_text(SEED_TEST_PY, encoding="utf-8")
+            (ws / "kv_parser.py").write_text(SEED_PARSER_PY, encoding="utf-8")
+            (ws / "test_kv_parser.py").write_text(SEED_TEST_PY, encoding="utf-8")
             plan_path = Path(tmp) / "plan.json"
             plan_path.write_text(json.dumps(FROZEN_PLAN), encoding="utf-8")
 
@@ -438,10 +438,10 @@ def run_live_cell(
                 "--goal", FROZEN_GOAL,
                 "--base-url", f"http://127.0.0.1:{port}",
                 "--plan-json", str(plan_path),
-                "--verify-cmd", f'unit={json.dumps([sys.executable, "-m", "unittest", "-q"])}',
-                "--final-verify", f"{shlex.quote(sys.executable)} -m unittest -q",
+                "--verify-cmd", f'unit={json.dumps([sys.executable, "-m", "unittest", "test_kv_parser.py"])}',
+                "--final-verify", f"{shlex.quote(sys.executable)} -m unittest test_kv_parser.py",
                 "--no-disk-artifacts",
-                "--max-steps-per-task", "8",
+                "--max-steps-per-task", "12",
                 "--repair-steps", "2",
                 "--max-tokens", "2048",
                 "--temp", "0.0",
