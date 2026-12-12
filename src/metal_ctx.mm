@@ -522,7 +522,6 @@ bool MetalContext::reserve_scratch_arena(uint64_t bytes, std::string* err) {
         set_err(err, "metal: reserve_scratch_arena inside a batch");
         return false;
     }
-    release_scratch_arena();
     if (bytes == 0) {
         set_err(err, "metal: reserve_scratch_arena: zero bytes");
         return false;
@@ -533,10 +532,11 @@ bool MetalContext::reserve_scratch_arena(uint64_t bytes, std::string* err) {
         return false;
     }
     rounded -= rounded % kArenaAlign;
+    if (!check_host_ram_floor(rounded, "reserve_scratch_arena", err)) return false;
+    release_scratch_arena();
     void* handle = nullptr;
     void* contents = nullptr;
     uint64_t charged = 0;
-    if (!check_host_ram_floor(rounded, "reserve_scratch_arena", err)) return false;
     if (!alloc_raw(impl_, rounded, false, err, &handle, &contents, &charged)) return false;
     arena_.owner_ = impl_;
     arena_.handle_ = handle;

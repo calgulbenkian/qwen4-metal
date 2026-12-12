@@ -801,15 +801,18 @@ class Q4MAgent:
             props = schema["properties"]
             if set(args) - set(props):
                 return f"{cid} contains unknown arguments"
-            for key in schema["required"]:
-                if key not in args:
-                    return f"{cid} missing {key}"
-                if key not in ("content", "new_text") and not args[key]:
-                    return f"{cid} requires non-empty {key}"
             for key, value in args.items():
                 expected = {"string": str, "integer": int}[props[key]["type"]]
                 if type(value) is not expected:
                     return f"{cid} invalid type for {key}"
+            for key in schema["required"]:
+                if key not in args:
+                    return f"{cid} missing {key}"
+                val = args[key]
+                if key in ("path", "cmd", "summary") and not val.strip():
+                    return f"{cid} requires non-empty {key}"
+                if key == "old_text" and not val:
+                    return f"{cid} requires non-empty {key}"
         return None
 
     def _dispatch_tool(self, name: str, raw_args: Any) -> Tuple[str, Optional[str]]:

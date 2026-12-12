@@ -336,6 +336,7 @@ void snapshot_floor() {
     CHECK_MSG(srv.start(&err), err);
     const auto port = srv.bound_port();
     Qwen4Engine ref;
+    ref.context().set_ram_probe(probe);
     Tokenizer tok;
     CHECK(ref.load(g_unmerged_path, opt.engine, &err) && tok.load(ref.model(), &err));
     // Force a different assistant token than in the extension to prevent live reuse.
