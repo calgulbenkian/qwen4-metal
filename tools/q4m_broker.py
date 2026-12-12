@@ -436,7 +436,7 @@ class WorkspaceBroker:
 
 
 def _kill_group(proc):
-    # Do not reap proc until after SIGKILL so the kernel keeps proc.pid
+    # Never poll/reap proc until after SIGKILL so the kernel keeps proc.pid
     # pinned (zombie if exited) and cannot recycle it between signals.
     if proc.returncode is not None:
         return
@@ -444,7 +444,10 @@ def _kill_group(proc):
         try:
             os.killpg(proc.pid, sig)
         except (ProcessLookupError, PermissionError):
-            proc.terminate() if sig == signal.SIGTERM else proc.kill()
+            try:
+                os.kill(proc.pid, sig)
+            except (ProcessLookupError, PermissionError):
+                break
         if sig == signal.SIGTERM:
             time.sleep(.1)
     proc.wait()

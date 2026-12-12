@@ -144,3 +144,12 @@ class TestBroker(unittest.TestCase):
             ready.unlink()
             time.sleep(.85)
             self.assertFalse((self.root / "escaped").exists())
+
+    def test_kill_group_exited_unreaped_leader(self):
+        import subprocess
+        from q4m_broker import _kill_group
+        proc = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
+        time.sleep(.15)  # exited zombie, still unreaped
+        self.assertIsNone(proc.returncode)
+        _kill_group(proc)
+        self.assertEqual(proc.returncode, 0)
