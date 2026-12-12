@@ -77,6 +77,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -166,6 +167,8 @@ struct EngineLayout {
     uint64_t mtp_weight_bytes = 0;
 };
 
+enum class ForwardMode { AdvanceState, LastLogits, AllLogits };
+
 class Qwen4Engine {
 public:
     Qwen4Engine();
@@ -202,7 +205,12 @@ public:
     // (token-major) with all_logits. On failure the engine refuses further
     // forward() calls until reset_state() when GPU state may be partial.
     bool forward(std::span<const int32_t> tokens, std::vector<float>* logits, std::string* err,
-                 bool all_logits = false);
+                 bool all_logits = false, const std::function<bool()>& cancel_check = {});
+    // Advance all sequence and MTP state without projecting logits. Cancellation
+    // returns false with "prefill cancelled". Reset before reusing a partial sequence.
+    bool forward_state(std::span<const int32_t> tokens, std::string* err,
+                       const std::function<bool()>& cancel_check = {});
+    uint64_t head_projections() const;  // completed base output projections (diagnostic)
 
     uint32_t n_past() const;
     uint32_t n_vocab() const;

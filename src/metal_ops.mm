@@ -66,9 +66,9 @@ bool scratch(MetalContext& ctx, std::string* err, uint64_t bytes, MetalBinding* 
 }
 
 // Variable-size batch buffers (QSA indexer scores / mask, whose size depends
-// on pos0 + T) stay on per-batch alloc_scratch, outside the arena.
-bool batch_scratch(MetalContext& ctx, std::string* err, uint64_t bytes, const MetalBuffer** out) {
-    if (!ctx.alloc_scratch(bytes, out, err, false)) {
+// on pos0 + T) share two batch slots, outside the arena.
+bool batch_scratch(MetalContext& ctx, uint32_t slot, std::string* err, uint64_t bytes, const MetalBuffer** out) {
+    if (!ctx.alloc_reusable_batch_scratch(slot, bytes, out, err)) {
         ctx.poison_batch(err ? *err : std::string("scratch allocation failed"));
         return false;
     }
@@ -969,15 +969,8 @@ bool gdn_forward(MetalContext& ctx, const GdnDims& d, const GdnWeights& w, Metal
     const MetalGrid rgrid{ceil_div(static_cast<uint64_t>(H) * d.head_v_dim, kMetalGdnRowsPerTG), 1, 1};
     const MetalGrid rtg{kMetalGdnRowsPerTG * kMetalSimdWidth, 1, 1};
     if (take_snap) {
-        // kernel_gdn_recurrence_snap binds its parameter block as buffer 5
-        // (snap_ssm is buffer 6): a batch-scoped buffer written now, never
-        // an arena slot (a rewound arena slot would be overwritten by a
-        // later layer's CPU write before this dispatch runs).
-        const MetalBuffer* pb = nullptr;
-        if (!batch_scratch(ctx, err, sizeof(rp), &pb)) return false;
-        std::memcpy(pb->data(), &rp, sizeof(rp));
-        if (!ctx.encode("kernel_gdn_recurrence_snap", {conv_out, beta, g, sst, o, MetalBinding(*pb), snap->ssm},
-                        nullptr, 0, rgrid, rtg, err)) {
+        if (!ctx.encode("kernel_gdn_recurrence_snap", {conv_out, beta, g, sst, o, snap->ssm},
+                        &rp, sizeof(rp), rgrid, rtg, err)) {
             return false;
         }
     } else if (!ctx.encode("kernel_gdn_recurrence", {conv_out, beta, g, sst, o}, &rp, sizeof(rp), rgrid, rtg, err)) {
@@ -1279,14 +1272,11 @@ bool qsa_forward(MetalContext& ctx, const QsaDims& d, const QsaWeights& w, Metal
     }
 
     // Block-4 indexer.
+    bool use_mask = false;
     uint32_t nb = 0;
     MetalBinding mask(q);  // placeholder binding when no block is complete
     if (d.indexer()) {
         const uint32_t I = d.idx_dim, R = d.ratio, IH = d.idx_n_head * I;
-        uint64_t qi_b = 0;
-        if (!f32_bytes(ctx, err, IH, T, op, &qi_b)) return false;
-        MetalBinding qi_raw, qi;
-        if (!scratch(ctx, err, qi_b, &qi_raw) || !scratch(ctx, err, qi_b, &qi)) return false;
         // 4-slot tail ring: idx_chunk = [tail raw keys of the incomplete block
         // | the T new raw keys]; b_lo * R == pos0 - tail, so its first
         // (b_hi - b_lo) * R rows are exactly the raw keys of the newly
@@ -1331,22 +1321,28 @@ bool qsa_forward(MetalContext& ctx, const QsaDims& d, const QsaWeights& w, Metal
                         tail_buf, I, 0, err)) {
             return false;
         }
-        const HeadJob jqi{d.idx_n_head, I, d.idx_rope_dim, T, pos0, 1, 1, true, IH, I, 0, IH, I, d.eps};
-        if (!(mul_mat(ctx, w.idx_q.type, w.idx_q.w, d.n_embd, IH, x, T, qi_raw, err) &&
-              head_norm_rope(ctx, jqi, qi_raw, w.idx_q_norm, MetalBinding(cache->idx_freq()), qi, err))) {
-            return false;
-        }
         nb = b_hi;
-        if (nb > 0) {
+        const bool need_select = nb > d.budget() || out_mask.buf != nullptr;
+        use_mask = nb > 0 && need_select;
+        if (use_mask) {
+            uint64_t qi_b = 0;
+            if (!f32_bytes(ctx, err, IH, T, op, &qi_b)) return false;
+            MetalBinding qi_raw, qi;
+            if (!scratch(ctx, err, qi_b, &qi_raw) || !scratch(ctx, err, qi_b, &qi)) return false;
+            const HeadJob jqi{d.idx_n_head, I, d.idx_rope_dim, T, pos0, 1, 1, true, IH, I, 0, IH, I, d.eps};
+            if (!(mul_mat(ctx, w.idx_q.type, w.idx_q.w, d.n_embd, IH, x, T, qi_raw, err) &&
+                  head_norm_rope(ctx, jqi, qi_raw, w.idx_q_norm, MetalBinding(cache->idx_freq()), qi, err))) {
+                return false;
+            }
             uint64_t s_b = 0;
             if (!f32_bytes(ctx, err, nb, T, op, &s_b)) return false;
             const MetalBuffer *sc = nullptr, *mk = nullptr;
-            if (!batch_scratch(ctx, err, s_b, &sc)) return false;
+            if (!batch_scratch(ctx, 0, err, s_b, &sc)) return false;
             if (out_mask.buf) {
                 if (!need(ctx, err, out_mask, s_b, op, "out_mask")) return false;
                 mask = out_mask;
             } else {
-                if (!batch_scratch(ctx, err, s_b, &mk)) return false;
+                if (!batch_scratch(ctx, 1, err, s_b, &mk)) return false;
                 mask = MetalBinding(*mk);
             }
             const MetalScoreParams sp{T, pos0, R, nb, d.idx_n_head, I,
@@ -1371,7 +1367,7 @@ bool qsa_forward(MetalContext& ctx, const QsaDims& d, const QsaWeights& w, Metal
     aj.pos0 = pos0;
     aj.ratio = d.indexer() ? d.ratio : 1;
     aj.nb = std::max<uint32_t>(nb, 1);
-    aj.use_mask = d.indexer() && nb > 0;
+    aj.use_mask = use_mask;
     aj.gate_stride = qstride;
     aj.gate_head_stride = 2 * hd;
     aj.gate_off = qoff + hd;

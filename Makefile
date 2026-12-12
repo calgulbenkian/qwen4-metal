@@ -18,6 +18,7 @@ TEST_SLICE7 := $(BUILD_DIR)/test_slice7
 TEST_SLICE8 := $(BUILD_DIR)/test_slice8
 TEST_SLICE9 := $(BUILD_DIR)/test_slice9
 TEST_SLICE10 := $(BUILD_DIR)/test_slice10
+TEST_SLICE12A := $(BUILD_DIR)/test_slice12a
 
 # Plain C++ objects (no Objective-C, no framework references) and the
 # Objective-C++ Metal runtime objects, kept apart so C++-only tests never need
@@ -31,10 +32,7 @@ METAL_OBJS := $(patsubst src/%.mm,$(BUILD_DIR)/%.o,$(OBJCXX_SRCS))
 SERVER_OBJS := $(patsubst src/%.cpp,$(BUILD_DIR)/%.o,$(SERVER_SRCS))
 ALL_OBJS := $(CORE_OBJS) $(METAL_OBJS)
 
-# Objects that touch the Engram tensor / GGUF files / GPU weight uploads
-# (including the Qwen4Engine, which streams PLE rows): must never import mmap.
-NO_MMAP_OBJS := $(BUILD_DIR)/engram.o $(BUILD_DIR)/gguf.o $(BUILD_DIR)/metal_ctx.o $(BUILD_DIR)/metal_ops.o \
-	$(BUILD_DIR)/qwen4_model.o
+NO_MMAP_OBJS := $(ALL_OBJS) $(SERVER_OBJS) $(BIN)
 
 # Public Metal headers and every Slice 4 header must stay plain C++20 (no
 # Objective-C syntax) and compile standalone.
@@ -95,15 +93,16 @@ $(TEST_SLICE9): tests/test_slice9.mm tests/test_slice3.mm $(ALL_OBJS) $(SERVER_O
 # Slice 10 (lossless speculative decoding: zero-replay verify rollback,
 # N-gram / MTP drafting): reuses the Slice 3 synthetic-model fixtures the
 # same way.
-$(TEST_SLICE10): tests/test_slice10.mm tests/test_slice3.mm $(ALL_OBJS) $(SERVER_OBJS) | $(BUILD_DIR)
+$(TEST_SLICE10): tests/test_slice10.mm tests/test_slice3.mm tests/synthetic_mtp.hpp $(ALL_OBJS) $(SERVER_OBJS) | $(BUILD_DIR)
 	$(CXX) $(OBJCXXFLAGS) $(DEPFLAGS) -MF $(BUILD_DIR)/test_slice10.d $< $(ALL_OBJS) $(SERVER_OBJS) $(LDFLAGS) -o $@
 
-# Static guard for the zero-RAM Engram invariant: the GGUF parser, the Engram
-# gatherer and the Metal runtime / ops (GPU weight uploads) must not reference
-# mmap; the gatherer must use pread + fcntl (F_NOCACHE) and the Metal weight
-# uploader must read through pread_exact.
+$(TEST_SLICE12A): tests/test_slice12a.mm tests/test_slice7.mm tests/test_slice3.mm tests/synthetic_mtp.hpp $(ALL_OBJS) $(SERVER_OBJS) | $(BUILD_DIR)
+	$(CXX) $(OBJCXXFLAGS) $(DEPFLAGS) -MF $(BUILD_DIR)/test_slice12a.d $< $(ALL_OBJS) $(SERVER_OBJS) $(LDFLAGS) -o $@
+
+# Check every production object and the linked executable.
 check-no-mmap: $(NO_MMAP_OBJS)
-	@if $(NM) -u $(NO_MMAP_OBJS) | grep -E '^_mmap$$|[[:space:]]_mmap$$'; then \
+	@symbols="$$($(NM) -u $(NO_MMAP_OBJS))" || exit 1; \
+	if printf '%s\n' "$$symbols" | grep -E '(^|[[:space:]])_mmap($$|[$$])'; then \
 		echo "check-no-mmap: FAIL (mmap referenced)"; exit 1; fi
 	@$(NM) -u $(BUILD_DIR)/engram.o | grep -qE '_pread$$' || { echo "check-no-mmap: FAIL (engram.o lacks pread)"; exit 1; }
 	@$(NM) -u $(BUILD_DIR)/engram.o | grep -qE '_fcntl$$' || { echo "check-no-mmap: FAIL (engram.o lacks fcntl)"; exit 1; }
@@ -121,7 +120,7 @@ test-agent:
 	python3 -m unittest -v tests/test_q4m_agent.py
 
 test: $(TEST_SMOKE) $(TEST_SLICE1) $(TEST_SLICE2) $(TEST_SLICE3) $(TEST_SLICE4) $(TEST_SLICE5) $(TEST_SLICE7) $(TEST_SLICE8) \
-		$(TEST_SLICE9) $(TEST_SLICE10) $(BIN) \
+		$(TEST_SLICE9) $(TEST_SLICE10) $(TEST_SLICE12A) $(BIN) \
 		check-no-mmap check-headers test-agent
 	./$(TEST_SMOKE)
 	./$(TEST_SLICE1) ./$(BIN)
@@ -133,6 +132,7 @@ test: $(TEST_SMOKE) $(TEST_SLICE1) $(TEST_SLICE2) $(TEST_SLICE3) $(TEST_SLICE4) 
 	./$(TEST_SLICE8) ./$(BIN)
 	./$(TEST_SLICE9) ./$(BIN)
 	./$(TEST_SLICE10) ./$(BIN)
+	./$(TEST_SLICE12A) ./$(BIN)
 
 clean:
 	rm -rf $(BUILD_DIR)

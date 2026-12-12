@@ -86,11 +86,59 @@ class TestSandboxAndURL(unittest.TestCase):
         self.assertEqual(fb[0]["id"], "T1")
 
     def test_extract_fallback_tool_calls_recovers_unclosed_tag(self) -> None:
-        raw = '<tool_call>\n{"name": "finish_task", "arguments": {"summary": "all green"}}\n</parameter></function>'
+        raw = '<tool_call>{"name":"read_file","arguments":{"path":"a"}}'
         calls = qa.extract_fallback_tool_calls(raw, step=3)
         self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0]["function"]["name"], "finish_task")
-        self.assertEqual(json.loads(calls[0]["function"]["arguments"])["summary"], "all green")
+        self.assertEqual(calls[0]["function"]["name"], "read_file")
+        for name in ("write_file", "edit_file", "run_cmd", "finish_task"):
+            self.assertEqual(qa.extract_fallback_tool_calls(raw.replace("read_file", name), 1), [])
+
+    def test_zero_mutation_matrix(self) -> None:
+        from unittest.mock import Mock
+
+        def call(name, args, cid="b"):
+            return {"id": cid, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+
+        write = call("write_file", {"path": "victim", "content": "lost"}, "a")
+        delete = call("edit_file", {"path": "victim", "old_text": "orig", "new_text": ""})
+        invalid = [
+            call("list_files", {}, cid) for cid in ("a", "", "  ", None, 12)
+        ] + [
+            {}, {"function": write["function"]}, dict(delete, extra=1),
+            dict(delete, function=dict(delete["function"], extra=True)),
+            call("other", {}), call("list_files", {"path": 1}), call("list_files", {"bad": True}),
+            call("write_file", {"path": "victim"}), call("write_file", {"path": "", "content": "x"}),
+            call("write_file", {"path": "victim", "content": None}),
+            call("edit_file", {"path": "victim", "old_text": "orig"}),
+            call("edit_file", {"path": "victim", "old_text": "", "new_text": "x"}),
+            call("edit_file", {"path": "victim", "old_text": "orig", "new_text": 0}),
+            call("read_file", {}), call("read_file", {"path": "a", "start_line": True}),
+            call("read_file", {"path": "a", "end_line": 2.5}), call("read_file", []),
+            call("run_cmd", {"cmd": ""}), call("finish_task", {}), call("finish_task", {"summary": 2}),
+            dict(delete, function={"name": "list_files", "arguments": "{"}),
+        ]
+        read_tag = '<tool_call>{"name":"list_files","arguments":{}}'
+        cases = [("tool_calls", [write, bad], None) for bad in invalid]
+        for reason in ("length", "cancelled", "disconnected", None, "unexpected"):
+            cases.extend([(reason, [write], read_tag), (reason, [], read_tag)])
+        for tool in (write, delete, call("run_cmd", {"cmd": "touch unsafe"}), call("finish_task", {"summary": "ok"})):
+            cases.append(("stop", [], "<tool_call>" + json.dumps(tool["function"])))
+        cases.extend([("tool_calls", [], read_tag), ("stop", [write], "<tool_call>{")])
+        for reason, calls, content in cases + [("stop", [], read_tag), ("tool_calls", [delete], None)]:
+            with self.subTest(reason=reason, calls=calls, content=content), tempfile.TemporaryDirectory() as ws:
+                client = Mock()
+                client.chat_completions.return_value = {"choices": [{"finish_reason": reason,
+                    "message": {"tool_calls": calls, "content": content}}]}
+                sb = qa.WorkspaceSandbox(ws)
+                sb.write_file("victim", "orig")
+                agent = qa.Q4MAgent(client, sb, verbose=False)
+                task = {"id": "T", "title": "test", "files": [], "verify_cmd": "touch unsafe"}
+                agent.execute_task("test", [task], task, {}, max_steps_override=1)
+                self.assertEqual(os.listdir(ws), ["victim"])
+                with open(os.path.join(ws, "victim"), encoding="utf-8") as f:
+                    self.assertEqual(f.read(), "" if calls == [delete] else "orig")
+                self.assertEqual(agent.tel.total_tool_calls, int(calls == [delete] or
+                                 (reason == "stop" and content == read_tag)))
         # Malformed or plain prose yields nothing
         self.assertEqual(qa.extract_fallback_tool_calls("no tool calls here", step=1), [])
         self.assertEqual(qa.extract_fallback_tool_calls("<tool_call>\n{broken", step=1), [])

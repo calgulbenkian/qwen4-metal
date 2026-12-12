@@ -541,8 +541,8 @@ class LocalLLMClient:
 
 
 def extract_fallback_tool_calls(content: Optional[str], step: int) -> List[Dict[str, Any]]:
-    """Recovers valid JSON tool calls when a model omits closing </tool_call> at EOF."""
-    if not content or "<tool_call>" not in content:
+    """Recover read-only JSON calls from a normally stopped text reply."""
+    if not isinstance(content, str) or "<tool_call>" not in content:
         return []
     out: List[Dict[str, Any]] = []
     decoder = json.JSONDecoder()
@@ -563,12 +563,10 @@ def extract_fallback_tool_calls(content: Optional[str], step: int) -> List[Dict[
         if not isinstance(obj, dict):
             continue
         name = obj.get("name")
-        if not isinstance(name, str) or not name.strip():
+        if name not in ("list_files", "read_file") or set(obj) - {"name", "arguments"}:
             continue
-        args = obj.get("arguments")
-        if args is None:
-            args_str = "{}"
-        elif isinstance(args, dict):
+        args = obj.get("arguments", {})
+        if isinstance(args, dict):
             args_str = json.dumps(args)
         elif isinstance(args, str):
             try:
@@ -769,12 +767,50 @@ class Q4MAgent:
             if isinstance(raw_args, dict):
                 args = raw_args
             else:
-                args = json.loads(raw_args) if raw_args else {}
+                args = json.loads(raw_args)
             if not isinstance(args, dict):
                 return None, json.dumps({"error": "arguments must decode to a JSON object"})
             return args, None
-        except json.JSONDecodeError as exc:
+        except (ValueError, TypeError, RecursionError) as exc:
             return None, json.dumps({"error": f"invalid JSON arguments: {exc}"})
+
+    def _validate_turn_tool_calls(self, calls: Any) -> Optional[str]:
+        """Check the entire batch against the advertised schema before dispatch."""
+        if not isinstance(calls, list):
+            return "tool_calls must be an array"
+        schemas = {t["function"]["name"]: t["function"]["parameters"] for t in AGENT_TOOLS}
+        seen: Set[str] = set()
+        for call in calls:
+            if not isinstance(call, dict) or set(call) - {"id", "type", "function"}:
+                return "invalid tool call fields"
+            cid = call.get("id")
+            if not isinstance(cid, str) or not cid.strip() or cid in seen:
+                return "each tool call needs a unique non-empty string id"
+            seen.add(cid)
+            fn = call.get("function")
+            if (call.get("type", "function") != "function" or not isinstance(fn, dict)
+                    or set(fn) != {"name", "arguments"}):
+                return f"{cid} requires a function with name and arguments"
+            name = fn["name"]
+            if not isinstance(name, str) or name not in schemas:
+                return f"{cid} has an unknown tool name"
+            schema = schemas[name]
+            args, error = self._parse_tool_args(fn["arguments"])
+            if args is None:
+                return f"{cid} {error}"
+            props = schema["properties"]
+            if set(args) - set(props):
+                return f"{cid} contains unknown arguments"
+            for key in schema["required"]:
+                if key not in args:
+                    return f"{cid} missing {key}"
+                if key not in ("content", "new_text") and not args[key]:
+                    return f"{cid} requires non-empty {key}"
+            for key, value in args.items():
+                expected = {"string": str, "integer": int}[props[key]["type"]]
+                if type(value) is not expected:
+                    return f"{cid} invalid type for {key}"
+        return None
 
     def _dispatch_tool(self, name: str, raw_args: Any) -> Tuple[str, Optional[str]]:
         """Executes a tool call. Returns (json_result_str, finish_summary_if_finish_task)."""
@@ -788,24 +824,24 @@ class Q4MAgent:
                 res = self.sandbox.list_files(args.get("path", "."))
             elif name == "read_file":
                 res = self.sandbox.read_file(
-                    args.get("path", ""),
+                    args["path"],
                     start_line=args.get("start_line", 1),
                     end_line=args.get("end_line", 200),
                 )
             elif name == "write_file":
-                res = self.sandbox.write_file(args.get("path", ""), args.get("content", ""))
+                res = self.sandbox.write_file(args["path"], args["content"])
             elif name == "edit_file":
                 res = self.sandbox.edit_file(
-                    args.get("path", ""),
-                    args.get("old_text", ""),
-                    args.get("new_text", ""),
+                    args["path"],
+                    args["old_text"],
+                    args["new_text"],
                 )
                 if res.get("ok"):
                     self.tel.edits += 1
             elif name == "run_cmd":
-                res = self.sandbox.run_cmd(args.get("cmd", ""))
+                res = self.sandbox.run_cmd(args["cmd"])
             elif name == "finish_task":
-                summary = str(args.get("summary") or "Task completed.")
+                summary = args["summary"]
                 return json.dumps({"status": "pending_verification", "summary": summary}), summary
             else:
                 res = {"error": f"unknown tool: {name}"}
@@ -936,15 +972,41 @@ class Q4MAgent:
             tot_tokens, cached = self._record_usage(resp)
             choice = resp["choices"][0]
             msg = choice["message"]
-            finish_reason = choice.get("finish_reason", "stop")
-            tool_calls = msg.get("tool_calls") or []
+            finish_reason = choice.get("finish_reason")
+            tool_calls = msg.get("tool_calls", [])
+            if tool_calls is None:
+                tool_calls = []
             recovered_fb = False
-            if not tool_calls:
-                fb_calls = extract_fallback_tool_calls(msg.get("content"), step)
-                if fb_calls:
-                    tool_calls = fb_calls
-                    recovered_fb = True
-            names_s = ",".join((tc.get("function") or {}).get("name", "?") for tc in tool_calls)
+            problem = None
+            if finish_reason not in ("stop", "tool_calls"):
+                if finish_reason == "cancelled":
+                    return False, "Generation cancelled"
+                self.tel.continuations += 1
+                problem = "Incomplete generation"
+            elif msg.get("content") is not None and not isinstance(msg["content"], str):
+                problem = "Invalid assistant content"
+            elif tool_calls and "<tool_call>" in (msg.get("content") or ""):
+                problem = "Unexpected raw tool tag alongside structured calls"
+            else:
+                if tool_calls == [] and finish_reason == "stop":
+                    tool_calls = extract_fallback_tool_calls(msg.get("content"), step)
+                    recovered_fb = bool(tool_calls)
+                problem = self._validate_turn_tool_calls(tool_calls)
+                if not tool_calls and (finish_reason == "tool_calls" or "<tool_call>" in (msg.get("content") or "")):
+                    problem = "No complete structured tool call"
+            if problem:
+                # Never put invalid/duplicate IDs into the next OpenAI request, or
+                # let rejected turns fall through to prose-triggered verification.
+                ids = [tc["id"] for tc in tool_calls if isinstance(tc, dict) and isinstance(tc.get("id"), str)] \
+                    if isinstance(tool_calls, list) else []
+                if ids:
+                    problem += f" (rejected call IDs: {json.dumps(ids)})"
+                messages.append({"role": "assistant", "content": "[Discarded incomplete or invalid turn]"})
+                messages.append({"role": "user", "content": (
+                    f"{problem}. No calls executed. Replace the entire turn with complete valid tool calls."
+                )})
+                continue
+            names_s = ",".join(tc["function"]["name"] for tc in tool_calls)
             self._log(
                 f"  [{task['id']} step {step}] finish={finish_reason} "
                 f"calls={len(tool_calls)}" + (f" [{names_s}]" if names_s else "")
@@ -967,10 +1029,10 @@ class Q4MAgent:
                 # finish_task's target files + verify_cmd on the final workspace state.
                 pending_results: List[Tuple[str, str, str, Optional[str]]] = []
                 for tc in tool_calls:
-                    fn = tc.get("function") or {}
-                    tname = fn.get("name", "")
-                    targs = fn.get("arguments", "{}")
-                    tc_id = tc.get("id", f"call_{step}")
+                    fn = tc["function"]
+                    tname = fn["name"]
+                    targs = fn["arguments"]
+                    tc_id = tc["id"]
 
                     parsed_args, _ = self._parse_tool_args(targs)
                     sig: Optional[Tuple[str, str]] = None
@@ -1027,7 +1089,7 @@ class Q4MAgent:
                             consecutive_run_cmds += 1
                         rc = parsed_res.get("exit_code") if isinstance(parsed_res, dict) else None
                         out_txt = parsed_res.get("output", "") if isinstance(parsed_res, dict) else ""
-                        cmd_raw = parsed_args.get("cmd", "") if isinstance(parsed_args, dict) else ""
+                        cmd_raw = parsed_args["cmd"] if isinstance(parsed_args, dict) else ""
                         tail = _last_nonempty_line(out_txt)
                         self._log(
                             f"    -> run_cmd exit={rc} cmd={_preview_line(str(cmd_raw), 68)!r}"
@@ -1127,14 +1189,6 @@ class Q4MAgent:
                     )
                 if finished_summary is not None:
                     return True, finished_summary
-            elif finish_reason == "length":
-                self.tel.continuations += 1
-                messages.append(
-                    {
-                        "role": "user",
-                        "content": "Continue directly from where you stopped without repeating. Use the tools.",
-                    }
-                )
             else:
                 # Model answered without calling a tool — check target files + verify_cmd, else nudge.
                 missing = self._missing_target_files(task)

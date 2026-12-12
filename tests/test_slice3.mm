@@ -2148,10 +2148,9 @@ static void test_model_unload_and_guards() {
     CHECK(capped.allocated_bytes() == 0);
 
     // Multi-ubatch mid-prefill failure poisons sequence state until reset_state().
-    // With max_ubatch = 2 and ratio = 4, chunk 0 (pos 0..1, nb = 0) does not allocate
-    // QSA indexer score/mask buffers while chunk 1 (pos 2..3, nb = 1) adds two buffers
-    // (>= 2 minimum MTLBuffer quanta). Coarse binary search + 1-byte pad buffers pin
-    // remaining headroom below 1 buffer quantum regardless of device page rounding.
+    // At ratio 4 and budget 2, selection first needs two extra buffers at
+    // token 12. Request all logits so each microbatch needs an output buffer
+    // and the padding search can still provoke a first-chunk failure.
     Qwen4Engine partial;
     EngineOptions po;
     po.max_ctx = 64;
@@ -2165,7 +2164,7 @@ static void test_model_unload_and_guards() {
         if (mid <= lo) break;
         MetalBuffer hold;
         bool ok = partial.context().alloc(mid, &hold, &err) && partial.reset_state(&err) &&
-                  partial.forward({g_prompt.data(), 2}, &l, &err);
+                  partial.forward({g_prompt.data(), 2}, &l, &err, true);
         if (ok) lo = mid;
         else hi = mid;
     }
@@ -2181,7 +2180,7 @@ static void test_model_unload_and_guards() {
                 if (!partial.context().alloc(step, &pad, &err)) break;
                 pads.push_back(std::move(pad));
                 CHECK_MSG(partial.reset_state(&err), err);
-                if (!partial.forward({g_prompt.data(), 2}, &l, &err)) {
+                if (!partial.forward({g_prompt.data(), 2}, &l, &err, true)) {
                     // Chunk 0 failed on host alloc: n_past stays 0, logits cleared, state NOT poisoned.
                     CHECK(partial.n_past() == 0 && l.empty());
                     saw_chunk0_fail = true;
@@ -2192,21 +2191,21 @@ static void test_model_unload_and_guards() {
         }
         CHECK_MSG(saw_chunk0_fail, "failed to tighten headroom below one GPU buffer quantum");
         // Verify chunk-0 failure did NOT poison state_ok (succeeds without reset_state()).
-        CHECK_MSG(partial.forward({g_prompt.data(), 2}, &l, &err), "chunk-0 failure must not poison state: " + err);
-        // Now chunk 0 (nb = 0) fits, and chunk 1 (nb = 1, +2 buffers) MUST fail after commit.
+        CHECK_MSG(partial.forward({g_prompt.data(), 2}, &l, &err, true), "chunk-0 failure must not poison state: " + err);
+        // Now chunk 0 (nb = 0) fits, and chunk 5 (nb = 3, +2 buffers) MUST fail after commit.
         CHECK_MSG(partial.reset_state(&err), err);
         err.clear();
-        CHECK(!partial.forward({g_prompt.data(), 4}, &l, &err));
-        CHECK_MSG(partial.n_past() == 2, "expected chunk 0 committed (n_past==2), got " + std::to_string(partial.n_past()));
+        CHECK(!partial.forward({g_prompt.data(), 12}, &l, &err, true));
+        CHECK_MSG(partial.n_past() == 10, "expected five chunks committed (n_past==10), got " + std::to_string(partial.n_past()));
         CHECK_MSG(l.empty(), "partial failure must clear stale logits");
         CHECK_MSG(err.find("partial prefill") != std::string::npos && err.find("reset_state") != std::string::npos, err);
     }
     // Even after releasing hold+pads, retrying without reset_state() must fail closed.
     err.clear();
-    CHECK(!partial.forward({g_prompt.data(), 1}, &l, &err) && err.find("reset_state") != std::string::npos);
+    CHECK(!partial.forward({g_prompt.data(), 1}, &l, &err, true) && err.find("reset_state") != std::string::npos);
     CHECK_MSG(partial.reset_state(&err), err);
     CHECK(partial.n_past() == 0);
-    CHECK_MSG(partial.forward({g_prompt.data(), 4}, &l, &err), err);
+    CHECK_MSG(partial.forward({g_prompt.data(), 12}, &l, &err, true), err);
     partial.unload();
     CHECK(partial.allocated_bytes() == 0);
 }

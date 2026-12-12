@@ -8,7 +8,7 @@
 //  * GPU memory is MTLResourceStorageModeShared, tracked per context and
 //    capped by max_gpu_bytes (0 = uncapped).
 //  * min_free_ram_bytes (Studio guardrail) is checked against host available
-//    memory at init and before every weight upload (fails closed).
+//    memory at init and before each new Metal buffer allocation.
 //  * upload_tensor reads exact tensor bytes with pread (never mmap) and
 //    refuses the Engram tensor (per_layer_token_embd.weight) outright: that
 //    table is served only by the F_NOCACHE row gatherer in engram.hpp.
@@ -114,8 +114,15 @@ struct MetalGrid {
     uint32_t x = 1, y = 1, z = 1;
 };
 
-// Host available memory (free + inactive + speculative + purgeable pages,
-// from host_statistics64 / vm_statistics64, overflow-checked). False on a probe failure.
+struct HostRamInfo {
+    uint64_t physical_bytes = 0;
+    uint64_t free_unused_bytes = 0;
+    uint64_t speculative_bytes = 0;  // included in XNU free_count
+    uint64_t inactive_bytes = 0;
+    uint64_t purgeable_bytes = 0;    // diagnostic only, overlaps other queues
+    uint64_t available_bytes = 0;    // free_count + inactive_count, capped at physical RAM
+};
+bool host_ram_info(HostRamInfo* out, std::string* err);
 bool host_available_ram_bytes(uint64_t* out, std::string* err);
 
 // Maps a final MTLCommandBufferStatus (as an integer) plus the GPU error text
@@ -142,8 +149,8 @@ public:
     bool initialized() const;
     std::string device_name() const;
 
+    bool check_host_ram_floor(uint64_t extra_bytes, const char* what, std::string* err) const;
     // Test seam: replaces the host RAM probe (nullptr restores the default).
-    // Must be set before init / upload to take effect.
     void set_ram_probe(RamProbe probe);
 
     uint64_t max_gpu_bytes() const;
@@ -164,6 +171,9 @@ public:
     // zero == false skips the CPU zero-fill (only for buffers every reader
     // sees fully written by an earlier dispatch).
     bool alloc_scratch(uint64_t bytes, const MetalBuffer** out, std::string* err, bool zero = true);
+
+    // Serial dispatches may reuse the same fully overwritten buffer within a batch.
+    bool alloc_reusable_batch_scratch(uint32_t slot, uint64_t bytes, const MetalBuffer** out, std::string* err);
 
     // Persistent scratch arena (see the file comment). reserve replaces any
     // previous arena (refused inside a batch); the buffer is charged against
@@ -257,7 +267,6 @@ private:
     std::shared_ptr<detail::MetalImpl> impl_;
     RamProbe probe_ = nullptr;
     MetalBuffer arena_;            // declared after impl_: released first
-    uint64_t arena_cursor_ = 0;
     uint64_t arena_fallbacks_ = 0;
     uint64_t batch_arena_uses_ = 0;
     bool prefer_small_mm_ = false;

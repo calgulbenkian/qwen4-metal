@@ -2207,14 +2207,14 @@ const char* const kSrcSpec = R"MSL(
 // t + 1 < n_tok the post-step register state M is written to
 // snap_ssm[(t * (n_v_heads * dv) + row) * dk + i]. The recurrence itself
 // (and the final state / outputs) is bit-identical to kernel_gdn_recurrence.
-// The parameter block is bound as buffer 5 so snap_ssm sits at buffer 6.
+// Inline parameters follow the six device buffers.
 kernel void kernel_gdn_recurrence_snap(device const float* qkv [[buffer(0)]],
                                        device const float* beta [[buffer(1)]],
                                        device const float* g [[buffer(2)]],
                                        device float* state [[buffer(3)]],
                                        device float* out [[buffer(4)]],
-                                       constant GdnParams& p [[buffer(5)]],
-                                       device float* snap_ssm [[buffer(6)]],
+                                       device float* snap_ssm [[buffer(5)]],
+                                       constant GdnParams& p [[buffer(6)]],
                                        uint tgid [[threadgroup_position_in_grid]],
                                        ushort sgid [[simdgroup_index_in_threadgroup]],
                                        ushort lane [[thread_index_in_simdgroup]]) {

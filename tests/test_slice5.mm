@@ -1007,7 +1007,10 @@ static void test_profiles_and_ram() {
     CHECK(!host_available_ram_bytes(nullptr, &err));
     const uint64_t phys = static_cast<uint64_t>([[NSProcessInfo processInfo] physicalMemory]);
     CHECK_MSG(avail > 0 && avail <= phys, std::to_string(avail));
-    // The probe counts free + inactive + speculative + purgeable pages.
+    HostRamInfo info;
+    CHECK(host_ram_info(&info, &err));
+    CHECK(info.physical_bytes == phys);
+    CHECK(info.available_bytes == std::min(phys, info.free_unused_bytes + info.speculative_bytes + info.inactive_bytes));
     const mach_port_t host = mach_host_self();
     vm_size_t page = 0;
     vm_statistics64_data_t vs{};
@@ -1018,8 +1021,7 @@ static void test_profiles_and_ram() {
     mach_port_deallocate(mach_task_self(), host);
     CHECK(ok);
     if (ok) {
-        const uint64_t want = (static_cast<uint64_t>(vs.free_count) + vs.inactive_count + vs.speculative_count +
-                               vs.purgeable_count) * page;
+        const uint64_t want = (static_cast<uint64_t>(vs.free_count) + vs.inactive_count) * page;
         uint64_t again = 0;
         CHECK(host_available_ram_bytes(&again, &err));
         const uint64_t diff = again > want ? again - want : want - again;

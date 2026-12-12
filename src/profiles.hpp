@@ -5,8 +5,8 @@
 //    carry max_gpu_bytes, min_free_ram_bytes, max_ctx, max_ubatch and
 //    idle_unload_sec.
 //  * Resolution is order-independent by construction: built-in defaults ->
-//    the named profile -> every explicitly given CLI value. An explicit flag
-//    therefore always wins, wherever it appears relative to --profile.
+//    the named profile -> explicit CLI values. Studio refuses any override
+//    below its 16 GiB free-RAM floor.
 //  * Unknown profile names fail closed (no fallback, no prefix matching).
 //
 // Pure C++20 (no Metal / Objective-C).
@@ -59,7 +59,7 @@ const HostProfile* find_host_profile(std::string_view name);
 std::string host_profile_names();
 
 // defaults -> profile (when profile_name is non-empty) -> overrides.
-// Fails closed (returns false, sets *err) on an unknown profile name.
+// Fails closed (returns false, sets *err) on an unknown profile or a lowered Studio RAM floor.
 bool resolve_guardrails(std::string_view profile_name, const GuardrailOverrides& overrides, Guardrails* out,
                         std::string* err);
 
