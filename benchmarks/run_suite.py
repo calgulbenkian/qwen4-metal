@@ -109,7 +109,7 @@ def sha256_file(path: str) -> str:
     return h.hexdigest()
 
 
-def get_host_info(host_label: str = "", binary: str = "") -> Dict[str, Any]:
+def get_host_info(host_label: str = "", binary: str = "", runner_path: Optional[Path] = None) -> Dict[str, Any]:
     repo_root = Path(__file__).resolve().parent.parent
 
     def sysctl(key: str) -> str:
@@ -162,7 +162,7 @@ def get_host_info(host_label: str = "", binary: str = "") -> Dict[str, Any]:
         "host_label": host_label,
         "git_sha": git_sha,
         "git_dirty": dirty,
-        "runner_sha256": sha256_file(str(Path(__file__).resolve()))[:16],
+        "runner_sha256": sha256_file(str((runner_path or Path(__file__)).resolve()))[:16],
         "binary_sha256": sha256_file(binary)[:16] if binary and os.path.isfile(binary) else "unknown",
         "clang_version": clang_ver,
         "chip": chip,
@@ -399,17 +399,28 @@ def _start_ready_server(
     finally:
         os.close(r_fd)
 
-    if b"\n" not in buf:
-        proc.terminate()
-        try:
-            proc.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
+    def _kill_child() -> None:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
         th.join(timeout=2)
+
+    if b"\n" not in buf:
+        _kill_child()
         raise RuntimeError("server failed readiness: " + " | ".join(stderr_lines[-5:]))
 
-    ready = json.loads(buf.split(b"\n", 1)[0].decode("utf-8"))
+    try:
+        ready = json.loads(buf.split(b"\n", 1)[0].decode("utf-8"))
+        port = int(ready["port"])
+        if port <= 0 or port > 65535:
+            raise ValueError(f"invalid port: {port}")
+    except Exception as exc:
+        _kill_child()
+        raise RuntimeError(f"malformed readiness line ({exc}): " + " | ".join(stderr_lines[-5:])) from exc
     return proc, ready, stderr_lines
 
 
@@ -578,8 +589,8 @@ def exp_ssd(args: argparse.Namespace) -> List[Dict[str, Any]]:
         except Exception as exc:
             rows.append({"experiment": "ssd", "config": label, "rc": 1, "status": "failed", "error": str(exc)})
             continue
-        port = int(ready["port"])
         try:
+            port = int(ready["port"])
             # Wait for eager load to complete.
             deadline = time.monotonic() + 180.0
             health0: Optional[Dict[str, Any]] = None
@@ -785,9 +796,20 @@ def exp_spec(args: argparse.Namespace) -> List[Dict[str, Any]]:
                     trials.append(run_q4m(args.binary, cmd))
 
                 ok_trials = [t for t in trials if t["rc"] == 0 and t.get("stdout_sha256") and t.get("decode_tokens", 0) > 0]
-                if not ok_trials:
-                    r = dict(trials[-1])
+                bad_trials = [t for t in trials if not (t["rc"] == 0 and t.get("stdout_sha256") and t.get("decode_tokens", 0) > 0)]
+                if len(ok_trials) != len(trials):
+                    first_bad = bad_trials[0]
+                    r = dict(first_bad)
+                    r["status"] = first_bad.get("status") if first_bad.get("status") in ("failed", "guardrail_refused") else "failed"
+                    if r["rc"] == 0:
+                        r["rc"] = 1
+                    r["error"] = first_bad.get("error") or f"incomplete trial set ({len(ok_trials)}/{len(trials)} succeeded)"
                     r["trials_count"] = len(trials)
+                    r["trials_ok"] = len(ok_trials)
+                    r["trials_failed"] = len(bad_trials)
+                    r["trial_decode_tps"] = [t.get("decode_tps", 0.0) for t in ok_trials]
+                    r["failed_trial_errors"] = [t.get("error") or f"rc={t.get('rc')} stdout_bytes={t.get('stdout_bytes', 0)}" for t in bad_trials]
+                    r["all_trials_identical_sha"] = False
                     r["greedy_exact_match"] = False
                 else:
                     # Pick median decode_tps trial while preserving all trial numbers.
@@ -795,6 +817,8 @@ def exp_spec(args: argparse.Namespace) -> List[Dict[str, Any]]:
                     med_idx = len(ok_sorted) // 2
                     r = dict(ok_sorted[med_idx])
                     r["trials_count"] = len(trials)
+                    r["trials_ok"] = len(ok_trials)
+                    r["trials_failed"] = 0
                     r["trial_decode_tps"] = [t.get("decode_tps", 0.0) for t in ok_trials]
                     r["trial_prefill_tps"] = [t.get("prefill_tps", 0.0) for t in ok_trials]
                     r["decode_tps_median"] = round(statistics.median(r["trial_decode_tps"]), 2)
@@ -803,7 +827,7 @@ def exp_spec(args: argparse.Namespace) -> List[Dict[str, Any]]:
                     r["all_trials_identical_sha"] = len({t["stdout_sha256"] for t in ok_trials}) == 1
 
                 if mlabel == "baseline":
-                    if r["rc"] == 0 and r.get("stdout_sha256"):
+                    if r["status"] == "ok" and r["rc"] == 0 and r.get("stdout_sha256"):
                         base_sha = r["stdout_sha256"]
                         base_tps = r.get("decode_tps_median", r.get("decode_tps"))
                 r["experiment"] = "spec"
@@ -812,12 +836,15 @@ def exp_spec(args: argparse.Namespace) -> List[Dict[str, Any]]:
                 r["workload"] = wname
                 r["mode"] = mlabel
                 r["greedy_exact_match"] = bool(
-                    r["rc"] == 0
+                    r["status"] == "ok"
+                    and r["rc"] == 0
+                    and r.get("trials_failed", 0) == 0
+                    and r.get("trials_ok", 0) == len(trials)
                     and r.get("stdout_bytes", 0) > 0
                     and r.get("stdout_sha256") is not None
                     and base_sha is not None
                     and r["stdout_sha256"] == base_sha
-                    and r.get("all_trials_identical_sha", True)
+                    and r.get("all_trials_identical_sha") is True
                 )
                 med_tps = r.get("decode_tps_median", r.get("decode_tps"))
                 if base_tps and med_tps:

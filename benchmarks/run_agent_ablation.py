@@ -227,8 +227,8 @@ def run_fixed_transcript_cell(
         "--temp", "0",
     ]
     srv, ready, _stderr = _start_ready_server(binary, base_args)
-    port = int(ready["port"])
     try:
+        port = int(ready["port"])
         _wait_health_loaded(srv, port)
         turns: List[Dict[str, Any]] = []
         shas: List[str] = []
@@ -420,8 +420,8 @@ def run_live_cell(
         "--temp", "0",
     ]
     srv, ready, _stderr = _start_ready_server(binary, base_args)
-    port = int(ready["port"])
     try:
+        port = int(ready["port"])
         _wait_health_loaded(srv, port)
         with tempfile.TemporaryDirectory(prefix=f"q4m_ablation_{label}_") as tmp:
             ws = Path(tmp) / "ws"
@@ -524,7 +524,7 @@ def main() -> int:
 
     repo_root = Path(__file__).resolve().parent.parent
     agent_script = repo_root / "tools" / "q4m_agent.py"
-    host = get_host_info(args.host_label, binary=args.binary)
+    host = get_host_info(args.host_label, binary=args.binary, runner_path=Path(__file__))
 
     prefixes = build_fixed_transcript(args.turns)
     print(f"[fixed_transcript] running {args.turns}-turn controlled cache isolation...", flush=True)

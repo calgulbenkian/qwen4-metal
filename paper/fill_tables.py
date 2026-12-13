@@ -252,10 +252,21 @@ def main() -> None:
     m["ssd_cut_m4_nat"] = ssd_ratio(m4, "zero_ram_native", "lru_64mb_native")
     m["ssd_cut_m1_nat"] = ssd_ratio(m1, "zero_ram_native", "lru_64mb_native")
     m["ssd_cut_m1_q8"] = ssd_ratio(m1, "zero_ram_ext_q8_0", "lru_64mb_ext_q8_0")
-    # Engram row cut (deterministic engine-level I/O reduction!)
-    st_z0_rows = find_one(st, "st_z0", experiment="ssd", config="zero_ram_native", workload="4k_64dec", status="ok")["engram_rows_delta"]
-    st_l0_rows = find_one(st, "st_l0", experiment="ssd", config="lru_64mb_native", workload="4k_64dec", status="ok")["engram_rows_delta"]
-    m["ssd_engram_row_cut"] = f"{st_z0_rows / st_l0_rows:.2f}$\\times$"
+    # Engram row cut range across all 3 hosts (exact deterministic engine I/O cut)
+    engram_cuts = []
+    for rows, c0, c1 in [
+        (st, "zero_ram_native", "lru_64mb_native"),
+        (st, "zero_ram_ext_q8_0", "lru_64mb_ext_q8_0"),
+        (m4, "zero_ram_native", "lru_64mb_native"),
+        (m1, "zero_ram_native", "lru_64mb_native"),
+        (m1, "zero_ram_ext_q8_0", "lru_64mb_ext_q8_0"),
+    ]:
+        r0 = find_one(rows, "ec0", experiment="ssd", config=c0, workload="4k_64dec", status="ok")["engram_rows_delta"]
+        r1 = find_one(rows, "ec1", experiment="ssd", config=c1, workload="4k_64dec", status="ok")["engram_rows_delta"]
+        engram_cuts.append(r0 / r1)
+    m["ssd_engram_row_cut_lo"] = f"{min(engram_cuts):.2f}$\\times$"
+    m["ssd_engram_row_cut_hi"] = f"{max(engram_cuts):.2f}$\\times$"
+    m["ssd_engram_row_cut"] = f"{engram_cuts[0]:.2f}$\\times$"
 
     # ------------------------------------------------------------------
     # 6. Speculative Decoding (3-trial medians + full strict parity)
@@ -269,8 +280,11 @@ def main() -> None:
             raise SystemExit(f"FAIL-CLOSED: invalid spec row: {r}")
         if r.get("greedy_exact_match") is not True or r.get("all_trials_identical_sha") is not True:
             raise SystemExit(f"FAIL-CLOSED: greedy parity mismatch on {r.get('model')} {r.get('workload')} {r.get('mode')}")
-        if r.get("trials_count") != 3:
-            raise SystemExit(f"FAIL-CLOSED: expected 3 trials on {r.get('mode')}, got {r.get('trials_count')}")
+        if r.get("trials_count") != 3 or len(r.get("trial_decode_tps", [])) != 3 or r.get("trials_failed", 0) != 0:
+            raise SystemExit(
+                f"FAIL-CLOSED: incomplete 3-trial record on {r.get('mode')}: "
+                f"count={r.get('trials_count')} ok_len={len(r.get('trial_decode_tps', []))} failed={r.get('trials_failed', 0)}"
+            )
 
     m["spec_total_modes"] = str(len(all_spec))
     m["spec_nonbase_modes"] = str(len(non_base_spec))
@@ -311,15 +325,34 @@ def main() -> None:
                 m[f"sp_{host_tag}_{mode}_{wsuf}_sp"] = f"{r['speedup_vs_base']:.2f}$\\times$"
                 m[f"sp_{host_tag}_{mode}_{wsuf}_acc"] = "n/a" if mode == "baseline" else f"{r['spec_accept_rate']:.1f}\\%"
 
+    # Adaptive vs fixed N-gram delta on code refactor
+    for htag, rows in [("st", st), ("m4", m4)]:
+        ad = find_one(rows, f"ad_{htag}", experiment="spec", model_tag="primary", workload="code_refactor", mode="ngram_6")
+        fx = find_one(rows, f"fx_{htag}", experiment="spec", model_tag="primary", workload="code_refactor", mode="ngram_6_fixed")
+        m[f"sp_{htag}_adapt_vs_fixed_pct"] = f"{100.0 * (fx['decode_tps_median'] - ad['decode_tps_median']) / fx['decode_tps_median']:.1f}\\%"
+
     # ------------------------------------------------------------------
     # 7. Controlled Agent & turn_snap Ablations (Fixed-Transcript + Live 2x2)
     # ------------------------------------------------------------------
+    st_shas = [t["reply_sha256"] for t in ab_st["fixed_transcript"]["turn_snap_on"]["turns"]]
+    m4_shas = [t["reply_sha256"] for t in ab_m4["fixed_transcript"]["turn_snap_on"]["turns"]]
+    if st_shas != m4_shas:
+        raise SystemExit("FAIL-CLOSED: fixed-transcript cross-host SHA mismatch between Studio and M4 Pro")
+
+    ts512_cells = [c for ab in (ab_st, ab_m4) for c in ab["live_2x2"] if c["turn_snap_mb"] == 512]
+    m["lv_ts512_hit_lo"] = f"{min(c['cache_hit_ratio'] for c in ts512_cells)*100:.1f}\\%"
+    m["lv_ts512_hit_hi"] = f"{max(c['cache_hit_ratio'] for c in ts512_cells)*100:.1f}\\%"
+    m["lv_ts512_tsmb_lo"] = f"{min(c['turn_snap_mb_used'] for c in ts512_cells):.1f}"
+    m["lv_ts512_tsmb_hi"] = f"{max(c['turn_snap_mb_used'] for c in ts512_cells):.1f}"
+
     for host_tag, ab in [("st", ab_st), ("m4", ab_m4)]:
         ft = ab["fixed_transcript"]
         off = ft["turn_snap_off"]
         on = ft["turn_snap_on"]
         m[f"ft_{host_tag}_off_wall"] = f"{off['wall_s']:.1f}"
         m[f"ft_{host_tag}_on_wall"] = f"{on['wall_s']:.1f}"
+        m[f"ft_{host_tag}_off_spt"] = f"{off['wall_s'] / off['num_turns']:.1f}"
+        m[f"ft_{host_tag}_on_spt"] = f"{on['wall_s'] / on['num_turns']:.1f}"
         m[f"ft_{host_tag}_off_t10"] = f"{off['turns'][-1]['wall_s']:.2f}"
         m[f"ft_{host_tag}_on_t10"] = f"{on['turns'][-1]['wall_s']:.2f}"
         m[f"ft_{host_tag}_t10_sp"] = f"{off['turns'][-1]['wall_s'] / on['turns'][-1]['wall_s']:.2f}$\\times$"
@@ -332,10 +365,16 @@ def main() -> None:
         m[f"ft_{host_tag}_wall_sp"] = f"{ft['wall_speedup']:.2f}$\\times$"
         m[f"ft_{host_tag}_fresh_red"] = f"{ft['fresh_prompt_reduction']:.2f}$\\times$"
 
+        by_cell = {c["cell"]: c for c in ab["live_2x2"]}
+        spt_off = by_cell["ts0_recovery"]["wall_s"] / by_cell["ts0_recovery"]["total_turns"]
+        spt_on = by_cell["ts512_recovery"]["wall_s"] / by_cell["ts512_recovery"]["total_turns"]
+        m[f"lv_{host_tag}_spt_sp"] = f"{spt_off / spt_on:.2f}$\\times$"
+        m[f"lv_{host_tag}_fresh_red"] = f"{by_cell['ts0_recovery']['fresh_prompt_tokens'] / by_cell['ts512_recovery']['fresh_prompt_tokens']:.2f}$\\times$"
         for cell in ab["live_2x2"]:
             cid = cell["cell"]
             m[f"lv_{host_tag}_{cid}_tasks"] = f"{cell['tasks_completed']}/{cell['tasks_total']}"
             m[f"lv_{host_tag}_{cid}_turns"] = str(cell["total_turns"])
+            m[f"lv_{host_tag}_{cid}_pt"] = f"{cell['total_prompt_tokens']:,}"
             m[f"lv_{host_tag}_{cid}_fresh"] = f"{cell['fresh_prompt_tokens']:,}"
             m[f"lv_{host_tag}_{cid}_hit"] = f"{cell['cache_hit_ratio']*100:.1f}\\%"
             m[f"lv_{host_tag}_{cid}_wall"] = f"{cell['wall_s']:.1f}"

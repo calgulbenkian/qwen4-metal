@@ -663,6 +663,8 @@ int run_serve(const GenOptions& o) {
     so.system = o.system;
     so.spec_ngram = o.spec.ngram;
     so.spec_mtp = o.spec.mtp;
+    so.spec_adaptive_ngram = o.spec.adaptive_ngram;
+    so.spec_cost_adaptive = o.spec.cost_adaptive;
     q4m::Server srv(so);
     std::string err;
     if (!srv.start(&err)) return gen_fail("serve: " + err);

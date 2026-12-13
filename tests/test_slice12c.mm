@@ -155,6 +155,8 @@ void cli() {
             json::Value hv;
             CHECK(hresp.status == 200 && json::parse(hresp.body, &hv, nullptr));
             CHECK(hv.find("turn_snap_max_host_bytes") && jnum(hv.find("turn_snap_max_host_bytes")) == 0);
+            CHECK(hv.find("spec_adaptive_ngram") && !hv.find("spec_adaptive_ngram")->as_bool());
+            CHECK(hv.find("spec_cost_adaptive") && !hv.find("spec_cost_adaptive")->as_bool());
         } else CHECK(line.empty());
         if (!token.empty() || !line.empty()) kill(pid, SIGTERM);
         int status = 0;

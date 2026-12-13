@@ -170,7 +170,7 @@ def make_fig1_architecture() -> None:
     box(86.5, 2.0, 26.5, 20.5,
         "Broker, Agent & SwiftUI App",
         "dir_fd + O_NOFOLLOW broker\n"
-        "Typed verify_id (no raw shell)\n"
+        "Typed verify_id (shell off by default)\n"
         "Predictive /api/tokenize compact\n"
         "--events-jsonl & --control-fd\n"
         "Qwen4 Metal.app (Swift 5 CLT)\n"
@@ -235,11 +235,13 @@ def make_fig2_kv_memory() -> None:
             fontweight="bold",
         )
 
-    # Also plot populated 128K peak footprint marker on Studio & M4 Pro
+    # Plot BOTH Studio and M4 Pro populated 128K peak footprint markers explicitly
     st_lc = find_one(st, "st_lc128", experiment="longctx", kv_mode="nvfp4", bucket="128k", status="ok")
     m4_lc = find_one(m4, "m4_lc128", experiment="longctx", kv_mode="nvfp4", bucket="128k", status="ok")
     ax1.scatter([128], [st_lc["peak_footprint_mb"] / 1024.0], marker="D", s=34, color=C_BLUE, zorder=6,
-                label=f"128K Peak ({st_lc['peak_footprint_mb']/1024:.2f} / {m4_lc['peak_footprint_mb']/1024:.2f} GiB)")
+                label=f"128K Peak: Studio {st_lc['peak_footprint_mb']/1024:.2f} GiB")
+    ax1.scatter([128], [m4_lc["peak_footprint_mb"] / 1024.0], marker="v", s=32, color=C_PURPLE, zorder=6,
+                label=f"128K Peak: M4 Pro {m4_lc['peak_footprint_mb']/1024:.2f} GiB")
 
     ax1.set_title("(a) M3 Ultra & M4 Pro (i1-Q4_K_M)")
     ax1.set_xlabel("Configured Context Length (K tokens)")
@@ -385,13 +387,11 @@ def make_fig4_speculative() -> None:
     b2 = ax1.bar(x + w / 2, yp, width=w, yerr=ep, capsize=2.0, error_kw={"lw": 0.8}, label="Technical Prose", color=C_ORANGE, edgecolor="white")
     for rect, r in zip(b1, c_rows):
         h = r["decode_tps_max"]
-        acc = r.get("spec_accept_rate", 0.0)
-        txt = f"{r['decode_tps_median']:.0f}" + (f"\n({acc:.0f}%)" if r["mode"] != "baseline" else "")
+        txt = f"{r['decode_tps_median']:.0f}" if r["mode"] == "baseline" else f"{r['decode_tps_median']:.0f}\n({r['spec_accept_rate']:.0f}%)"
         ax1.text(rect.get_x() + rect.get_width() / 2 - 0.02, h + 1.8, txt, ha="center", va="bottom", fontsize=5.6, color=C_BLUE, fontweight="bold")
     for rect, r in zip(b2, p_rows):
         h = r["decode_tps_max"]
-        acc = r.get("spec_accept_rate", 0.0)
-        txt = f"{r['decode_tps_median']:.0f}" + (f"\n({acc:.0f}%)" if r["mode"] != "baseline" else "")
+        txt = f"{r['decode_tps_median']:.0f}" if r["mode"] == "baseline" else f"{r['decode_tps_median']:.0f}\n({r['spec_accept_rate']:.0f}%)"
         ax1.text(rect.get_x() + rect.get_width() / 2 + 0.04, h + 1.8, txt, ha="center", va="bottom", fontsize=5.5, color=C_ORANGE)
 
     ax1.set_title("(a) M3 Ultra MTP-Q4_K_M (3-Trial Medians)")
