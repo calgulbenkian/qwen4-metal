@@ -623,6 +623,21 @@ class TestController(unittest.TestCase):
         agent = self.agent(plan(TASK), reply(write("pass"), skip="cap"), reply(verify(), FINISH))
         self.assertEqual(agent.run("create").compactions, 1)
 
+    def test_no_fallback_recovery_disables_text_tool_recovery(self):
+        raw_choice = {
+            "finish_reason": "stop",
+            "message": {"content": '<tool_call>{"name": "list_files", "arguments": {}}</tool_call>'},
+        }
+        a_on = self.agent()
+        calls_on, err_on = a_on._turn_calls(raw_choice, 1)
+        self.assertEqual(err_on, None)
+        self.assertEqual(len(calls_on), 1)
+        a_off = self.agent()
+        a_off.fallback_recovery = False
+        calls_off, err_off = a_off._turn_calls(raw_choice, 1)
+        self.assertEqual(calls_off, [])
+        self.assertEqual(err_off, "No complete structured call")
+
 
 if __name__ == "__main__":
     unittest.main()

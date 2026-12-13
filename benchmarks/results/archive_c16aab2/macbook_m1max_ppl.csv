@@ -1,0 +1,6 @@
+host_label,git_sha,chip,rc,wall_s,stdout_bytes,stdout_sha256,load_s,load_gpu_mb,engram_type,kv_cache,ppl_tokens,ppl_scored,nll,ppl,prefill_tps,elapsed_s,experiment,config,model
+m1-max,c16aab2,Apple M1 Max,0,45.351,112,c7af90da3feec4a010065a78cf36e1d16b3fc177046576bc17380551b2fa85ae,6.88,18822.7,IQ4_NL,f32,4096,4094,1.951876,7.0419,120.92,37.923,ppl,native_f32,Qwen4-35B-A3B-OBLITERATED.i1-IQ4_XS.gguf
+m1-max,c16aab2,Apple M1 Max,0,44.63,112,640c4abe0a02a607a4f30a83ca774b6d5af45f7222ef174a87f8b237351d71eb,6.97,18740.2,IQ4_NL,f16,4096,4094,1.952009,7.0428,123.85,37.115,ppl,native_f16,Qwen4-35B-A3B-OBLITERATED.i1-IQ4_XS.gguf
+m1-max,c16aab2,Apple M1 Max,0,45.374,114,fa5db7ed8e209b6a4f8378d9fd7ad3c20ded2b2c688cdc26476745c6a5397316,6.93,18685.2,IQ4_NL,nvfp4,4096,4094,1.953779,7.0553,121.19,37.899,ppl,native_nvfp4,Qwen4-35B-A3B-OBLITERATED.i1-IQ4_XS.gguf
+m1-max,c16aab2,Apple M1 Max,0,45.077,110,d37b4aa7791c508c74bb0ac47b3357e507026de11de5c669e49deeee1db43dcb,6.98,18822.7,Q8_0,f32,4096,4094,1.943411,6.9825,122.34,37.512,ppl,ext_q8_0_f32,Qwen4-35B-A3B-OBLITERATED.i1-IQ4_XS.gguf
+m1-max,c16aab2,Apple M1 Max,0,44.634,112,bd89f4534999a80ea15970b8d5dc14e2e9e28b0a2841c984d09c926b57312d6e,6.89,18685.2,Q8_0,nvfp4,4096,4094,1.94625,7.0024,123.67,37.19,ppl,ext_q8_0_nvfp4,Qwen4-35B-A3B-OBLITERATED.i1-IQ4_XS.gguf

@@ -6,6 +6,7 @@ final class Workbench {
     let engine = EngineSupervisor()
     let pasteboard = PasteboardController()
     var theme = AppAppearanceTheme.snowCountry
+    var inspecting = true
     var stage = WorkbenchStage.draft
     var failure: FailureBanner?
     var health: HealthSnapshot?

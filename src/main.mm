@@ -176,6 +176,7 @@ struct GenOptions {
     bool have_port = false;
     int auth_token_fd = -1, ready_fd = -1;
     bool lazy_load = false;
+    std::optional<uint64_t> turn_snap_max_host_bytes;
     // --ppl (specs/SLICE-9-PLE-ROOFLINE.md §3.3).
     std::string ppl_path;
     bool have_ppl = false;
@@ -216,6 +217,7 @@ void usage(FILE* f) {
                  "  --spec-ngram K      draft up to K tokens from the longest repeated suffix (0..16, default 0 = off)\n"
                  "  --spec-mtp K        draft up to K tokens with the GGUF's MTP block when the N-gram drafter has\n"
                  "                      no match (0..8, default 0 = off; needs an MTP GGUF)\n"
+                 "  --no-adaptive-ngram disable adaptive N-gram AIMD/cost backoff (controlled ablation only)\n"
                  "perplexity (--ppl <text_file>; prints one summary line, never the text):\n"
                  "  --ppl-ctx N         window length in tokens (default min(max_ctx, 2048); 2..max_ctx)\n"
                  "  --ppl-stride N      sliding stride (0 = non-overlapping windows, default; else <= ctx / 2)\n"
@@ -225,6 +227,7 @@ void usage(FILE* f) {
                  "  --ready-fd N        write one JSON line after listen, then close N\n"
                  "  --port N            TCP port on 127.0.0.1 (default 8484; 0 = ephemeral)\n"
                  "  --idle-unload-sec N release the GPU after N idle seconds (0 = never)\n"
+                 "  --turn-snap-mb N    host RAM cap for per-turn prefix snapshots, 0..4096 MiB (0 = off, default 512)\n"
                  "  --lazy-load         start with no GPU memory; load on the first chat request\n"
                  "Generated text goes to stdout; telemetry goes to stderr. Nothing is written to disk.\n"
                  "In --serve mode prompts and replies stay in RAM and are never logged.\n");
@@ -344,6 +347,9 @@ int parse_gen_args(int argc, char** argv, GenOptions* o) {
         } else if (a == "--spec-mtp") {
             if (!parse_u64_arg(val(), &u) || u > 8) return bad("--spec-mtp (0..8)");
             o->spec.mtp = static_cast<uint32_t>(u);
+        } else if (a == "--no-adaptive-ngram") {
+            o->spec.adaptive_ngram = false;
+            o->spec.cost_adaptive = false;
         } else if (a == "--kv-cache") {
             const char* v = val();
             if (!v || !q4m::parse_kv_cache_type(v, &o->engine.kv_cache)) {
@@ -368,6 +374,9 @@ int parse_gen_args(int argc, char** argv, GenOptions* o) {
         } else if (a == "--idle-unload-sec") {
             if (!parse_u64_arg(val(), &u) || u > 7u * 24u * 3600u) return bad("--idle-unload-sec");
             o->overrides.idle_unload_sec = static_cast<uint32_t>(u);
+        } else if (a == "--turn-snap-mb") {
+            if (!parse_u64_arg(val(), &u) || u > 4096) return bad("--turn-snap-mb (0..4096)");
+            o->turn_snap_max_host_bytes = u << 20;
         } else if (a == "--lazy-load") {
             o->lazy_load = true;
         } else if (a == "--help" || a == "-h") {
@@ -399,7 +408,7 @@ int parse_gen_args(int argc, char** argv, GenOptions* o) {
         return 2;
     }
     if (!o->serve && (o->have_port || o->lazy_load || o->overrides.idle_unload_sec ||
-                      o->ready_fd >= 0 || o->auth_token_fd >= 0)) {
+                      o->turn_snap_max_host_bytes || o->ready_fd >= 0 || o->auth_token_fd >= 0)) {
         std::fprintf(stderr, "qwen4-metal: server options apply to --serve only\n");
         return 2;
     }
@@ -646,6 +655,7 @@ int run_serve(const GenOptions& o) {
         if (!ok) return gen_fail("serve: invalid or unreadable bearer token fd");
     }
     so.idle_unload_sec = o.idle_unload_sec;
+    if (o.turn_snap_max_host_bytes) so.turn_snap_max_host_bytes = *o.turn_snap_max_host_bytes;
     so.lazy_load = o.lazy_load;
     so.think = o.think;
     so.max_tokens = o.max_tokens;
@@ -653,6 +663,8 @@ int run_serve(const GenOptions& o) {
     so.system = o.system;
     so.spec_ngram = o.spec.ngram;
     so.spec_mtp = o.spec.mtp;
+    so.spec_adaptive_ngram = o.spec.adaptive_ngram;
+    so.spec_cost_adaptive = o.spec.cost_adaptive;
     q4m::Server srv(so);
     std::string err;
     if (!srv.start(&err)) return gen_fail("serve: " + err);

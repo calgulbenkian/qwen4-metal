@@ -87,6 +87,8 @@ struct ServerOptions {
     // options are raised to match (spec_max_draft, enable_mtp).
     uint32_t spec_ngram = 0;
     uint32_t spec_mtp = 0;
+    bool spec_adaptive_ngram = true;
+    bool spec_cost_adaptive = true;
 
     // Optional inherited control pipes. The server owns ready_fd once started.
     std::string auth_token;  // empty disables bearer authentication

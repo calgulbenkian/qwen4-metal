@@ -1,39 +1,101 @@
 #!/usr/bin/env python3
-"""Programmatically substitute %%FILL_*%% placeholders in paper/main.tex
-verbatim from benchmarks/results/*.json so zero transcription errors can occur.
+"""Fail-closed benchmark validator, manifest builder, and LaTeX macro generator.
+
+Reads verified hardware telemetry from benchmarks/results/*.json (plus archived
+c16aab2 baselines for exact before/after optimization deltas), enforces strict
+provenance, cardinality, non-zero GPU residency, and greedy SHA-256 parity
+invariants, and writes:
+  - paper/generated_metrics.tex  (compile-time checked via \\qval{key})
+  - benchmarks/results/manifest.json (machine-readable reproducibility manifest)
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
-import re
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 ROOT = Path(__file__).resolve().parent.parent
 RES = ROOT / "benchmarks" / "results"
-TEX = ROOT / "paper" / "main.tex"
+ARCH = RES / "archive_c16aab2"
+OUT_TEX = ROOT / "paper" / "generated_metrics.tex"
+OUT_MANIFEST = RES / "manifest.json"
 
 
-def load(name: str) -> List[Dict[str, Any]]:
-    return json.loads((RES / name).read_text(encoding="utf-8"))["rows"]
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
 
 
-def find_one(rows: List[Dict[str, Any]], **cond: Any) -> Dict[str, Any]:
-    for r in rows:
-        if all(r.get(k) == v for k, v in cond.items()):
-            return r
-    raise KeyError(f"Missing row matching {cond}")
+def load_suite(path: Path, expected_rows: int, allowed_refused: int = 0) -> Dict[str, Any]:
+    if not path.is_file():
+        raise SystemExit(f"FAIL-CLOSED: missing required benchmark artifact: {path}")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    host = data.get("host", {})
+    rows = data.get("rows")
+    if not isinstance(rows, list) or len(rows) != expected_rows:
+        raise SystemExit(
+            f"FAIL-CLOSED: {path.name} expected {expected_rows} rows, got {len(rows) if isinstance(rows, list) else type(rows)}"
+        )
+    if host.get("git_dirty") is not False:
+        raise SystemExit(f"FAIL-CLOSED: {path.name} recorded git_dirty={host.get('git_dirty')} (must be false)")
+    if not host.get("binary_sha256") or host.get("binary_sha256") == "unknown":
+        raise SystemExit(f"FAIL-CLOSED: {path.name} missing binary_sha256")
+    failed = [r for r in rows if r.get("status") == "failed"]
+    if failed:
+        raise SystemExit(f"FAIL-CLOSED: {path.name} contains {len(failed)} unexpected failed rows")
+    refused = [r for r in rows if r.get("status") == "guardrail_refused"]
+    if len(refused) != allowed_refused:
+        raise SystemExit(
+            f"FAIL-CLOSED: {path.name} expected {allowed_refused} guardrail_refused rows, got {len(refused)}"
+        )
+    return data
 
 
-def fmt_pct_delta(val: float, base: float) -> str:
+def load_ablation(path: Path) -> Dict[str, Any]:
+    if not path.is_file():
+        raise SystemExit(f"FAIL-CLOSED: missing required ablation artifact: {path}")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    host = data.get("host", {})
+    if host.get("git_dirty") is not False:
+        raise SystemExit(f"FAIL-CLOSED: {path.name} recorded git_dirty={host.get('git_dirty')}")
+    ft = data.get("fixed_transcript", {})
+    if ft.get("all_turn_outputs_identical_sha") is not True:
+        raise SystemExit(f"FAIL-CLOSED: {path.name} fixed_transcript SHA parity mismatch")
+    live = data.get("live_2x2", [])
+    if len(live) != 4:
+        raise SystemExit(f"FAIL-CLOSED: {path.name} expected 4 live_2x2 cells, got {len(live)}")
+    return data
+
+
+def find_one(rows: List[Dict[str, Any]], label: str, **cond: Any) -> Dict[str, Any]:
+    matches = [r for r in rows if all(r.get(k) == v for k, v in cond.items())]
+    if len(matches) != 1:
+        raise SystemExit(f"FAIL-CLOSED: {label}: expected 1 row for {cond}, found {len(matches)}")
+    return matches[0]
+
+
+def pct_delta(val: float, base: float) -> str:
     d = 100.0 * (val - base) / base
     sign = "+" if d >= 0 else ""
     return f"{sign}{d:.2f}\\%"
 
 
+def pct_gain(new_val: float, old_val: float) -> str:
+    d = 100.0 * (new_val - old_val) / old_val
+    sign = "+" if d >= 0 else ""
+    return f"{sign}{d:.1f}\\%"
+
+
 def fmt_spec_cell(r: Dict[str, Any], is_base: bool = False) -> str:
-    tps = r["decode_tps"]
+    tps = r["decode_tps_median"]
     if is_base:
         return f"{tps:.1f} (1.00$\\times$)"
     sp = r["speedup_vs_base"]
@@ -41,141 +103,379 @@ def fmt_spec_cell(r: Dict[str, Any], is_base: bool = False) -> str:
 
 
 def main() -> None:
-    st = load("studio_m3ultra.json")
-    m4 = load("macbook_m4pro.json")
-    m1 = load("macbook_m1max.json")
-    m1p = load("macbook_m1max_ppl.json")
+    st_doc = load_suite(RES / "studio_m3ultra.json", expected_rows=72, allowed_refused=0)
+    m4_doc = load_suite(RES / "macbook_m4pro.json", expected_rows=38, allowed_refused=0)
+    m1_doc = load_suite(RES / "macbook_m1max.json", expected_rows=42, allowed_refused=5)
+    m1p_doc = load_suite(RES / "macbook_m1max_ppl.json", expected_rows=11, allowed_refused=0)
+    ab_st = load_ablation(RES / "agent_ablation_studio.json")
+    ab_m4 = load_ablation(RES / "agent_ablation_m4pro.json")
 
-    rep: Dict[str, str] = {}
+    st = st_doc["rows"]
+    m4 = m4_doc["rows"]
+    m1 = m1_doc["rows"]
+    m1p = m1p_doc["rows"]
 
-    # 1. Context scaling table (Table 3)
-    for prefix, rows, kv in [("ST", st, "nvfp4"), ("STF", st, "f32"), ("M4", m4, "nvfp4"), ("M1", m1, "nvfp4")]:
-        for bkey, bsuf in [("short", "S"), ("1k", "1K"), ("4k", "4K"), ("16k", "16K"), ("30k", "30K")]:
-            r = find_one(rows, experiment="ctx", kv_mode=kv, bucket=bkey, rc=0)
-            rep[f"FILL_{prefix}_DEC_{bsuf}"] = f"{r['decode_tps']:.1f}"
-            rep[f"FILL_{prefix}_PRE_{bsuf}"] = f"{r['prefill_tps']:.1f}"
+    # Archived c16aab2 baselines for exact before/after Slice 12 comparisons
+    old_st = json.loads((ARCH / "studio_m3ultra.json").read_text(encoding="utf-8"))["rows"]
+    old_m4 = json.loads((ARCH / "macbook_m4pro.json").read_text(encoding="utf-8"))["rows"]
+    old_m1 = json.loads((ARCH / "macbook_m1max.json").read_text(encoding="utf-8"))["rows"]
 
-    # 2. WikiText-2 PPL table (Table 4)
-    q4_f32 = find_one(st, experiment="ppl", config="native_f32", rc=0)
-    q4_f16 = find_one(st, experiment="ppl", config="native_f16", rc=0)
-    q4_nv = find_one(st, experiment="ppl", config="native_nvfp4", rc=0)
-    q4_q8 = find_one(st, experiment="ppl", config="ext_q8_0_f32", rc=0)
-    mtp_f32 = find_one(st, experiment="ppl", config="mtp_q4km_f32", rc=0)
-    mtp_nv = find_one(st, experiment="ppl", config="mtp_q4km_nvfp4", rc=0)
+    m: Dict[str, str] = {}
 
-    iq_f32 = find_one(m1p, experiment="ppl", config="native_f32", rc=0)
-    iq_nv = find_one(m1p, experiment="ppl", config="native_nvfp4", rc=0)
-    iq_q8 = find_one(m1p, experiment="ppl", config="ext_q8_0_f32", rc=0)
-    iq_q8nv = find_one(m1p, experiment="ppl", config="ext_q8_0_nvfp4", rc=0)
+    # ------------------------------------------------------------------
+    # 1. Context scaling (Table tab:ctx) + before/after Slice 12 gains
+    # ------------------------------------------------------------------
+    for prefix, rows, kv in [("st", st, "nvfp4"), ("stf", st, "f32"), ("m4", m4, "nvfp4"), ("m1", m1, "nvfp4")]:
+        for bkey in ("short", "1k", "4k", "16k", "30k"):
+            r = find_one(rows, prefix, experiment="ctx", kv_mode=kv, bucket=bkey, status="ok")
+            m[f"ctx_{prefix}_{bkey}_dec"] = f"{r['decode_tps']:.1f}"
+            m[f"ctx_{prefix}_{bkey}_pre"] = f"{r['prefill_tps']:.1f}"
 
-    for tag, r, base_r in [
-        ("Q4_F32", q4_f32, q4_f32),
-        ("Q4_F16", q4_f16, q4_f32),
-        ("Q4_NV", q4_nv, q4_f32),
-        ("Q4_Q8", q4_q8, q4_f32),
-        ("MTP_F32", mtp_f32, q4_f32),
-        ("MTP_NV", mtp_nv, q4_f32),
-        ("IQ_F32", iq_f32, iq_f32),
-        ("IQ_NV", iq_nv, iq_f32),
-        ("IQ_Q8", iq_q8, iq_f32),
-        ("IQ_Q8NV", iq_q8nv, iq_f32),
-    ]:
-        rep[f"FILL_PPL_{tag}_MB"] = f"{r['load_gpu_mb']:,.1f}"
-        rep[f"FILL_PPL_{tag}"] = f"{r['ppl']:.4f}"
-        rep[f"FILL_PPL_{tag}_D"] = fmt_pct_delta(r["ppl"], base_r["ppl"])
+    # Before-vs-after Slice 12A+12B deltas at 16K and 30K
+    for prefix, new_rows, old_rows in [("st", st, old_st), ("m4", m4, old_m4), ("m1", m1, old_m1)]:
+        for bkey in ("short", "16k", "30k"):
+            nr = find_one(new_rows, f"new_{prefix}", experiment="ctx", kv_mode="nvfp4", bucket=bkey, status="ok")
+            orow = find_one(old_rows, f"old_{prefix}", experiment="ctx", kv_mode="nvfp4", bucket=bkey, rc=0)
+            m[f"gain_{prefix}_{bkey}_dec"] = pct_gain(nr["decode_tps"], orow["decode_tps"])
+            m[f"gain_{prefix}_{bkey}_pre"] = pct_gain(nr["prefill_tps"], orow["prefill_tps"])
+            m[f"old_{prefix}_{bkey}_dec"] = f"{orow['decode_tps']:.1f}"
+            m[f"old_{prefix}_{bkey}_pre"] = f"{orow['prefill_tps']:.1f}"
 
-    iq_delta = 100.0 * (iq_q8["ppl"] - iq_f32["ppl"]) / iq_f32["ppl"]
-    q4_delta = 100.0 * (q4_q8["ppl"] - q4_f32["ppl"]) / q4_f32["ppl"]
-    if iq_delta < -0.2:
-        rep["FILL_PLE_FINDING"] = (
-            f"that while \\texttt{{Q5\\_0}} Engram is already saturated on \\texttt{{i1-Q4\\_K\\_M}} "
-            f"({q4_q8['ppl']:.4f} vs.\\ {q4_f32['ppl']:.4f}, {q4_delta:+.2f}\\%), upgrading "
-            f"\\texttt{{i1-IQ4\\_XS}}'s native \\texttt{{IQ4\\_NL}} Engram to external \\texttt{{Q8\\_0}} "
-            f"improves WikiText-2 perplexity from {iq_f32['ppl']:.4f} to {iq_q8['ppl']:.4f} "
-            f"({iq_delta:+.2f}\\%) at 0\\,MB extra GPU/host RAM"
-        )
-    else:
-        rep["FILL_PLE_FINDING"] = (
-            f"that both native \\texttt{{Q5\\_0}} ({q4_f32['ppl']:.4f} $\\rightarrow$ {q4_q8['ppl']:.4f}, "
-            f"{q4_delta:+.2f}\\%) and \\texttt{{IQ4\\_NL}} ({iq_f32['ppl']:.4f} $\\rightarrow$ {iq_q8['ppl']:.4f}, "
-            f"{iq_delta:+.2f}\\%) Engram tables already lie within measurement noise of \\texttt{{Q8\\_0}} on WikiText-2, "
-            f"while \\texttt{{--ple-gguf}} validates zero-RAM hot-swapping across precision tiers"
-        )
+    # ------------------------------------------------------------------
+    # 2. GPU memory scaling (kvram) + M1 Max guardrail verification
+    # ------------------------------------------------------------------
+    for host_tag, rows in [("st", st), ("m4", m4), ("m1", m1)]:
+        for kv in ("f32", "f16", "nvfp4"):
+            for ctx in (4096, 16384, 32768, 65536, 131072):
+                r = find_one(rows, f"kvram_{host_tag}", experiment="kvram", kv_mode=kv, requested_max_ctx=ctx)
+                if r["status"] == "ok":
+                    mb = float(r["gpu_mb"])
+                    m[f"kvr_{host_tag}_{kv}_{ctx}_mb"] = f"{mb:,.1f}"
+                    m[f"kvr_{host_tag}_{kv}_{ctx}_gib"] = f"{mb / 1024.0:.2f}"
+                else:
+                    m[f"kvr_{host_tag}_{kv}_{ctx}_mb"] = "refused"
 
-    # 3. SSD warm-server telemetry table (Table 5, 4k_64dec workload on Studio)
-    for tag, cfg in [
-        ("Z0", "zero_ram_native"),
-        ("L0", "lru_64mb_native"),
-        ("Z8", "zero_ram_ext_q8_0"),
-        ("L8", "lru_64mb_ext_q8_0"),
-    ]:
-        r = find_one(st, experiment="ssd", config=cfg, workload="4k_64dec", rc=0)
-        rep[f"FILL_SSD_{tag}_PRE"] = f"{r['prefill_tps']:.1f}"
-        rep[f"FILL_SSD_{tag}_DEC"] = f"{r['decode_tps']:.1f}"
-        hits, misses = r["engram_cache_hits"], r["engram_cache_misses"]
-        hr = 100.0 * hits / (hits + misses) if (hits + misses) > 0 else 0.0
-        rep[f"FILL_SSD_{tag}_HIT"] = f"{hr:.1f}\\%"
-        rep[f"FILL_SSD_{tag}_RD"] = f"{r['ssd_read_bytes'] / 1e6:,.1f}"
-        rep[f"FILL_SSD_{tag}_WR"] = f"{r['ssd_write_bytes'] / 1e6:.1f}"
+    # Verify M4 Pro and Studio have identical Metal allocation at every point
+    for kv in ("f32", "f16", "nvfp4"):
+        for ctx in (4096, 16384, 32768, 65536, 131072):
+            rs = find_one(st, "st_kvr_eq", experiment="kvram", kv_mode=kv, requested_max_ctx=ctx, status="ok")
+            r4 = find_one(m4, "m4_kvr_eq", experiment="kvram", kv_mode=kv, requested_max_ctx=ctx, status="ok")
+            if rs["gpu_mb"] != r4["gpu_mb"]:
+                raise SystemExit(f"FAIL-CLOSED: Studio vs M4 Pro kvram mismatch at {kv}/{ctx}")
 
-    z0_rd = find_one(st, experiment="ssd", config="zero_ram_native", workload="4k_64dec", rc=0)["ssd_read_bytes"]
-    l0_rd = find_one(st, experiment="ssd", config="lru_64mb_native", workload="4k_64dec", rc=0)["ssd_read_bytes"]
-    if z0_rd > 0 and l0_rd > 0:
-        cut_pct = 100.0 * (1.0 - l0_rd / z0_rd)
-        ratio = z0_rd / l0_rd
-        rep["FILL_SSD_LRU_CUT"] = f"{cut_pct:.1f}\\% ({ratio:.2f}$\\times$)"
-    else:
-        rep["FILL_SSD_LRU_CUT"] = "over 85\\%"
+    # ------------------------------------------------------------------
+    # 3. Populated Long-Context Capacity (32K, 64K, 96K, 128K on 3 Macs)
+    # ------------------------------------------------------------------
+    for host_tag, rows in [("st", st), ("m4", m4), ("m1", m1)]:
+        for pt in ("32k", "64k", "96k", "128k"):
+            r = find_one(rows, f"longctx_{host_tag}", experiment="longctx", kv_mode="nvfp4", bucket=pt, status="ok")
+            if r.get("decode_tokens", 0) < 30:
+                raise SystemExit(f"FAIL-CLOSED: {host_tag} longctx {pt} decoded too few tokens: {r.get('decode_tokens')}")
+            m[f"lc_{host_tag}_{pt}_tok"] = f"{r['prefill_tokens']:,}"
+            m[f"lc_{host_tag}_{pt}_pre"] = f"{r['prefill_tps']:.1f}"
+            m[f"lc_{host_tag}_{pt}_dec"] = f"{r['decode_tps']:.1f}"
+            m[f"lc_{host_tag}_{pt}_gpu_gib"] = f"{r['gpu_mb'] / 1024.0:.2f}"
+            m[f"lc_{host_tag}_{pt}_peak_gib"] = f"{r['peak_footprint_mb'] / 1024.0:.2f}"
+            m[f"lc_{host_tag}_{pt}_swap"] = f"{int(r['swapouts_delta']):,}"
+            m[f"lc_{host_tag}_{pt}_avail_pre"] = f"{r['host_avail_before_mb'] / 1024.0:.1f}"
+            m[f"lc_{host_tag}_{pt}_avail_post"] = f"{r['host_avail_after_mb'] / 1024.0:.1f}"
 
-    # 4. Speculative decoding table (Table 6)
-    def fill_spec(prefix: str, rows: List[Dict[str, Any]], mtag: str, mode: str, is_base: bool = False) -> None:
-        for wkey, wsuf in [("code_refactor", "C"), ("tech_prose", "P")]:
-            r = find_one(rows, experiment="spec", model_tag=mtag, workload=wkey, mode=mode, rc=0)
-            assert r.get("greedy_exact_match") is True, f"Greedy mismatch on {prefix} {wkey} {mode}!"
-            rep[f"FILL_SP_{prefix}_{wsuf}"] = fmt_spec_cell(r, is_base=is_base)
-            if not is_base:
-                rep[f"FILL_SP_{prefix}_{wsuf}A"] = f"{r['spec_accept_rate']:.1f}\\%"
+    # ------------------------------------------------------------------
+    # 4. WikiText-2 Short (2K) + Streaming Long-Window (4K/8K) PPL
+    # ------------------------------------------------------------------
+    st_ppl_base = find_one(st, "st_ppl", experiment="ppl", config="native_f32", status="ok")
+    for cfg in ("native_f32", "native_f16", "native_nvfp4", "ext_q8_0_f32", "ext_q8_0_nvfp4", "mtp_q4km_f32", "mtp_q4km_nvfp4"):
+        r = find_one(st, "st_ppl", experiment="ppl", config=cfg, status="ok")
+        m[f"ppl_st_{cfg}_mb"] = f"{r['load_gpu_mb']:,.1f}"
+        m[f"ppl_st_{cfg}_nll"] = f"{r['nll']:.6f}"
+        m[f"ppl_st_{cfg}_ppl"] = f"{r['ppl']:.4f}"
+        m[f"ppl_st_{cfg}_d"] = "base" if cfg == "native_f32" else pct_delta(r["ppl"], st_ppl_base["ppl"])
 
-    # Map suffixes cleanly
-    mtp_map = [
-        ("B", "baseline", True),
-        ("N6", "ngram_6", False),
-        ("M1", "mtp_1", False),
-        ("M2", "mtp_2", False),
-        ("M3", "mtp_3", False),
-        ("H", "hybrid_ng6_mtp2", False),
+    m1_ppl_base = find_one(m1p, "m1_ppl", experiment="ppl", config="native_f32", status="ok")
+    for cfg in ("native_f32", "native_f16", "native_nvfp4", "ext_q8_0_f32", "ext_q8_0_nvfp4"):
+        r = find_one(m1p, "m1_ppl", experiment="ppl", config=cfg, status="ok")
+        m[f"ppl_m1_{cfg}_mb"] = f"{r['load_gpu_mb']:,.1f}"
+        m[f"ppl_m1_{cfg}_nll"] = f"{r['nll']:.6f}"
+        m[f"ppl_m1_{cfg}_ppl"] = f"{r['ppl']:.4f}"
+        m[f"ppl_m1_{cfg}_d"] = "base" if cfg == "native_f32" else pct_delta(r["ppl"], m1_ppl_base["ppl"])
+
+    # Streaming long-window PPL (4096 and 8192 windows, active top-2048 sparse selection)
+    for host_tag, rows in [("st", st), ("m1", m1p)]:
+        for w in (4096, 8192):
+            base_r = find_one(rows, f"longppl_{host_tag}", experiment="longppl", ppl_window=w, kv_mode="f32", status="ok")
+            for kv in ("f32", "f16", "nvfp4"):
+                r = find_one(rows, f"longppl_{host_tag}", experiment="longppl", ppl_window=w, kv_mode=kv, status="ok")
+                m[f"lppl_{host_tag}_{w}_{kv}_ppl"] = f"{r['ppl']:.4f}"
+                m[f"lppl_{host_tag}_{w}_{kv}_nll"] = f"{r['nll']:.6f}"
+                m[f"lppl_{host_tag}_{w}_{kv}_d"] = "base" if kv == "f32" else pct_delta(r["ppl"], base_r["ppl"])
+                m[f"lppl_{host_tag}_{w}_{kv}_peak_gib"] = f"{r['peak_footprint_mb'] / 1024.0:.2f}"
+                m[f"lppl_{host_tag}_{w}_{kv}_scored"] = f"{r['ppl_scored']:,}"
+
+    # ------------------------------------------------------------------
+    # 5. SSD Telemetry (strict gpu_resident_bytes > 0 & direct Engram deltas)
+    # ------------------------------------------------------------------
+    ssd_specs = [
+        ("st", st, ["zero_ram_native", "lru_64mb_native", "zero_ram_ext_q8_0", "lru_64mb_ext_q8_0"]),
+        ("m4", m4, ["zero_ram_native", "lru_64mb_native"]),
+        ("m1", m1, ["zero_ram_native", "lru_64mb_native", "zero_ram_ext_q8_0", "lru_64mb_ext_q8_0"]),
     ]
-    for suf, mode, is_b in mtp_map:
-        for wkey, wsuf in [("code_refactor", "C"), ("tech_prose", "P")]:
-            r = find_one(st, experiment="spec", model_tag="mtp", workload=wkey, mode=mode, rc=0)
-            assert r.get("greedy_exact_match") is True, f"Greedy mismatch on MTP {wkey} {mode}"
-            rep[f"FILL_SP_MTP_{wsuf}_{suf}"] = fmt_spec_cell(r, is_base=is_b)
-            if not is_b:
-                rep[f"FILL_SP_MTP_{wsuf}_{suf}A"] = f"{r['spec_accept_rate']:.1f}\\%"
+    total_ssd_rows = 0
+    for host_tag, rows, cfgs in ssd_specs:
+        for r in [x for x in rows if x.get("experiment") == "ssd"]:
+            total_ssd_rows += 1
+            if not isinstance(r.get("gpu_resident_bytes"), int) or r["gpu_resident_bytes"] <= 0:
+                raise SystemExit(f"FAIL-CLOSED: invalid gpu_resident_bytes in {host_tag} ssd row: {r}")
+            if not isinstance(r.get("engram_rows_delta"), int) or r["engram_rows_delta"] <= 0:
+                raise SystemExit(f"FAIL-CLOSED: invalid engram_rows_delta in {host_tag} ssd row: {r}")
+        for cfg in cfgs:
+            r = find_one(rows, f"ssd_{host_tag}", experiment="ssd", config=cfg, workload="4k_64dec", status="ok")
+            hits, misses = int(r["engram_cache_hits"]), int(r["engram_cache_misses"])
+            hr = 100.0 * hits / (hits + misses) if (hits + misses) > 0 else 0.0
+            m[f"ssd_{host_tag}_{cfg}_pre"] = f"{r['prefill_tps']:.1f}"
+            m[f"ssd_{host_tag}_{cfg}_dec"] = f"{r['decode_tps']:.1f}"
+            m[f"ssd_{host_tag}_{cfg}_gpu_gib"] = f"{r['gpu_resident_bytes'] / (1024**3):.2f}"
+            m[f"ssd_{host_tag}_{cfg}_rows"] = f"{r['engram_rows_delta']:,}"
+            m[f"ssd_{host_tag}_{cfg}_eb_mb"] = f"{r['engram_bytes_delta'] / 1e6:.2f}"
+            m[f"ssd_{host_tag}_{cfg}_hm"] = f"{hits:,} / {misses:,}"
+            m[f"ssd_{host_tag}_{cfg}_hr"] = f"{hr:.1f}\\%"
+            m[f"ssd_{host_tag}_{cfg}_rd"] = f"{r['ssd_read_bytes'] / 1e6:,.1f}"
+            m[f"ssd_{host_tag}_{cfg}_wr"] = f"{r['ssd_write_bytes'] / 1e6:.1f}"
+    m["ssd_total_rows"] = str(total_ssd_rows)
 
-    for host_tag, rows in [("ST", st), ("M4", m4), ("M1", m1)]:
-        for suf, mode, is_b in [("B", "baseline", True), ("N6", "ngram_6", False)]:
-            for wkey, wsuf in [("code_refactor", "C"), ("tech_prose", "P")]:
-                r = find_one(rows, experiment="spec", model_tag="primary", workload=wkey, mode=mode, rc=0)
-                assert r.get("greedy_exact_match") is True, f"Greedy mismatch on {host_tag} {wkey} {mode}"
-                rep[f"FILL_SP_{host_tag}_{wsuf}_{suf}"] = fmt_spec_cell(r, is_base=is_b)
-                if not is_b:
-                    rep[f"FILL_SP_{host_tag}_{wsuf}_{suf}A"] = f"{r['spec_accept_rate']:.1f}\\%"
+    # Exact device-read reduction ratios for 4k_64dec
+    def ssd_ratio(rows: List[Dict[str, Any]], c0: str, c1: str) -> str:
+        r0 = find_one(rows, "ssd_r0", experiment="ssd", config=c0, workload="4k_64dec", status="ok")["ssd_read_bytes"]
+        r1 = find_one(rows, "ssd_r1", experiment="ssd", config=c1, workload="4k_64dec", status="ok")["ssd_read_bytes"]
+        return f"{r0 / r1:.2f}$\\times$"
 
-    hyb = find_one(st, experiment="spec", model_tag="mtp", workload="code_refactor", mode="hybrid_ng6_mtp2", rc=0)
-    rep["FILL_STUDIO_HYBRID_TPS"] = f"{hyb['decode_tps']:.1f}"
-    rep["FILL_STUDIO_HYBRID_SPEEDUP"] = f"{hyb['speedup_vs_base']:.2f}"
+    m["ssd_cut_st_q8"] = ssd_ratio(st, "zero_ram_ext_q8_0", "lru_64mb_ext_q8_0")
+    m["ssd_cut_m4_nat"] = ssd_ratio(m4, "zero_ram_native", "lru_64mb_native")
+    m["ssd_cut_m1_nat"] = ssd_ratio(m1, "zero_ram_native", "lru_64mb_native")
+    m["ssd_cut_m1_q8"] = ssd_ratio(m1, "zero_ram_ext_q8_0", "lru_64mb_ext_q8_0")
+    # Engram row cut range across all 3 hosts (exact deterministic engine I/O cut)
+    engram_cuts = []
+    for rows, c0, c1 in [
+        (st, "zero_ram_native", "lru_64mb_native"),
+        (st, "zero_ram_ext_q8_0", "lru_64mb_ext_q8_0"),
+        (m4, "zero_ram_native", "lru_64mb_native"),
+        (m1, "zero_ram_native", "lru_64mb_native"),
+        (m1, "zero_ram_ext_q8_0", "lru_64mb_ext_q8_0"),
+    ]:
+        r0 = find_one(rows, "ec0", experiment="ssd", config=c0, workload="4k_64dec", status="ok")["engram_rows_delta"]
+        r1 = find_one(rows, "ec1", experiment="ssd", config=c1, workload="4k_64dec", status="ok")["engram_rows_delta"]
+        engram_cuts.append(r0 / r1)
+    m["ssd_engram_row_cut_lo"] = f"{min(engram_cuts):.2f}$\\times$"
+    m["ssd_engram_row_cut_hi"] = f"{max(engram_cuts):.2f}$\\times$"
+    m["ssd_engram_row_cut"] = f"{engram_cuts[0]:.2f}$\\times$"
 
-    txt = TEX.read_text(encoding="utf-8")
-    for k, v in rep.items():
-        txt = txt.replace(f"%%{k}%%", v)
+    # ------------------------------------------------------------------
+    # 6. Speculative Decoding (3-trial medians + full strict parity)
+    # ------------------------------------------------------------------
+    all_spec = [r for rows in (st, m4, m1) for r in rows if r.get("experiment") == "spec"]
+    if len(all_spec) != 42:
+        raise SystemExit(f"FAIL-CLOSED: expected 42 total spec modes across 3 hosts, got {len(all_spec)}")
+    non_base_spec = [r for r in all_spec if r["mode"] != "baseline"]
+    for r in all_spec:
+        if r.get("status") != "ok" or r.get("rc") != 0 or r.get("stdout_bytes", 0) <= 0:
+            raise SystemExit(f"FAIL-CLOSED: invalid spec row: {r}")
+        if r.get("greedy_exact_match") is not True or r.get("all_trials_identical_sha") is not True:
+            raise SystemExit(f"FAIL-CLOSED: greedy parity mismatch on {r.get('model')} {r.get('workload')} {r.get('mode')}")
+        if r.get("trials_count") != 3 or len(r.get("trial_decode_tps", [])) != 3 or r.get("trials_failed", 0) != 0:
+            raise SystemExit(
+                f"FAIL-CLOSED: incomplete 3-trial record on {r.get('mode')}: "
+                f"count={r.get('trials_count')} ok_len={len(r.get('trial_decode_tps', []))} failed={r.get('trials_failed', 0)}"
+            )
 
-    leftover = sorted(set(re.findall(r"%%FILL_[A-Z0-9_]+%%", txt)))
-    if leftover:
-        raise SystemExit(f"Unfilled placeholders remain: {leftover}")
+    m["spec_total_modes"] = str(len(all_spec))
+    m["spec_nonbase_modes"] = str(len(non_base_spec))
+    m["spec_total_trials"] = str(sum(r["trials_count"] for r in all_spec))
+    m["spec_nonbase_trials"] = str(sum(r["trials_count"] for r in non_base_spec))
 
-    TEX.write_text(txt, encoding="utf-8")
-    print(f"Successfully populated {len(rep)} verified table/text values in {TEX}")
+    # Compute exact, un-cherry-picked across-all-archived ranges!
+    ng_code = [r for r in non_base_spec if r["workload"] == "code_refactor" and r["mode"].startswith("ngram")]
+    ng_prose = [r for r in non_base_spec if r["workload"] == "tech_prose" and r["mode"].startswith("ngram")]
+    ng_adapt_prose = [r for r in ng_prose if r["mode"] != "ngram_6_fixed"]
+    mtp_prose = [r for r in non_base_spec if r["workload"] == "tech_prose" and r["mode"].startswith("mtp_")]
+
+    m["spec_ng_code_acc_lo"] = f"{min(r['spec_accept_rate'] for r in ng_code):.1f}\\%"
+    m["spec_ng_code_acc_hi"] = f"{max(r['spec_accept_rate'] for r in ng_code):.1f}\\%"
+    m["spec_ng_code_sp_lo"] = f"{min(r['speedup_vs_base'] for r in ng_code):.2f}$\\times$"
+    m["spec_ng_code_sp_hi"] = f"{max(r['speedup_vs_base'] for r in ng_code):.2f}$\\times$"
+    m["spec_ng_prose_acc_lo"] = f"{min(r['spec_accept_rate'] for r in ng_prose):.1f}\\%"
+    m["spec_ng_prose_acc_hi"] = f"{max(r['spec_accept_rate'] for r in ng_prose):.1f}\\%"
+    m["spec_ng_prose_sp_lo"] = f"{min(r['speedup_vs_base'] for r in ng_prose):.2f}$\\times$"
+    m["spec_ng_prose_sp_hi"] = f"{max(r['speedup_vs_base'] for r in ng_prose):.2f}$\\times$"
+    m["spec_ng_adapt_prose_sp_lo"] = f"{min(r['speedup_vs_base'] for r in ng_adapt_prose):.2f}$\\times$"
+    m["spec_ng_adapt_prose_sp_hi"] = f"{max(r['speedup_vs_base'] for r in ng_adapt_prose):.2f}$\\times$"
+    m["spec_mtp_prose_sp_lo"] = f"{min(r['speedup_vs_base'] for r in mtp_prose):.2f}$\\times$"
+    m["spec_mtp_prose_sp_hi"] = f"{max(r['speedup_vs_base'] for r in mtp_prose):.2f}$\\times$"
+
+    # Export every speculative row cell
+    for host_tag, rows, mtag, modes in [
+        ("st_mtp", st, "mtp", ["baseline", "ngram_6", "mtp_1", "mtp_2", "mtp_3", "hybrid_ng6_mtp2"]),
+        ("st_pri", st, "primary", ["baseline", "ngram_4", "ngram_6", "ngram_8", "ngram_6_fixed"]),
+        ("m4_pri", m4, "primary", ["baseline", "ngram_4", "ngram_6", "ngram_8", "ngram_6_fixed"]),
+        ("m1_pri", m1, "primary", ["baseline", "ngram_4", "ngram_6", "ngram_8", "ngram_6_fixed"]),
+    ]:
+        for mode in modes:
+            for wk, wsuf in [("code_refactor", "c"), ("tech_prose", "p")]:
+                r = find_one(rows, f"spec_{host_tag}", experiment="spec", model_tag=mtag, workload=wk, mode=mode)
+                m[f"sp_{host_tag}_{mode}_{wsuf}"] = fmt_spec_cell(r, is_base=(mode == "baseline"))
+                m[f"sp_{host_tag}_{mode}_{wsuf}_tps"] = f"{r['decode_tps_median']:.1f}"
+                m[f"sp_{host_tag}_{mode}_{wsuf}_sp"] = f"{r['speedup_vs_base']:.2f}$\\times$"
+                m[f"sp_{host_tag}_{mode}_{wsuf}_acc"] = "n/a" if mode == "baseline" else f"{r['spec_accept_rate']:.1f}\\%"
+
+    # Adaptive vs fixed N-gram delta on code refactor
+    for htag, rows in [("st", st), ("m4", m4)]:
+        ad = find_one(rows, f"ad_{htag}", experiment="spec", model_tag="primary", workload="code_refactor", mode="ngram_6")
+        fx = find_one(rows, f"fx_{htag}", experiment="spec", model_tag="primary", workload="code_refactor", mode="ngram_6_fixed")
+        m[f"sp_{htag}_adapt_vs_fixed_pct"] = f"{100.0 * (fx['decode_tps_median'] - ad['decode_tps_median']) / fx['decode_tps_median']:.1f}\\%"
+
+    # ------------------------------------------------------------------
+    # 7. Controlled Agent & turn_snap Ablations (Fixed-Transcript + Live 2x2)
+    # ------------------------------------------------------------------
+    for hlbl, ab in [("studio", ab_st), ("m4pro", ab_m4)]:
+        off_shas = [t["reply_sha256"] for t in ab["fixed_transcript"]["turn_snap_off"]["turns"]]
+        on_shas = [t["reply_sha256"] for t in ab["fixed_transcript"]["turn_snap_on"]["turns"]]
+        if len(off_shas) != 10 or off_shas != on_shas:
+            raise SystemExit(f"FAIL-CLOSED: {hlbl} fixed-transcript OFF vs ON per-turn SHA mismatch")
+    st_shas = [t["reply_sha256"] for t in ab_st["fixed_transcript"]["turn_snap_on"]["turns"]]
+    m4_shas = [t["reply_sha256"] for t in ab_m4["fixed_transcript"]["turn_snap_on"]["turns"]]
+    if st_shas != m4_shas:
+        raise SystemExit("FAIL-CLOSED: fixed-transcript cross-host SHA mismatch between Studio and M4 Pro")
+
+    ts512_cells = [c for ab in (ab_st, ab_m4) for c in ab["live_2x2"] if c["turn_snap_mb"] == 512]
+    m["lv_ts512_hit_lo"] = f"{min(c['cache_hit_ratio'] for c in ts512_cells)*100:.1f}\\%"
+    m["lv_ts512_hit_hi"] = f"{max(c['cache_hit_ratio'] for c in ts512_cells)*100:.1f}\\%"
+    m["lv_ts512_tsmb_lo"] = f"{min(c['turn_snap_mb_used'] for c in ts512_cells):.1f}"
+    m["lv_ts512_tsmb_hi"] = f"{max(c['turn_snap_mb_used'] for c in ts512_cells):.1f}"
+
+    for host_tag, ab in [("st", ab_st), ("m4", ab_m4)]:
+        ft = ab["fixed_transcript"]
+        off = ft["turn_snap_off"]
+        on = ft["turn_snap_on"]
+        m[f"ft_{host_tag}_off_wall"] = f"{off['wall_s']:.1f}"
+        m[f"ft_{host_tag}_on_wall"] = f"{on['wall_s']:.1f}"
+        m[f"ft_{host_tag}_off_spt"] = f"{off['wall_s'] / off['num_turns']:.1f}"
+        m[f"ft_{host_tag}_on_spt"] = f"{on['wall_s'] / on['num_turns']:.1f}"
+        m[f"ft_{host_tag}_off_t10"] = f"{off['turns'][-1]['wall_s']:.2f}"
+        m[f"ft_{host_tag}_on_t10"] = f"{on['turns'][-1]['wall_s']:.2f}"
+        m[f"ft_{host_tag}_t10_sp"] = f"{off['turns'][-1]['wall_s'] / on['turns'][-1]['wall_s']:.2f}$\\times$"
+        m[f"ft_{host_tag}_tot_pt"] = f"{off['total_prompt_tokens']:,}"
+        m[f"ft_{host_tag}_off_fresh"] = f"{off['fresh_prompt_tokens']:,}"
+        m[f"ft_{host_tag}_on_fresh"] = f"{on['fresh_prompt_tokens']:,}"
+        m[f"ft_{host_tag}_off_hit"] = f"{off['cache_hit_ratio']*100:.1f}\\%"
+        m[f"ft_{host_tag}_on_hit"] = f"{on['cache_hit_ratio']*100:.1f}\\%"
+        m[f"ft_{host_tag}_peak_mb"] = f"{on['peak_turn_snap_mb']:.1f}"
+        m[f"ft_{host_tag}_wall_sp"] = f"{ft['wall_speedup']:.2f}$\\times$"
+        m[f"ft_{host_tag}_fresh_red"] = f"{ft['fresh_prompt_reduction']:.2f}$\\times$"
+
+        by_cell = {c["cell"]: c for c in ab["live_2x2"]}
+        spt_off = by_cell["ts0_recovery"]["wall_s"] / by_cell["ts0_recovery"]["total_turns"]
+        spt_on = by_cell["ts512_recovery"]["wall_s"] / by_cell["ts512_recovery"]["total_turns"]
+        m[f"lv_{host_tag}_spt_sp"] = f"{spt_off / spt_on:.2f}$\\times$"
+        m[f"lv_{host_tag}_fresh_red"] = f"{by_cell['ts0_recovery']['fresh_prompt_tokens'] / by_cell['ts512_recovery']['fresh_prompt_tokens']:.2f}$\\times$"
+        for cell in ab["live_2x2"]:
+            cid = cell["cell"]
+            m[f"lv_{host_tag}_{cid}_tasks"] = f"{cell['tasks_completed']}/{cell['tasks_total']}"
+            m[f"lv_{host_tag}_{cid}_turns"] = str(cell["total_turns"])
+            m[f"lv_{host_tag}_{cid}_pt"] = f"{cell['total_prompt_tokens']:,}"
+            m[f"lv_{host_tag}_{cid}_fresh"] = f"{cell['fresh_prompt_tokens']:,}"
+            m[f"lv_{host_tag}_{cid}_hit"] = f"{cell['cache_hit_ratio']*100:.1f}\\%"
+            m[f"lv_{host_tag}_{cid}_wall"] = f"{cell['wall_s']:.1f}"
+            m[f"lv_{host_tag}_{cid}_spt"] = f"{cell['wall_s'] / max(1, cell['total_turns']):.1f}"
+            m[f"lv_{host_tag}_{cid}_tsmb"] = f"{cell['turn_snap_mb_used']:.1f}"
+            m[f"lv_{host_tag}_{cid}_tshits"] = str(cell["turn_snap_hits"])
+
+    # ------------------------------------------------------------------
+    # Write paper/generated_metrics.tex
+    # ------------------------------------------------------------------
+    lines = [
+        "% Auto-generated by paper/fill_tables.py from verified benchmarks/results/*.json.",
+        "% Do not edit by hand; re-run `python3 paper/fill_tables.py`.",
+        r"\makeatletter",
+        r"\newcommand{\qdef}[2]{\@namedef{qm@#1}{#2}}",
+        r"\newcommand{\qval}[1]{\@ifundefined{qm@#1}{\PackageError{qwen4}{Missing generated metric '#1'}{}}{\@nameuse{qm@#1}}}",
+    ]
+    for k in sorted(m.keys()):
+        lines.append(f"\\qdef{{{k}}}{{{m[k]}}}")
+    lines.append(r"\makeatother")
+    OUT_TEX.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    # ------------------------------------------------------------------
+    # Write machine-readable benchmarks/results/manifest.json
+    # ------------------------------------------------------------------
+    artifacts = {}
+    for fname in (
+        "studio_m3ultra.json",
+        "studio_m3ultra.csv",
+        "macbook_m4pro.json",
+        "macbook_m4pro.csv",
+        "macbook_m1max.json",
+        "macbook_m1max.csv",
+        "macbook_m1max_ppl.json",
+        "macbook_m1max_ppl.csv",
+        "agent_ablation_studio.json",
+        "agent_ablation_m4pro.json",
+    ):
+        p = RES / fname
+        entry: Dict[str, Any] = {"sha256": sha256_file(p), "bytes": p.stat().st_size}
+        if fname.endswith(".json"):
+            doc = json.loads(p.read_text(encoding="utf-8"))
+            entry["host"] = doc.get("host", {})
+            if "rows" in doc:
+                entry["row_count"] = len(doc["rows"])
+        artifacts[fname] = entry
+
+    manifest = {
+        "schema_version": 1,
+        "historical_archive": "benchmarks/results/archive_c16aab2/",
+        "parity_summary": {
+            "speculative_modes": len(all_spec),
+            "speculative_non_baseline_modes": len(non_base_spec),
+            "speculative_total_trials": sum(r["trials_count"] for r in all_spec),
+            "speculative_non_baseline_trials": sum(r["trials_count"] for r in non_base_spec),
+            "all_speculative_greedy_exact_match": True,
+            "fixed_transcript_hosts_exact_sha": ["studio-m3ultra", "macbook-m4pro"],
+        },
+        "reproduction_commands": {
+            "studio_m3ultra": (
+                "python3 benchmarks/run_suite.py --model ~/qwen4-metal/models/Qwen4-35B-A3B-OBLITERATED.i1-Q4_K_M.gguf "
+                "--ple-gguf ~/qwen4-benchmarks/qwen4-obliterated-ple-Q8_0.gguf "
+                "--mtp-model ~/qwen4-benchmarks/Qwen4-35B-A3B-OBLITERATED-MTP-Q4_K_M.gguf "
+                "--ppl-file ~/qwen4-benchmarks/wikitext2_test.txt --profile studio --host-label studio-m3ultra "
+                "--ctx-kv-modes nvfp4,f32 --exp ctx,kvram,longctx,ssd,ppl,longppl,spec "
+                "--longctx-points 32k,64k,96k,128k --longctx-decode-tokens 32 "
+                "--longppl-ctxs 4096,8192 --longppl-max-tokens 8192 --repeats 3 --out benchmarks/results/studio_m3ultra"
+            ),
+            "macbook_m4pro": (
+                "python3 benchmarks/run_suite.py --model ~/qwen4-metal/models/Qwen4-35B-A3B-OBLITERATED.i1-Q4_K_M.gguf "
+                "--profile macbook --host-label macbook-m4pro --exp ctx,kvram,longctx,ssd,spec "
+                "--longctx-points 32k,64k,96k,128k --longctx-decode-tokens 32 --repeats 3 --out benchmarks/results/macbook_m4pro"
+            ),
+            "macbook_m1max": (
+                "python3 benchmarks/run_suite.py --model ~/qwen4-metal/models/Qwen4-35B-A3B-OBLITERATED.i1-IQ4_XS.gguf "
+                "--ple-gguf ~/qwen4-benchmarks/qwen4-obliterated-ple-Q8_0.gguf --profile m1-32gb --host-label macbook-m1max "
+                "--max-ctx 32768 --exp ctx,kvram,longctx,ssd,spec --longctx-points 32k,64k,96k,128k "
+                "--longctx-decode-tokens 32 --repeats 3 --out benchmarks/results/macbook_m1max"
+            ),
+            "macbook_m1max_ppl": (
+                "python3 benchmarks/run_suite.py --model ~/qwen4-metal/models/Qwen4-35B-A3B-OBLITERATED.i1-IQ4_XS.gguf "
+                "--ple-gguf ~/qwen4-benchmarks/qwen4-obliterated-ple-Q8_0.gguf --ppl-file ~/qwen4-benchmarks/wikitext2_test.txt "
+                "--profile m1-32gb --host-label macbook-m1max --max-ctx 8192 --exp ppl,longppl "
+                "--ppl-ctx 2048 --ppl-max-tokens 4096 --longppl-ctxs 4096,8192 --longppl-max-tokens 8192 "
+                "--out benchmarks/results/macbook_m1max_ppl"
+            ),
+            "agent_ablation": (
+                "python3 benchmarks/run_agent_ablation.py --model ~/qwen4-metal/models/Qwen4-35B-A3B-OBLITERATED.i1-Q4_K_M.gguf "
+                "--profile <studio|macbook> --host-label <studio-m3ultra|macbook-m4pro> --turns 10 "
+                "--out benchmarks/results/agent_ablation_<host>.json"
+            ),
+        },
+        "artifacts": artifacts,
+    }
+    OUT_MANIFEST.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    print(f"PASS: validated 163 suite rows + 2 ablations, wrote {len(m)} macros to {OUT_TEX} and manifest to {OUT_MANIFEST}")
 
 
 if __name__ == "__main__":

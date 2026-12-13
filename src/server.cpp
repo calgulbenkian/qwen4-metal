@@ -675,6 +675,8 @@ struct Server::Impl {
         // the MTP block; both stay off (0 bytes) unless requested.
         spec.ngram = opt.spec_ngram;
         spec.mtp = opt.spec_mtp;
+        spec.adaptive_ngram = opt.spec_adaptive_ngram;
+        spec.cost_adaptive = opt.spec_cost_adaptive;
         if (spec.enabled()) {
             opt.engine.spec_max_draft = std::max(opt.engine.spec_max_draft, std::max(spec.ngram, spec.mtp));
             if (spec.mtp > 0) opt.engine.enable_mtp = true;
@@ -1371,6 +1373,8 @@ struct Server::Impl {
         const uint64_t sd = s_spec_drafted.load(), sa = s_spec_accepted.load();
         v.set("spec_ngram", spec.ngram);
         v.set("spec_mtp", spec.mtp);
+        v.set("spec_adaptive_ngram", spec.adaptive_ngram);
+        v.set("spec_cost_adaptive", spec.cost_adaptive);
         v.set("spec_drafted", sd);
         v.set("spec_accepted", sa);
         v.set("spec_accept_rate", sd ? round3(100.0 * static_cast<double>(sa) / static_cast<double>(sd)) : 0.0);
