@@ -334,6 +334,11 @@ def main() -> None:
     # ------------------------------------------------------------------
     # 7. Controlled Agent & turn_snap Ablations (Fixed-Transcript + Live 2x2)
     # ------------------------------------------------------------------
+    for hlbl, ab in [("studio", ab_st), ("m4pro", ab_m4)]:
+        off_shas = [t["reply_sha256"] for t in ab["fixed_transcript"]["turn_snap_off"]["turns"]]
+        on_shas = [t["reply_sha256"] for t in ab["fixed_transcript"]["turn_snap_on"]["turns"]]
+        if len(off_shas) != 10 or off_shas != on_shas:
+            raise SystemExit(f"FAIL-CLOSED: {hlbl} fixed-transcript OFF vs ON per-turn SHA mismatch")
     st_shas = [t["reply_sha256"] for t in ab_st["fixed_transcript"]["turn_snap_on"]["turns"]]
     m4_shas = [t["reply_sha256"] for t in ab_m4["fixed_transcript"]["turn_snap_on"]["turns"]]
     if st_shas != m4_shas:

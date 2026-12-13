@@ -258,7 +258,7 @@ Because configured allocation alone does not prove usable long-context capacity,
 
 \begin{table*}[t]
   \centering
-  \caption{\textbf{Populated long-context capacity across 3 Macs (\texttt{-{}-kv-cache nvfp4}, 0\,MiB Engram RAM).} Each row prefills \qval{lc_st_32k_tok} to \qval{lc_st_128k_tok} prompt tokens (92--94\% of the configured window) and generates 31 decoded tokens (\texttt{-{}-max-tokens 32}). Peak footprint comes from \texttt{/usr/bin/time -l}; available RAM and swapouts come from host-wide \texttt{vm\_stat} deltas (not arithmetic total minus GPU).}
+  \caption{\textbf{Populated long-context capacity across 3 Macs (\texttt{-{}-kv-cache nvfp4}, 0\,MiB Engram RAM).} Each row prefills \qval{lc_st_32k_tok} to \qval{lc_st_128k_tok} prompt tokens (92--96\% of the configured window) and generates 31 decoded tokens (\texttt{-{}-max-tokens 32}). Peak footprint comes from \texttt{/usr/bin/time -l}; available RAM and swapouts come from host-wide \texttt{vm\_stat} deltas (not arithmetic total minus GPU).}
   \label{tab:longctx}
   \scriptsize
   \setlength{\tabcolsep}{4.0pt}
@@ -296,7 +296,7 @@ Table~\ref{tab:ctx} and Figure~\ref{fig:ctx} report prefill and decode throughpu
 
 \begin{table}[t]
   \centering
-  \caption{\textbf{3-Mac prefill and decode throughput (\texttt{tok/s}) by prompt length} (\texttt{-{}-kv-cache nvfp4}, 32K max context, 0\,MiB Engram RAM; exact prompt token counts are 41, 952, 3,873, 15,889, and 28,675).}
+  \caption{\textbf{3-Mac prefill and decode throughput (\texttt{tok/s}) by prompt length} (\texttt{-{}-kv-cache nvfp4} plus an M3 Ultra \texttt{f32} decode reference row, 32K max context, 0\,MiB Engram RAM; exact prompt token counts are 41, 952, 3,873, 15,889, and 28,675).}
   \label{tab:ctx}
   \scriptsize
   \setlength{\tabcolsep}{2.9pt}
@@ -383,7 +383,7 @@ Because 2,048-token windows retain every causal block without triggering QSA spa
 
 To separate engine behavior from host-wide background storage traffic, Table~\ref{tab:ssd} reports four distinct layers against an already-loaded loopback \texttt{-{}-serve} instance (verified non-zero \texttt{gpu\_resident\_bytes} on all \qval{ssd_total_rows} rows): (1) zero persistent Engram RAM allocated in default mode; (2) zero Engram file writes by construction (\texttt{O\_RDONLY} + \texttt{F\_NOCACHE}); (3) exact engine-level \texttt{engram\_rows\_delta} and logical bytes read; and (4) device-wide \texttt{IOBlockStorageDriver} counters.
 
-Across all three hosts, enabling the opt-in 64\,MiB LRU on the repetitive 3.9K prompt cuts exact engine NVMe row reads by \qval{ssd_engram_row_cut_lo}--\qval{ssd_engram_row_cut_hi} (for example, \qval{ssd_st_zero_ram_native_rows} $\rightarrow$ \qval{ssd_st_lru_64mb_native_rows} rows on M3 Ultra native, \qval{ssd_st_lru_64mb_native_hr} hit rate; logical bytes read drop from \qval{ssd_st_zero_ram_native_eb_mb} to \qval{ssd_st_lru_64mb_native_eb_mb}\,MB). Because \texttt{IOBlockStorageDriver} aggregates whole-device traffic, device-wide read bytes per engine row vary widely across runs: only the quiet Studio external \texttt{Q8\_0} rows (16.8--19.7\,KB/row) sit near Apple's 16\,KiB NVMe read granularity (relative to 72--136\,B logical rows across \texttt{IQ4\_NL}, \texttt{Q5\_0}, and \texttt{Q8\_0}), whereas M4 Pro, M1 Max, and Studio native 0\,MiB rows span 21.3--340.9\,KB/row due to concurrent OS activity and cannot isolate per-row physical amplification. Device-wide reads still drop with the 64\,MiB LRU (\qval{ssd_cut_st_q8} on Studio \texttt{Q8\_0}, \qval{ssd_cut_m4_nat} on M4 Pro native, \qval{ssd_cut_m1_nat} on M1 Max native, and \qval{ssd_cut_m1_q8} on M1 Max \texttt{Q8\_0}), while keeping the LRU opt-in preserves the 0\,MiB persistent Engram RAM default.
+Across all three hosts, enabling the opt-in 64\,MiB LRU on the repetitive 3.9K prompt cuts exact engine NVMe row reads by \qval{ssd_engram_row_cut_lo}--\qval{ssd_engram_row_cut_hi} (for example, \qval{ssd_st_zero_ram_native_rows} $\rightarrow$ \qval{ssd_st_lru_64mb_native_rows} rows on M3 Ultra native, \qval{ssd_st_lru_64mb_native_hr} hit rate; logical bytes read drop from \qval{ssd_st_zero_ram_native_eb_mb} to \qval{ssd_st_lru_64mb_native_eb_mb}\,MB). Because \texttt{IOBlockStorageDriver} aggregates whole-device traffic, device-wide read bytes per engine row vary widely across runs: only the quiet Studio external \texttt{Q8\_0} rows (16.8--19.7\,KB/row) sit near Apple's 16\,KiB NVMe read granularity (relative to 72--136\,B logical rows across \texttt{IQ4\_NL}, \texttt{Q5\_0}, and \texttt{Q8\_0}), whereas M4 Pro, M1 Max, and Studio native rows span 21.3--340.9\,KB/row due to concurrent OS activity and cannot isolate per-row physical amplification. Device-wide reads still drop with the 64\,MiB LRU (\qval{ssd_cut_st_q8} on Studio \texttt{Q8\_0}, \qval{ssd_cut_m4_nat} on M4 Pro native, \qval{ssd_cut_m1_nat} on M1 Max native, and \qval{ssd_cut_m1_q8} on M1 Max \texttt{Q8\_0}), while keeping the LRU opt-in preserves the 0\,MiB persistent Engram RAM default.
 
 \begin{table*}[t]
   \centering
@@ -468,7 +468,7 @@ Across the full matrix without omitting any configuration:
   \label{fig:spec}
 \end{figure*}
 
-\subsection{Controlled \texttt{turn\_snap} and Hardened Agent Ablations}
+\subsection{Fixed-Transcript \texttt{turn\_snap} and Hardened Agent Ablations}
 \label{sec:eval-agent}
 
 Earlier dogfood runs on commit \texttt{377e035} (archived under \path{benchmarks/results/archive_c16aab2/}) observed a 4.93$\times$ wall-time drop (1,491.7\,s $\rightarrow$ 302.8\,s), but combined \texttt{turn\_snap}, parser changes, and differing Phase-1 task plans in a single $n=1$ pair. To separate the cache contribution cleanly, \path{benchmarks/run_agent_ablation.py} runs two controlled hardware benchmarks on both M3 Ultra and M4 Pro (Table~\ref{tab:agent}, Figure~\ref{fig:agent}):
@@ -565,7 +565,7 @@ Source code (\path{src/}, \path{tools/}, \path{app/}), \texttt{Makefile}, test s
   \item \textbf{Build and full parity suite:} \texttt{make clean \&\& make \&\& make app \&\& make test}. Per-host logs: \path{benchmarks/results/test_logs/m3_ultra_make_test.log} (16,600 C++ / 153 Swift / 34 Python), \path{m4_pro_make_test.log} (16,599 / 153 / 34), and \path{m1_max_make_test.log} (16,599 / 153 / 34).
   \item \textbf{Studio M3 Ultra suite:} \texttt{python3} \path{benchmarks/run_suite.py} with \texttt{-{}-profile studio -{}-ctx-kv-modes nvfp4,f32 -{}-ple-gguf <q8\_ple> -{}-mtp-model <mtp\_gguf> -{}-ppl-file <wikitext2> -{}-exp ctx,kvram,longctx,ssd,ppl,longppl,spec -{}-repeats 3}.
   \item \textbf{M4 Pro and M1 Max suites:} Full per-host CLI commands, SHA-256 artifact hashes, and binary provenance are recorded verbatim in \path{benchmarks/results/manifest.json} and \path{benchmarks/README.md}.
-  \item \textbf{Controlled agent ablations:} \texttt{python3} \path{benchmarks/run_agent_ablation.py} \texttt{-{}-model <gguf> -{}-profile <studio|macbook> -{}-turns 10 -{}-out} \path{benchmarks/results/agent_ablation_<host>.json}.
+  \item \textbf{Agent and \texttt{turn\_snap} ablations:} \texttt{python3} \path{benchmarks/run_agent_ablation.py} \texttt{-{}-model <gguf> -{}-profile <studio|macbook> -{}-turns 10 -{}-out} \path{benchmarks/results/agent_ablation_<host>.json}.
   \item \textbf{Fail-closed paper regeneration:} \texttt{python3} \path{paper/fill_tables.py}, followed by \texttt{uv run -{}-no-project -{}-with matplotlib -{}-with numpy python3} \path{paper/generate_figures.py}, followed by \texttt{tectonic} \path{paper/main.tex}.
 \end{itemize}
 
