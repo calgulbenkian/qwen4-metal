@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
-"""Generate publication-grade vector PDF (and PNG preview) figures for the
-qwen4-metal arXiv paper directly from benchmarks/results/*.json artifacts.
+"""Fail-closed vector PDF (+ PNG) figure generator for the qwen4-metal paper.
+
+Reads verified telemetry strictly from benchmarks/results/*.json (and archived
+benchmarks/results/archive_c16aab2/*.json for before/after markers). Never falls
+back to silent zero/1.0x defaults: any missing row raises SystemExit.
 
 Run via:
   uv run --no-project --with matplotlib --with numpy python3 paper/generate_figures.py
@@ -9,9 +12,8 @@ Run via:
 from __future__ import annotations
 
 import json
-import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Tuple
 
 import matplotlib
 matplotlib.use("Agg")
@@ -21,24 +23,25 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
 RES_DIR = ROOT / "benchmarks" / "results"
+ARCH_DIR = RES_DIR / "archive_c16aab2"
 FIG_DIR = ROOT / "paper" / "figures"
 FIG_DIR.mkdir(parents=True, exist_ok=True)
 
-# Clean academic typography and muted colorblind-safe palette (Okabe-Ito inspired)
+# Academic serif typography and colorblind-safe Okabe-Ito-inspired palette
 plt.rcParams.update({
     "font.family": "serif",
     "font.serif": ["DejaVu Serif", "Times New Roman", "Georgia"],
     "font.size": 8.5,
-    "axes.titlesize": 9.5,
+    "axes.titlesize": 8.8,
     "axes.titleweight": "bold",
-    "axes.labelsize": 8.5,
-    "xtick.labelsize": 7.8,
-    "ytick.labelsize": 7.8,
-    "legend.fontsize": 7.5,
+    "axes.labelsize": 8.3,
+    "xtick.labelsize": 7.6,
+    "ytick.labelsize": 7.6,
+    "legend.fontsize": 7.2,
     "axes.spines.top": False,
     "axes.spines.right": False,
     "axes.grid": True,
-    "grid.alpha": 0.25,
+    "grid.alpha": 0.24,
     "grid.linestyle": "--",
     "figure.dpi": 200,
     "savefig.bbox": "tight",
@@ -53,12 +56,19 @@ C_TEAL = "#1b9e77"
 C_PURPLE = "#7570b3"
 C_RED = "#c0392b"
 C_GRAY = "#5a626a"
-C_LIGHT = "#f4f6f8"
 
 
-def load_json(name: str) -> Dict[str, Any]:
-    p = RES_DIR / name
-    return json.loads(p.read_text(encoding="utf-8"))
+def load_json(path: Path) -> Dict[str, Any]:
+    if not path.is_file():
+        raise SystemExit(f"FAIL-CLOSED: missing JSON artifact {path}")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def find_one(rows: List[Dict[str, Any]], label: str, **cond: Any) -> Dict[str, Any]:
+    hits = [r for r in rows if all(r.get(k) == v for k, v in cond.items())]
+    if len(hits) != 1:
+        raise SystemExit(f"FAIL-CLOSED: {label}: expected 1 row for {cond}, found {len(hits)}")
+    return hits[0]
 
 
 def save_fig(fig: plt.Figure, stem: str) -> None:
@@ -69,12 +79,12 @@ def save_fig(fig: plt.Figure, stem: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Figure 1: Co-Designed System Architecture Diagram
+# Figure 1: System Architecture (Slices 12A-12D)
 # ---------------------------------------------------------------------------
 def make_fig1_architecture() -> None:
-    fig, ax = plt.subplots(figsize=(9.6, 4.5))
-    ax.set_xlim(0, 112)
-    ax.set_ylim(0, 56)
+    fig, ax = plt.subplots(figsize=(9.8, 4.65))
+    ax.set_xlim(0, 114)
+    ax.set_ylim(0, 58)
     ax.axis("off")
 
     def box(x, y, w, h, title, body, fc="#ffffff", ec=C_BLUE, lw=1.25, title_c=C_BLUE):
@@ -84,10 +94,10 @@ def make_fig1_architecture() -> None:
             facecolor=fc, edgecolor=ec, linewidth=lw,
         )
         ax.add_patch(p)
-        ax.text(x + w / 2, y + h - 1.6, title, ha="center", va="top",
-                fontsize=7.6, fontweight="bold", color=title_c)
-        ax.text(x + w / 2, y + h - 4.7, body, ha="center", va="top",
-                fontsize=6.4, color="#222222", linespacing=1.32)
+        ax.text(x + w / 2, y + h - 1.5, title, ha="center", va="top",
+                fontsize=7.5, fontweight="bold", color=title_c)
+        ax.text(x + w / 2, y + h - 4.5, body, ha="center", va="top",
+                fontsize=6.25, color="#222222", linespacing=1.30)
 
     def arrow(x1, y1, x2, y2, label="", color="#333333", lx=0.0, ly=0.0):
         arr = patches.FancyArrowPatch(
@@ -99,155 +109,178 @@ def make_fig1_architecture() -> None:
         if label:
             mx = (x1 + x2) / 2 + lx
             my = (y1 + y2) / 2 + ly
-            ax.text(mx, my, label, ha="center", va="center", fontsize=5.6, fontweight="bold",
-                    color=color, bbox=dict(boxstyle="round,pad=0.15", fc="white", ec="none", alpha=0.92))
+            ax.text(mx, my, label, ha="center", va="center", fontsize=5.5, fontweight="bold",
+                    color=color, bbox=dict(boxstyle="round,pad=0.14", fc="white", ec="none", alpha=0.92))
 
-    # Left Column (x=1..27)
-    box(1.0, 32.0, 26.0, 22.0,
+    # Left column
+    box(1.0, 33.0, 26.5, 23.0,
         "NVMe Storage Tier",
         "20.48B Engram Table (blk.1)\n"
         "F_NOCACHE + pread() (zero mmap)\n"
-        "0 MiB RAM default (opt-in LRU)\n"
-        "8-thread parallel prefill gather\n"
+        "0 MiB persistent RAM default\n"
+        "Persistent lazy 8-thread pool\n"
+        "Shared-staging async gather\n"
         "Split-precision --ple-gguf Q8_0\n"
-        "Async Layer-0 GPU overlap",
+        "Opt-in bounded LRU cache",
         fc="#eef5fc", ec=C_BLUE, title_c=C_BLUE)
 
-    box(1.0, 2.0, 26.0, 22.5,
-        "Hardware Guardrails",
-        "Calibrated per-host profiles:\n"
-        "- studio: 16 GiB free RAM floor\n"
-        "  (isolates resident Ollama)\n"
-        "- macbook: 32K ctx default\n"
+    box(1.0, 2.0, 26.5, 23.5,
+        "Fail-Closed Guardrails",
+        "Non-overlapping XNU RAM probe\n"
+        "Pre-load working-set admission\n"
+        "- studio: 16 GiB floor (locked)\n"
+        "- macbook: 38 GiB cap, 32K ctx\n"
         "- m1-32gb: 19.5 GiB GPU cap\n"
-        "Fail-closed RAM / Safe Metal math",
+        "Streaming FP64 PPL (bounded)\n"
+        "Safe IEEE Metal math mode",
         fc="#fdf2f2", ec=C_RED, title_c=C_RED)
 
-    # Center Column (x=34..78)
-    box(34.0, 29.0, 44.0, 25.0,
+    # Center column
+    box(34.5, 30.0, 45.0, 26.0,
         "qwen4-metal Unified GPU Engine (C++20 / MSL)",
-        "40-Layer qwen4exp Core (~18.2-20.7 GiB, zero deps)\n"
-        "- 30x Gated DeltaNet: O(1) [32x128x128] FP32 state\n"
-        "- 10x QSA Sparse Attn: 4-slot O(1) indexer ring (20 KiB)\n"
-        "  + FP4 (E2M1/FP16-scale, 6.0-6.73x) / FP16 (2.0-2.24x) KV\n"
-        "- 4-stream Hyper-Connections + 256-expert Top-8 MoE\n"
-        "- Roofline: Narrow-K, Split-8, simdgroup_float8x8 MMA,\n"
-        "  SmallMmGuard (2<=T<=17 Split-K) + scratch arena",
+        "40-Layer qwen4exp Core (~18.2-20.7 GiB, zero ext deps)\n"
+        "- 30x Gated DeltaNet: O(1) 60 MiB state + dk128 & fused norm\n"
+        "- 10x QSA Sparse Attn: 20 KiB 4-slot ring + radix top-2048\n"
+        "  + NVFP4-style (E2M1/FP16-scale, 6.0-6.73x) / FP16 KV\n"
+        "- Fused HC post-proj, Narrow-K, Split-8, simdgroup MMA,\n"
+        "  SmallMmGuard, AdvanceState prefill & shared QSA scratch",
         fc="#f7fbf9", ec=C_TEAL, title_c=C_TEAL)
 
-    box(34.0, 2.0, 44.0, 20.0,
+    box(34.5, 2.0, 45.0, 20.5,
         "Hybrid Speculative Decoding & Rollback",
-        "Zero-RAM N-Gram Suffix Index (0.03-0.14 us @ 16K, 2.3 MiB)\n"
-        "+ Optional blk.40 MTP Head (QSA+MoE, shared head)\n"
-        "Single-pass forward_verify() + VerifyStepCache (per-step\n"
-        "GDN/PLE register snaps + QSA idx_chunk) -> O(1) rollback\n"
-        "Greedy argmax / Leviathan MC TV < 0.015 (obs. 0.0071)",
+        "N-Gram Suffix Index (2.3 MiB host, 0 extra draft weights)\n"
+        "+ Adaptive AIMD/cost guard + Optional blk.40 MTP head\n"
+        "VerifyStepCache (63.09 MiB x K recurrent snaps + idx chunk)\n"
+        "-> O(1)-in-context rollback without replay passes\n"
+        "Observed 100% SHA-256 greedy parity (102/102 non-base trials)",
         fc="#fff8f0", ec=C_ORANGE, title_c=C_ORANGE)
 
-    # Right Column (x=85..111)
-    box(85.0, 29.0, 26.0, 25.0,
+    # Right column
+    box(86.5, 30.0, 26.5, 26.0,
         "127.0.0.1 OpenAI Server",
-        "Zero logging / loopback only\n"
-        "POST /v1/chat/completions\n"
-        "Qwen4 XML tool_calls parser\n"
-        "Exact Prefix Snapshot Reuse\n"
-        "+ Pre-Assistant turn_snap\n"
-        "(host-RAM checkpoint,\n"
-        " up to 97.7% intra-task)",
+        "Loopback only, zero disk logs\n"
+        "--auth-token-fd & --ready-fd\n"
+        "POST /api/tokenize (stateless)\n"
+        "Prefix & Pre-Assistant turn_snap\n"
+        "(up to 4.43x fixed-transcript\n"
+        " speedup, 10/10 exact SHA-256)\n"
+        "Strict terminal tool gating",
         fc="#f5f3fa", ec=C_PURPLE, title_c=C_PURPLE)
 
-    box(85.0, 2.0, 26.0, 20.0,
-        "q4m-agent Harness",
-        "Stdlib Python 3.9+ CLI\n"
-        "Phase 1: Plan (think=on)\n"
-        "Phase 2..N: 1-task loop\n"
-        "  (think=off + sandbox)\n"
-        "Independent verify_cmd\n"
-        "Auto-compact @ 75% ctx",
+    box(86.5, 2.0, 26.5, 20.5,
+        "Broker, Agent & SwiftUI App",
+        "dir_fd + O_NOFOLLOW broker\n"
+        "Typed verify_id (no raw shell)\n"
+        "Predictive /api/tokenize compact\n"
+        "--events-jsonl & --control-fd\n"
+        "Qwen4 Metal.app (Swift 5 CLT)\n"
+        "+ 10-stage Frontier Decompiler",
         fc="#f9f9fb", ec=C_GRAY, title_c="#333333")
 
-    # Arrows cleanly inside the 7-unit gutters
-    arrow(27.5, 43.0, 33.5, 43.0, "pread\nblk.1", C_BLUE, ly=3.6)
-    arrow(14.0, 25.0, 14.0, 31.5, "", C_RED)
-    arrow(27.5, 13.0, 33.5, 13.0, "caps", C_RED, ly=2.2)
-    arrow(48.0, 22.5, 48.0, 28.5, "verify (K+1)", C_ORANGE, lx=-7.0)
-    arrow(64.0, 28.5, 64.0, 22.5, "snaps & logits", C_TEAL, lx=7.6)
-    arrow(78.5, 41.5, 84.5, 41.5, "state &\nturn_snap", C_PURPLE, ly=4.5)
-    arrow(98.0, 22.5, 98.0, 28.5, "JSON\ntools", C_GRAY, lx=4.8)
+    arrow(28.0, 44.5, 34.0, 44.5, "pread\nblk.1", C_BLUE, ly=3.8)
+    arrow(14.2, 26.0, 14.2, 32.5, "", C_RED)
+    arrow(28.0, 13.5, 34.0, 13.5, "caps", C_RED, ly=2.2)
+    arrow(49.0, 23.0, 49.0, 29.5, "verify (K+1)", C_ORANGE, lx=-7.2)
+    arrow(65.0, 29.5, 65.0, 23.0, "snaps & logits", C_TEAL, lx=7.8)
+    arrow(80.0, 42.5, 86.0, 42.5, "state &\nturn_snap", C_PURPLE, ly=4.5)
+    arrow(99.8, 23.0, 99.8, 29.5, "auth &\nJSONL", C_GRAY, lx=5.0)
 
     save_fig(fig, "fig1_architecture")
 
 
 # ---------------------------------------------------------------------------
-# Figure 2: GPU Resident Memory Scaling (4K -> 128K, F32 vs F16 vs NVFP4)
+# Figure 2: GPU Resident Memory Scaling (Verified on M3 Ultra, M4 Pro, M1 Max)
 # ---------------------------------------------------------------------------
 def make_fig2_kv_memory() -> None:
-    st = load_json("studio_m3ultra.json")["rows"]
-    m1 = load_json("macbook_m1max.json")["rows"]
+    st = load_json(RES_DIR / "studio_m3ultra.json")["rows"]
+    m4 = load_json(RES_DIR / "macbook_m4pro.json")["rows"]
+    m1 = load_json(RES_DIR / "macbook_m1max.json")["rows"]
 
-    def extract_kv(rows: List[Dict[str, Any]], kv: str):
-        xs, ys, fail_xs = [], [], []
-        for r in rows:
-            if r.get("experiment") == "kvram" and r.get("kv_mode") == kv:
-                ctx_k = r["requested_max_ctx"] / 1024.0
-                if r.get("rc") == 0:
-                    xs.append(ctx_k)
-                    ys.append(r.get("gpu_mb", r.get("load_gpu_mb")) / 1024.0)
-                else:
-                    fail_xs.append(ctx_k)
-        return xs, ys, fail_xs
+    ctxs = [4096, 16384, 32768, 65536, 131072]
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(7.2, 2.75), sharey=False)
+    def extract_kv(rows: List[Dict[str, Any]], label: str, kv: str):
+        xs, ys, ref_xs = [], [], []
+        for c in ctxs:
+            r = find_one(rows, label, experiment="kvram", kv_mode=kv, requested_max_ctx=c)
+            ck = c / 1024.0
+            if r["status"] == "ok":
+                xs.append(ck)
+                ys.append(float(r["gpu_mb"]) / 1024.0)
+            elif r["status"] == "guardrail_refused":
+                ref_xs.append(ck)
+            else:
+                raise SystemExit(f"FAIL-CLOSED: unexpected kvram status on {label}: {r}")
+        return xs, ys, ref_xs
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(7.5, 2.9))
     styles = [
         ("f32", "FP32 KV + Ring", C_RED, "o", "-"),
         ("f16", "FP16 KV + Ring", C_ORANGE, "s", "--"),
-        ("nvfp4", "NVFP4 (E2M1) KV + Ring", C_TEAL, "^", "-"),
+        ("nvfp4", "NVFP4-style KV + Ring", C_TEAL, "^", "-"),
     ]
 
     for kv, lbl, col, mk, ls in styles:
-        xs, ys, _ = extract_kv(st, kv)
-        ax1.plot(xs, ys, label=lbl, color=col, marker=mk, linestyle=ls, linewidth=1.6, markersize=5)
-        if xs:
-            ax1.annotate(f"{ys[-1]:.2f} GiB", (xs[-1], ys[-1]), textcoords="offset points",
-                         xytext=(-32, 6 if kv != "f16" else -15), fontsize=7.0, color=col, fontweight="bold")
-    ax1.set_title("(a) M3 Ultra / M4 Pro (i1-Q4_K_M)")
+        xs_st, ys_st, _ = extract_kv(st, "studio", kv)
+        xs_m4, ys_m4, _ = extract_kv(m4, "m4pro", kv)
+        if xs_st != xs_m4 or ys_st != ys_m4:
+            raise SystemExit(f"FAIL-CLOSED: Studio vs M4 Pro kvram diverged on {kv}")
+        ax1.plot(xs_st, ys_st, label=lbl, color=col, marker=mk, linestyle=ls, linewidth=1.6, markersize=5)
+        ax1.annotate(
+            f"{ys_st[-1]:.2f} GiB",
+            (xs_st[-1], ys_st[-1]),
+            textcoords="offset points",
+            xytext=(-30, 6 if kv != "f16" else -15),
+            fontsize=6.9,
+            color=col,
+            fontweight="bold",
+        )
+
+    # Also plot populated 128K peak footprint marker on Studio & M4 Pro
+    st_lc = find_one(st, "st_lc128", experiment="longctx", kv_mode="nvfp4", bucket="128k", status="ok")
+    m4_lc = find_one(m4, "m4_lc128", experiment="longctx", kv_mode="nvfp4", bucket="128k", status="ok")
+    ax1.scatter([128], [st_lc["peak_footprint_mb"] / 1024.0], marker="D", s=34, color=C_BLUE, zorder=6,
+                label=f"128K Peak ({st_lc['peak_footprint_mb']/1024:.2f} / {m4_lc['peak_footprint_mb']/1024:.2f} GiB)")
+
+    ax1.set_title("(a) M3 Ultra & M4 Pro (i1-Q4_K_M)")
     ax1.set_xlabel("Configured Context Length (K tokens)")
-    ax1.set_ylabel("GPU Resident Memory (GiB)")
+    ax1.set_ylabel("Memory (GiB)")
     ax1.set_xticks([4, 16, 32, 64, 128])
     ax1.set_xticklabels(["4K", "16K", "32K", "64K", "128K"])
     ax1.set_ylim(20.0, 26.8)
-    ax1.legend(loc="upper left", frameon=True, framealpha=0.92)
+    ax1.legend(loc="upper left", frameon=True, framealpha=0.93, fontsize=6.2)
 
     for kv, lbl, col, mk, ls in styles:
-        xs, ys, fxs = extract_kv(m1, kv)
-        if xs:
-            ax2.plot(xs, ys, label=lbl, color=col, marker=mk, linestyle=ls, linewidth=1.6, markersize=5)
-        if fxs:
-            # Show fail-closed cap refusal markers at the 19.5 GiB ceiling
-            ax2.scatter(fxs, [19.52] * len(fxs), marker="x", s=45, color=col, linewidths=1.5, zorder=5)
+        xs, ys, rxs = extract_kv(m1, "m1max", kv)
+        ax2.plot(xs, ys, label=lbl, color=col, marker=mk, linestyle=ls, linewidth=1.6, markersize=5)
+        if rxs:
+            ax2.scatter(rxs, [19.52] * len(rxs), marker="x", s=44, color=col, linewidths=1.5, zorder=5)
             if kv == "f32":
-                ax2.annotate("F32 fails closed\n>= 32K (>19.5 GiB)", (32, 19.52),
-                             textcoords="offset points", xytext=(8, 7), fontsize=6.8, color=C_RED,
+                ax2.annotate("F32 refused >= 32K\nF16 refused >= 64K", (32, 19.52),
+                             textcoords="offset points", xytext=(8, 9), fontsize=6.5, color=C_RED,
                              arrowprops=dict(arrowstyle="->", color=C_RED, lw=0.8))
-        if kv == "nvfp4" and xs:
-            ax2.annotate(f"NVFP4 @ 128K:\n{ys[-1]:.2f} GiB", (xs[-1], ys[-1]),
-                         textcoords="offset points", xytext=(-76, -28), fontsize=7.0, color=C_TEAL, fontweight="bold",
+        if kv == "nvfp4":
+            ax2.annotate(f"GPU @ 128K:\n{ys[-1]:.2f} GiB", (xs[-1], ys[-1]),
+                         textcoords="offset points", xytext=(-74, -30), fontsize=6.8, color=C_TEAL, fontweight="bold",
                          arrowprops=dict(arrowstyle="->", color=C_TEAL, lw=0.8))
-    ax2.axhline(19.5, color=C_GRAY, linestyle=":", linewidth=1.3, label="m1-32gb Cap (19.5 GiB)")
+
+    m1_lc = find_one(m1, "m1_lc128", experiment="longctx", kv_mode="nvfp4", bucket="128k", status="ok")
+    ax2.scatter([128], [m1_lc["peak_footprint_mb"] / 1024.0], marker="D", s=34, color=C_BLUE, zorder=6,
+                label=f"128K Populated Peak ({m1_lc['peak_footprint_mb']/1024:.2f} GiB)")
+    ax2.axhline(19.5, color=C_GRAY, linestyle=":", linewidth=1.3, label="m1-32gb GPU Cap (19.5 GiB)")
     ax2.set_title("(b) M1 Max 32 GiB (i1-IQ4_XS)")
     ax2.set_xlabel("Configured Context Length (K tokens)")
-    ax2.set_ylabel("GPU Resident Memory (GiB)")
+    ax2.set_ylabel("Memory (GiB)")
     ax2.set_xticks([4, 16, 32, 64, 128])
     ax2.set_xticklabels(["4K", "16K", "32K", "64K", "128K"])
-    ax2.set_ylim(18.0, 20.95)
-    ax2.legend(loc="upper right", frameon=True, framealpha=0.94, fontsize=6.6)
+    ax2.set_ylim(18.0, 20.9)
+    ax2.legend(loc="upper right", frameon=True, framealpha=0.94, fontsize=6.1)
 
     fig.tight_layout()
     save_fig(fig, "fig2_kv_memory_scaling")
 
 
 # ---------------------------------------------------------------------------
-# Figure 3: 3-Mac Prefill & Decode Throughput Scaling Across Context Depth
+# Figure 3: 3-Mac Context Scaling From 41 Tokens Through 122.9K Populated
 # ---------------------------------------------------------------------------
 def make_fig3_ctx_scaling() -> None:
     hosts = [
@@ -255,203 +288,240 @@ def make_fig3_ctx_scaling() -> None:
         ("M4 Pro 48GiB (Q4_K_M)", "macbook_m4pro.json", C_ORANGE, "s"),
         ("M1 Max 32GiB (IQ4_XS)", "macbook_m1max.json", C_TEAL, "^"),
     ]
-    bucket_order = ["short", "1k", "4k", "16k", "30k"]
-    bucket_labels = ["41", "952", "3.9K", "15.9K", "28.7K"]
+    # Combine ctx (41..28.7K) and genuinely populated longctx (61.9K..122.9K)
+    points: List[Tuple[str, str, str]] = [
+        ("ctx", "short", "41"),
+        ("ctx", "1k", "952"),
+        ("ctx", "4k", "3.9K"),
+        ("ctx", "16k", "15.9K"),
+        ("ctx", "30k", "28.7K"),
+        ("longctx", "64k", "61.9K"),
+        ("longctx", "96k", "93.9K"),
+        ("longctx", "128k", "122.9K"),
+    ]
+    xs = np.arange(len(points))
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(7.6, 2.85))
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(7.9, 3.0))
 
     for label, fname, col, mk in hosts:
-        rows = [r for r in load_json(fname)["rows"]
-                if r.get("experiment") == "ctx" and r.get("kv_mode") == "nvfp4" and r.get("rc") == 0]
-        by_b = {r["bucket"]: r for r in rows}
-        xs = [i for i, b in enumerate(bucket_order) if b in by_b]
-        dec = [by_b[bucket_order[i]]["decode_tps"] for i in xs]
-        pre = [by_b[bucket_order[i]]["prefill_tps"] for i in xs]
-        ax1.plot(xs, dec, label=label, color=col, marker=mk, linewidth=1.7, markersize=5.5)
-        ax2.plot(xs, pre, label=label, color=col, marker=mk, linewidth=1.7, markersize=5.5)
+        rows = load_json(RES_DIR / fname)["rows"]
+        old_rows = load_json(ARCH_DIR / fname)["rows"]
+        dec, pre = [], []
+        for exp, bkt, _ in points:
+            r = find_one(rows, f"{fname}_{exp}_{bkt}", experiment=exp, kv_mode="nvfp4", bucket=bkt, status="ok")
+            dec.append(float(r["decode_tps"]))
+            pre.append(float(r["prefill_tps"]))
+
+        ax1.plot(xs, dec, label=label, color=col, marker=mk, linewidth=1.7, markersize=5.0)
+        ax2.plot(xs, pre, label=label, color=col, marker=mk, linewidth=1.7, markersize=5.0)
+
+        # Overlay c16aab2 30K baseline hollow marker for direct before/after visibility
+        old_30k = find_one(old_rows, f"old_{fname}", experiment="ctx", kv_mode="nvfp4", bucket="30k", rc=0)
+        ax1.scatter([4], [old_30k["decode_tps"]], facecolors="white", edgecolors=col, marker=mk, s=42, linewidths=1.3, zorder=5)
+        ax2.scatter([4], [old_30k["prefill_tps"]], facecolors="white", edgecolors=col, marker=mk, s=42, linewidths=1.3, zorder=5)
+
         is_m1 = "M1 Max" in label
-        for i, y in zip(xs, dec):
-            if i in (0, xs[-1]):
-                dy = -12 if is_m1 else 6
-                ax1.annotate(f"{y:.1f}", (i, y), textcoords="offset points",
-                             xytext=(0, dy), ha="center", fontsize=6.8, color=col, fontweight="bold")
-        for i, y in zip(xs, pre):
-            if i in (1, xs[-1]):
-                dy = -12 if is_m1 else 6
-                ax2.annotate(f"{y:.0f}", (i, y), textcoords="offset points",
-                             xytext=(0, dy), ha="center", fontsize=6.8, color=col, fontweight="bold")
+        for idx in (0, 4, 7):
+            dy = -12 if is_m1 else 6
+            ax1.annotate(f"{dec[idx]:.1f}", (idx, dec[idx]), textcoords="offset points",
+                         xytext=(0, dy), ha="center", fontsize=6.4, color=col, fontweight="bold")
+        for idx in (2, 4, 7):
+            if is_m1 and idx == 4:
+                continue
+            dy = -13 if is_m1 else 6
+            ax2.annotate(f"{pre[idx]:.0f}", (idx, pre[idx]), textcoords="offset points",
+                         xytext=(0, dy), ha="center", fontsize=6.4, color=col, fontweight="bold")
 
-    ax1.set_title("(a) Decode Throughput (NVFP4 KV)")
-    ax1.set_xlabel("Prompt Context Depth (tokens)")
+    # Add legend proxy for hollow c16aab2 markers
+    ax1.scatter([], [], facecolors="white", edgecolors=C_GRAY, marker="o", s=34, linewidths=1.2, label="Prior c16aab2 @ 28.7K")
+    ax2.scatter([], [], facecolors="white", edgecolors=C_GRAY, marker="o", s=34, linewidths=1.2, label="Prior c16aab2 @ 28.7K")
+
+    for ax in (ax1, ax2):
+        ax.axvline(4.5, color=C_GRAY, linestyle=":", linewidth=0.95)
+        ax.set_xticks(xs)
+        ax.set_xticklabels([p[2] for p in points], rotation=20, ha="right")
+        ax.set_xlabel("Populated Prompt Length (tokens)")
+
+    ax1.set_title("(a) Sustained Decode Throughput (NVFP4-style KV)")
     ax1.set_ylabel("Decode Throughput (tok/s)")
-    ax1.set_xticks(range(len(bucket_order)))
-    ax1.set_xticklabels(bucket_labels)
-    ax1.set_ylim(0, 62)
-    ax1.legend(loc="lower left", frameon=True, framealpha=0.92, fontsize=6.8)
+    ax1.set_ylim(0, 66)
+    ax1.legend(loc="lower left", frameon=True, framealpha=0.92, fontsize=6.3)
 
-    ax2.set_title("(b) Prefill Throughput (MMA + 8-Thd Engram)")
-    ax2.set_xlabel("Prompt Context Depth (tokens)")
+    ax2.set_title("(b) Prefill Throughput (41 to 122.9K Tokens)")
     ax2.set_ylabel("Prefill Throughput (tok/s)")
-    ax2.set_xticks(range(len(bucket_order)))
-    ax2.set_xticklabels(bucket_labels)
-    ax2.set_ylim(0, 415)
-    ax2.legend(loc="lower right", frameon=True, framealpha=0.92, fontsize=6.8)
+    ax2.set_ylim(0, 485)
 
-    fig.tight_layout(w_pad=2.2)
+    fig.tight_layout(w_pad=2.4)
     save_fig(fig, "fig3_ctx_scaling_3macs")
 
 
 # ---------------------------------------------------------------------------
-# Figure 4: Speculative Decoding Speedup & Acceptance Rates
+# Figure 4: 3-Trial Speculative Decoding Medians, Min-Max Ranges & Adaptive Guard
 # ---------------------------------------------------------------------------
 def make_fig4_speculative() -> None:
-    st_rows = [r for r in load_json("studio_m3ultra.json")["rows"] if r.get("experiment") == "spec" and r.get("rc") == 0]
-    m4_rows = [r for r in load_json("macbook_m4pro.json")["rows"] if r.get("experiment") == "spec" and r.get("rc") == 0]
-    m1_rows = [r for r in load_json("macbook_m1max.json")["rows"] if r.get("experiment") == "spec" and r.get("rc") == 0]
+    st_rows = load_json(RES_DIR / "studio_m3ultra.json")["rows"]
+    m4_rows = load_json(RES_DIR / "macbook_m4pro.json")["rows"]
+    m1_rows = load_json(RES_DIR / "macbook_m1max.json")["rows"]
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(7.9, 3.05))
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(8.1, 3.15))
 
-    # Panel (a): M3 Ultra MTP-Q4_K_M across modes (Code Refactor vs Tech Prose)
+    # Panel (a): M3 Ultra MTP-Q4_K_M across modes (3-trial medians + min/max error bars)
     modes = ["baseline", "ngram_6", "mtp_1", "mtp_2", "mtp_3", "hybrid_ng6_mtp2"]
-    mlbls = ["Base", "N-gr 6", "MTP 1", "MTP 2", "MTP 3", "Hybrid\n(6+2)"]
-    mtp_code = {r["mode"]: r for r in st_rows if r.get("model_tag") == "mtp" and r.get("workload") == "code_refactor"}
-    mtp_prose = {r["mode"]: r for r in st_rows if r.get("model_tag") == "mtp" and r.get("workload") == "tech_prose"}
-
+    mlbls = ["Base", "N-gr 6\n(adapt)", "MTP 1", "MTP 2", "MTP 3", "Hybrid\n(6+2)"]
     x = np.arange(len(modes))
     w = 0.37
-    y_code = [mtp_code[m]["decode_tps"] if m in mtp_code else 0 for m in modes]
-    y_prose = [mtp_prose[m]["decode_tps"] if m in mtp_prose else 0 for m in modes]
 
-    b1 = ax1.bar(x - w / 2, y_code, width=w, label="Code Refactor", color=C_BLUE, edgecolor="white")
-    b2 = ax1.bar(x + w / 2, y_prose, width=w, label="Technical Prose", color=C_ORANGE, edgecolor="white")
-    for rect, m in zip(b1, modes):
-        h = rect.get_height()
-        if h > 0:
-            acc = mtp_code[m].get("spec_accept_rate", 0)
-            txt = f"{h:.0f}" + (f"\n({acc:.0f}%)" if m != "baseline" else "")
-            ax1.text(rect.get_x() + rect.get_width() / 2 - 0.03, h + 1.8, txt, ha="center", va="bottom", fontsize=5.8, color=C_BLUE, fontweight="bold")
-    for rect, m in zip(b2, modes):
-        h = rect.get_height()
-        if h > 0:
-            acc = mtp_prose[m].get("spec_accept_rate", 0)
-            txt = f"{h:.0f}" + (f"\n({acc:.0f}%)" if m != "baseline" else "")
-            ax1.text(rect.get_x() + rect.get_width() / 2 + 0.05, h + 1.8, txt, ha="center", va="bottom", fontsize=5.6, color=C_ORANGE)
+    c_rows = [find_one(st_rows, f"st_mtp_c_{m}", experiment="spec", model_tag="mtp", workload="code_refactor", mode=m) for m in modes]
+    p_rows = [find_one(st_rows, f"st_mtp_p_{m}", experiment="spec", model_tag="mtp", workload="tech_prose", mode=m) for m in modes]
 
-    ax1.set_title("(a) M3 Ultra MTP-Q4_K_M (0-Diff Observed)")
+    yc = [r["decode_tps_median"] for r in c_rows]
+    yp = [r["decode_tps_median"] for r in p_rows]
+    ec = [[r["decode_tps_median"] - r["decode_tps_min"] for r in c_rows],
+          [r["decode_tps_max"] - r["decode_tps_median"] for r in c_rows]]
+    ep = [[r["decode_tps_median"] - r["decode_tps_min"] for r in p_rows],
+          [r["decode_tps_max"] - r["decode_tps_median"] for r in p_rows]]
+
+    b1 = ax1.bar(x - w / 2, yc, width=w, yerr=ec, capsize=2.0, error_kw={"lw": 0.8}, label="Code Refactor", color=C_BLUE, edgecolor="white")
+    b2 = ax1.bar(x + w / 2, yp, width=w, yerr=ep, capsize=2.0, error_kw={"lw": 0.8}, label="Technical Prose", color=C_ORANGE, edgecolor="white")
+    for rect, r in zip(b1, c_rows):
+        h = r["decode_tps_max"]
+        acc = r.get("spec_accept_rate", 0.0)
+        txt = f"{r['decode_tps_median']:.0f}" + (f"\n({acc:.0f}%)" if r["mode"] != "baseline" else "")
+        ax1.text(rect.get_x() + rect.get_width() / 2 - 0.02, h + 1.8, txt, ha="center", va="bottom", fontsize=5.6, color=C_BLUE, fontweight="bold")
+    for rect, r in zip(b2, p_rows):
+        h = r["decode_tps_max"]
+        acc = r.get("spec_accept_rate", 0.0)
+        txt = f"{r['decode_tps_median']:.0f}" + (f"\n({acc:.0f}%)" if r["mode"] != "baseline" else "")
+        ax1.text(rect.get_x() + rect.get_width() / 2 + 0.04, h + 1.8, txt, ha="center", va="bottom", fontsize=5.5, color=C_ORANGE)
+
+    ax1.set_title("(a) M3 Ultra MTP-Q4_K_M (3-Trial Medians)")
     ax1.set_xticks(x)
-    ax1.set_xticklabels(mlbls)
+    ax1.set_xticklabels(mlbls, fontsize=7.0)
     ax1.set_ylabel("Decode Throughput (tok/s)")
-    ax1.set_ylim(0, max(max(y_code), max(y_prose)) * 1.26)
-    ax1.legend(loc="upper left", frameon=True, framealpha=0.92, fontsize=6.8)
+    ax1.set_ylim(0, max(r["decode_tps_max"] for r in c_rows) * 1.28)
+    ax1.legend(loc="upper left", frameon=True, framealpha=0.92, fontsize=6.6)
 
-    # Panel (b): 3-Mac Zero-RAM N-gram Speedup on Code Refactoring (primary unmodified GGUFs)
+    # Panel (b): 3-Mac N-gram (Base, N-gram 4, Adaptive N-gram 6, Fixed N-gram 6) on Code Refactor
     macs = [
         ("M3 Ultra\n(i1-Q4_K_M)", st_rows),
         ("M4 Pro\n(i1-Q4_K_M)", m4_rows),
         ("M1 Max\n(i1-IQ4_XS)", m1_rows),
     ]
-    nmodes = [("baseline", "Base", C_GRAY), ("ngram_4", "N-gram 4", C_TEAL), ("ngram_6", "N-gram 6", C_BLUE), ("ngram_8", "N-gram 8", C_PURPLE)]
-    xm = np.arange(len(macs)) * 1.28
+    nmodes = [
+        ("baseline", "Base", C_GRAY),
+        ("ngram_4", "N-gr 4 (adapt)", C_TEAL),
+        ("ngram_6", "N-gr 6 (adapt)", C_BLUE),
+        ("ngram_6_fixed", "N-gr 6 (fixed)", C_PURPLE),
+    ]
+    xm = np.arange(len(macs)) * 1.32
     wb = 0.25
+    ymax = 0.0
     for idx, (mkey, mlbl, col) in enumerate(nmodes):
-        vals = []
-        speedups = []
-        for _, rlist in macs:
-            base_hit = [r for r in rlist if r.get("model_tag") == "primary" and r.get("workload") == "code_refactor" and r.get("mode") == "baseline"]
-            hit = [r for r in rlist if r.get("model_tag") == "primary" and r.get("workload") == "code_refactor" and r.get("mode") == mkey]
-            val = hit[0]["decode_tps"] if hit else 0
-            bval = base_hit[0]["decode_tps"] if base_hit else 0
-            vals.append(val)
-            speedups.append((val / bval) if (val and bval) else 1.0)
-        bars = ax2.bar(xm + (idx - 1.5) * wb, vals, width=wb, label=mlbl, color=col, edgecolor="white")
-        for rect, v, sp in zip(bars, vals, speedups):
-            if v > 0:
-                lbl_t = f"{v:.0f}" if mkey == "baseline" else f"{v:.0f}\n{sp:.2f}x"
-                dy = 6.5 if mkey == "ngram_6" else 1.2
-                ax2.text(rect.get_x() + rect.get_width() / 2, v + dy, lbl_t, ha="center", va="bottom", fontsize=5.3, color=col, fontweight="bold" if mkey in ("ngram_6", "ngram_8") else "normal")
+        vals, lo, hi, sps = [], [], [], []
+        for hlbl, rlist in macs:
+            r = find_one(rlist, f"{hlbl}_{mkey}", experiment="spec", model_tag="primary", workload="code_refactor", mode=mkey)
+            v = r["decode_tps_median"]
+            vals.append(v)
+            lo.append(v - r["decode_tps_min"])
+            hi.append(r["decode_tps_max"] - v)
+            sps.append(r["speedup_vs_base"])
+            ymax = max(ymax, r["decode_tps_max"])
+        bars = ax2.bar(xm + (idx - 1.5) * wb, vals, width=wb, yerr=[lo, hi], capsize=1.8, error_kw={"lw": 0.75},
+                       label=mlbl, color=col, edgecolor="white")
+        for rect, v, sp, h_err in zip(bars, vals, sps, hi):
+            lbl_t = f"{v:.0f}" if mkey == "baseline" else f"{v:.0f}\n{sp:.2f}x"
+            ax2.text(rect.get_x() + rect.get_width() / 2, v + h_err + 1.8, lbl_t,
+                     ha="center", va="bottom", fontsize=5.2, color=col,
+                     fontweight="bold" if mkey == "ngram_6_fixed" else "normal")
 
-    ax2.set_title("(b) 3-Mac Zero-RAM N-Gram (Code Refactor)")
+    ax2.set_title("(b) 3-Mac N-Gram: Adaptive vs Fixed (Code)")
     ax2.set_xticks(xm)
     ax2.set_xticklabels([m[0] for m in macs])
     ax2.set_ylabel("Decode Throughput (tok/s)")
-    ax2.set_ylim(0, 124)
-    ax2.legend(loc="upper right", frameon=True, framealpha=0.92, fontsize=6.6)
+    ax2.set_ylim(0, ymax * 1.26)
+    ax2.legend(loc="upper right", frameon=True, framealpha=0.92, fontsize=6.4)
 
-    fig.tight_layout(w_pad=1.8)
+    fig.tight_layout(w_pad=2.4)
     save_fig(fig, "fig4_speculative_speedup")
 
 
 # ---------------------------------------------------------------------------
-# Figure 5: Co-Designed q4m-agent + turn_snap Live M4 Pro Dogfood
+# Figure 5: Controlled Fixed-Transcript Cache Isolation & Live 2x2 Agent Cohort
 # ---------------------------------------------------------------------------
 def make_fig5_agent() -> None:
-    before = load_json("m2_agent_dogfood_m4pro_before_turnsnap.json")
-    after = load_json("m2_agent_dogfood_m4pro_after_turnsnap.json")
-    log_txt = (RES_DIR / "m2_agent_dogfood_m4pro_after_srv.log").read_text(encoding="utf-8")
+    ab_st = load_json(RES_DIR / "agent_ablation_studio.json")
+    ab_m4 = load_json(RES_DIR / "agent_ablation_m4pro.json")
 
-    # Parse 17 per-turn cache ratios from server log
-    re_turn = re.compile(r"completions:\s+prefill\s+(\d+)\s+tok.*\|\s+cached\s+(\d+)\s+\|\s+decode\s+(\d+)\s+tok")
-    turns_prefill, turns_cached, turns_ratio = [], [], []
-    for line in log_txt.splitlines():
-        m = re_turn.search(line)
-        if m:
-            pf, ca = int(m.group(1)), int(m.group(2))
-            turns_prefill.append(pf)
-            turns_cached.append(ca)
-            turns_ratio.append(100.0 * ca / (pf + ca) if (pf + ca) > 0 else 0.0)
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(7.8, 2.95))
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(7.2, 2.75))
+    # Panel (a): Per-turn wall time on identical 10-turn transcript (404 -> 16,325 tokens)
+    turns = np.arange(1, 11)
+    for lbl_host, ab, col, mk in [
+        ("M4 Pro", ab_m4, C_ORANGE, "s"),
+        ("M3 Ultra", ab_st, C_BLUE, "o"),
+    ]:
+        ft = ab["fixed_transcript"]
+        if ft.get("all_turn_outputs_identical_sha") is not True:
+            raise SystemExit(f"FAIL-CLOSED: {lbl_host} fixed_transcript SHA mismatch")
+        w_off = [t["wall_s"] for t in ft["turn_snap_off"]["turns"]]
+        w_on = [t["wall_s"] for t in ft["turn_snap_on"]["turns"]]
+        ax1.plot(turns, w_off, color=col, marker=mk, linestyle="--", linewidth=1.45, markersize=4.2,
+                 label=f"{lbl_host}: turn_snap OFF ({ft['turn_snap_off']['wall_s']:.0f}s)")
+        ax1.plot(turns, w_on, color=col, marker=mk, linestyle="-", linewidth=1.75, markersize=4.6,
+                 label=f"{lbl_host}: turn_snap ON ({ft['turn_snap_on']['wall_s']:.0f}s, {ft['wall_speedup']:.2f}x)")
 
-    t_idx = np.arange(1, len(turns_ratio) + 1)
-    ax1.bar(t_idx, turns_ratio, color=C_TEAL, edgecolor="white", width=0.72, label="Cached Prefix (%)")
-    ax1.plot(t_idx, turns_ratio, color=C_BLUE, marker="o", markersize=3.8, linewidth=1.2)
-    # Mark task reset boundaries: Turn 1 = Plan, Turns 2-8 = T1, Turns 9-12 = T2, Turns 13-17 = T3
-    for bx in [1.5, 8.5, 12.5]:
-        ax1.axvline(bx, color=C_GRAY, linestyle=":", linewidth=0.9)
-    for cx, tlbl in [(1.0, "Plan"), (5.0, "Task 1"), (10.5, "Task 2"), (15.0, "Task 3")]:
-        ax1.text(cx, 105.5, tlbl, fontsize=6.7, fontweight="bold", color="#333333", ha="center", va="top")
-    ax1.set_title("(a) Per-Turn Prefix Cache Hit w/ turn_snap")
-    ax1.set_xlabel("Agent LLM Turn Index (17 Turns, 3 Tasks)")
-    ax1.set_ylabel("Prompt Tokens Cached (%)")
-    ax1.set_ylim(0, 112)
-    ax1.set_xticks(t_idx)
+    ax1.set_title("(a) 10-Turn Fixed Transcript (10/10 Exact)")
+    ax1.set_xlabel("Turn Index (Cumulative Prompt 0.4K to 16.3K tok)")
+    ax1.set_ylabel("Per-Turn Wall Time (s)")
+    ax1.set_xticks(turns)
+    ax1.set_ylim(0, max(t["wall_s"] for t in ab_m4["fixed_transcript"]["turn_snap_off"]["turns"]) * 1.15)
+    ax1.legend(loc="upper left", frameon=True, framealpha=0.93, fontsize=6.1)
 
-    # Panel (b): Wall Time & Freshly Prefilled Compute comparison
-    labels = ["Pre-turn_snap\n(1/3 tasks)", "turn_snap\n(3/3, 8/8 pass)"]
-    times = [before["elapsed_s"], after["elapsed_s"]]
-    fresh_k = [
-        (before["total_prompt_tokens"] - before["total_cached_tokens"]) / 1000.0,
-        (after["total_prompt_tokens"] - after["total_cached_tokens"]) / 1000.0,
+    # Panel (b): Controlled Live 2x2 Cohort (Fresh prompt tokens & Wall time on M3 Ultra and M4 Pro)
+    def get_cell(ab: Dict[str, Any], cid: str) -> Dict[str, Any]:
+        return find_one(ab["live_2x2"], f"live_{cid}", cell=cid)
+
+    groups = [
+        ("M3 Ultra\nts=0", get_cell(ab_st, "ts0_recovery")),
+        ("M3 Ultra\nts=512", get_cell(ab_st, "ts512_recovery")),
+        ("M4 Pro\nts=0", get_cell(ab_m4, "ts0_recovery")),
+        ("M4 Pro\nts=512", get_cell(ab_m4, "ts512_recovery")),
     ]
+    x_lbls = [
+        f"{g[0]}\n({g[1]['tasks_completed']}/{g[1]['tasks_total']}, {g[1]['total_turns']}t)"
+        for g in groups
+    ]
+    walls = [g[1]["wall_s"] for g in groups]
+    fresh_k = [g[1]["fresh_prompt_tokens"] / 1000.0 for g in groups]
 
-    xb = np.arange(len(labels))
-    wb = 0.34
+    xb = np.arange(len(groups))
+    wb = 0.35
     ax2_r = ax2.twinx()
     ax2_r.spines["top"].set_visible(False)
-    b_time = ax2.bar(xb - wb / 2, times, width=wb, color=C_BLUE, label="Wall Time (s)")
-    b_tok = ax2_r.bar(xb + wb / 2, fresh_k, width=wb, color=C_ORANGE, label="Fresh Prefill (K tok)")
-    for rect, v in zip(b_time, times):
-        ax2.text(rect.get_x() + rect.get_width() / 2, v + 25, f"{v:.0f}s", ha="center", va="bottom",
-                 fontsize=7.0, color=C_BLUE, fontweight="bold")
-    for rect, v in zip(b_tok, fresh_k):
-        ax2_r.text(rect.get_x() + rect.get_width() / 2, v + 2.2, f"{v:.1f}K", ha="center", va="bottom",
-                   fontsize=7.0, color=C_ORANGE, fontweight="bold")
+    b_wall = ax2.bar(xb - wb / 2, walls, width=wb, color=C_BLUE, label="Wall Time (s)")
+    b_tok = ax2_r.bar(xb + wb / 2, fresh_k, width=wb, color=C_TEAL, label="Fresh Prefill (K tok)")
 
-    ax2.set_title("(b) End-to-End M4 Pro Agent Dogfood")
+    for rect, v in zip(b_wall, walls):
+        ax2.text(rect.get_x() + rect.get_width() / 2, v + 3.5, f"{v:.0f}s", ha="center", va="bottom",
+                 fontsize=6.5, color=C_BLUE, fontweight="bold")
+    for rect, v in zip(b_tok, fresh_k):
+        ax2_r.text(rect.get_x() + rect.get_width() / 2, v + 0.45, f"{v:.1f}K", ha="center", va="bottom",
+                   fontsize=6.5, color=C_TEAL, fontweight="bold")
+
+    ax2.set_title("(b) Controlled Live Agent Cohort")
     ax2.set_xticks(xb)
-    ax2.set_xticklabels(labels)
-    ax2.set_ylabel("Wall-Clock Time (s)", color=C_BLUE)
-    ax2_r.set_ylabel("Freshly Prefilled Tokens (K)", color=C_ORANGE)
-    ax2.set_ylim(0, max(times) * 1.18)
-    ax2_r.set_ylim(0, max(fresh_k) * 1.18)
+    ax2.set_xticklabels(x_lbls, fontsize=6.7)
+    ax2.set_ylabel("Wall Time (s)", color=C_BLUE)
+    ax2_r.set_ylabel("Freshly Prefilled Tokens (K)", color=C_TEAL)
+    ax2.set_ylim(0, max(walls) * 1.34)
+    ax2_r.set_ylim(0, max(fresh_k) * 1.34)
     ax2_r.grid(False)
 
-    # Combined legend
     h1, l1 = ax2.get_legend_handles_labels()
     h2, l2 = ax2_r.get_legend_handles_labels()
-    ax2.legend(h1 + h2, l1 + l2, loc="upper right", frameon=True, framealpha=0.92, fontsize=6.8)
+    ax2.legend(h1 + h2, l1 + l2, loc="upper left", ncol=2, frameon=True, framealpha=0.94, fontsize=6.1)
 
-    fig.tight_layout()
+    fig.tight_layout(w_pad=2.4)
     save_fig(fig, "fig5_agent_turnsnap")
 
 

@@ -16,6 +16,8 @@
 \usepackage{caption}
 \usepackage{subcaption}
 
+\input{generated_metrics.tex}
+
 \definecolor{linkblue}{RGB}{24,78,136}
 \hypersetup{
   colorlinks=true,
@@ -43,44 +45,44 @@
 \maketitle
 
 \begin{abstract}
-Running 56.8B-parameter hybrid recurrent-attention Mixture-of-Experts (MoE) models (\texttt{qwen4exp} / \texttt{Qwen4-35B-A3B}, combining 4-stream Hyper-Connections, a 20.48B-parameter Per-Layer N-Gram Embedding table, 30 Gated DeltaNet layers, 10 Qwen Sparse Attention layers, and 256-expert MoE blocks) on personal Apple Silicon hardware surfaces five constraints: (1) macOS page-cache growth when \texttt{mmap}-ing the 13.11--20.27\,GiB Engram table; (2) linear QSA KV and raw-indexer growth past 32\,GiB laptop ceilings; (3) 32$\times$32 SIMD-group matrix-multiply-accumulate (MMA) under-occupancy on wide-$K$, narrow-output Hyper-Connections during small-batch verification; (4) in-place mutation of Gated DeltaNet and PLE recurrent states on speculative rejection; and (5) prompt-serialization drift breaking prefix reuse in stateless OpenAI tool loops.
+Running 56.8B-parameter hybrid recurrent-attention Mixture-of-Experts (MoE) models (\texttt{qwen4exp} / \texttt{Qwen4-35B-A3B}, combining 4-stream Hyper-Connections, a 20.48B-parameter Per-Layer N-Gram Embedding table, 30 Gated DeltaNet layers, 10 Qwen Sparse Attention layers, and 256-expert MoE blocks) on personal Apple Silicon hardware surfaces five bottlenecks: (1) macOS page-cache growth when \texttt{mmap}-ing the 13.11--20.27\,GiB Engram table; (2) linear QSA KV, raw-indexer, and prefill-scratch growth past 32\,GiB laptop ceilings; (3) GPU dispatch overhead and 32$\times$32 SIMD-group matrix-multiply-accumulate (MMA) under-occupancy on wide-$K$, narrow-output Hyper-Connections during small-batch verification; (4) in-place mutation of Gated DeltaNet and PLE recurrent states on speculative rejection; and (5) prompt-serialization drift breaking prefix reuse in stateless OpenAI tool loops.
 
-\texttt{qwen4-metal} (17,235 lines of zero-dependency C++20/Objective-C++ and Metal) and \texttt{q4m-agent} (878 lines of stdlib-only Python) address these five constraints. The engine streams Engram rows from NVMe via \texttt{F\_NOCACHE} and \texttt{pread()} at 0\,MiB RAM by default (0\,bytes of Engram writes), using up to 8 gather threads, Layer-0 GPU overlap, and optional split-precision \texttt{-{}-ple-gguf} tables. It reduces 10-layer QSA KV+indexer storage 6.73$\times$ (6.0$\times$ from E2M1/FP16-scaled FP4 KV compression plus a 20\,KiB 4-slot indexer ring: 220.0\,MiB at 32K, 880.0\,MiB at 128K), fitting 128K context within a 19.5\,GiB cap on a 32\,GiB M1 Max with -0.16\% to +0.24\% WikiText-2 perplexity delta on a 4,094-token slice.
+We present \texttt{qwen4-metal} (18,278 lines of zero-dependency C++20/Objective-C++ and Metal), a descriptor-relative broker and agent harness (\texttt{tools/}, 1,644 lines of stdlib Python), and a native SwiftUI workbench (\texttt{Qwen4 Metal.app}, 2,009 lines of Swift 5 built with stock macOS Command Line Tools). The engine streams Engram rows from NVMe via \texttt{F\_NOCACHE} and \texttt{pread()} at 0\,MiB persistent Engram RAM by default (0\,bytes of Engram writes), backed by a persistent 8-thread pool, shared-staging async gathers, and split-precision \texttt{-{}-ple-gguf} tables. Combining NVFP4-style E2M1/FP16-scaled KV compression (6.0$\times$) with a 20\,KiB 4-slot indexer ring (6.73$\times$ combined) and radix-compacted sparse attention fits genuinely populated 128K-token contexts (122,877 prompt tokens plus 31 decoded tokens) across all three test hosts, reaching \qval{lc_st_128k_dec}\,tok/s decode (\qval{lc_st_128k_pre}\,tok/s prefill, 0 swapouts) on M3 Ultra (96\,GiB), \qval{lc_m4_128k_dec}\,tok/s on M4 Pro (48\,GiB), and \qval{lc_m1_128k_dec}\,tok/s at \qval{lc_m1_128k_peak_gib}\,GiB peak process footprint under a strict 19.5\,GiB GPU cap on M1 Max (32\,GiB). Bounded streaming perplexity evaluation scores 8,192-token windows with active QSA top-2048 sparse selection at \qval{lppl_st_8192_nvfp4_peak_gib}\,GiB peak on M3 Ultra (\qval{lppl_st_8192_nvfp4_d} vs.\ FP32) and \qval{lppl_m1_8192_nvfp4_peak_gib}\,GiB on M1 Max (\qval{lppl_m1_8192_nvfp4_d}).
 
-For speculative decoding, per-step recurrent register snapshots allow $O(1)$ rollback without replay forward passes across N-gram, Multi-Token Prediction (\texttt{blk.40}), and hybrid modes; verification is exact under exact arithmetic and matched greedy baselines via SHA-256 across all 28 speculative runs (36 archived rows including 8 baselines). Across M3 Ultra (96\,GiB), M4 Pro (48\,GiB), and M1 Max (32\,GiB), the build passes all 12,944--12,945 C++ checks and 6 agent tests. On M3 Ultra code refactoring, speculative decode reaches 104.7\,tok/s (2.03$\times$ zero-RAM N-gram on \texttt{i1-Q4\_K\_M}) and 102.0\,tok/s (2.01$\times$ hybrid on \texttt{MTP-Q4\_K\_M}), compared with 0.77--1.11$\times$ on open prose; in an $n=1$ live M4 Pro coding run, pre-assistant \texttt{turn\_snap} checkpoints, parser recovery, and harness changes lowered wall time from 1,491.7\,s to 302.8\,s (4.93$\times$ end-to-end; 2.62$\times$ per turn; 76.0\% aggregate prefix cache hits).
+For speculative decoding, per-step recurrent register snapshots (\texttt{VerifyStepCache}, 63.09\,MiB$\times K$ GPU RAM, zero extra draft-model weights) allow $O(1)$-in-context rollback across adaptive/fixed N-gram, optional \texttt{blk.40} MTP, and hybrid modes. All \qval{spec_nonbase_trials} non-baseline speculative trials (\qval{spec_total_trials} total runs across \qval{spec_total_modes} modes on three Macs) matched greedy baselines byte-for-byte via SHA-256; code-refactor N-gram speedups span \qval{spec_ng_code_sp_lo}--\qval{spec_ng_code_sp_hi} (up to \qval{sp_st_pri_ngram_6_fixed_c_tps}\,tok/s fixed N-gram and \qval{sp_st_mtp_hybrid_ng6_mtp2_c_tps}\,tok/s hybrid on M3 Ultra), while adaptive backoff holds open prose at \qval{spec_ng_adapt_prose_sp_lo}--\qval{spec_ng_adapt_prose_sp_hi}. On a zero-confounder 10-turn fixed coding transcript (0.4K to 16.3K tokens), pre-assistant \texttt{turn\_snap} checkpoints deliver \qval{ft_st_wall_sp} speedup on M3 Ultra and \qval{ft_m4_wall_sp} on M4 Pro (\qval{ft_st_fresh_red} fewer fresh prompt tokens, 10/10 exact SHA-256 parity). All three hosts pass 16,599--16,600 C++ checks, 153 Swift app checks, and 34 Python broker/agent tests with zero warnings.
 \end{abstract}
 
 % =============================================================================
 \section{Introduction}
 \label{sec:intro}
 
-Local inference on unified-memory Apple Silicon is bounded by working-set limits, memory bandwidth, and multi-turn state reuse. The \texttt{qwen4exp} (\texttt{Qwen4-35B-A3B}) architecture packs 56.8\,billion total parameters with $\approx$3\,billion active parameters per token (A3B) across five blocks: 4-stream Hyper-Connections~\cite{zhu2025hyperconnections}, a 20.48B-parameter Per-Layer N-Gram Embedding (Engram) table on 0-indexed layer 1 (\texttt{blk.1}), 30 Gated DeltaNet layers~\cite{yang2025gateddeltanet}, 10 Qwen Sparse Attention (QSA) layers with a Block-4 pooled indexer, and 40 MoE layers with 256 routed experts (top-8 active) plus one shared expert.
+Local inference on unified-memory Apple Silicon is bounded by working-set admission limits, memory bandwidth, and multi-turn state reuse. The \texttt{qwen4exp} (\texttt{Qwen4-35B-A3B}) architecture packs 56.8\,billion total parameters with approximately 3\,billion active parameters per token (A3B) across five blocks: 4-stream Hyper-Connections~\cite{zhu2025hyperconnections}, a 20.48B-parameter Per-Layer N-Gram Embedding (Engram) table on 0-indexed layer~1 (\texttt{blk.1}), 30 Gated DeltaNet layers~\cite{yang2025gateddeltanet}, 10 Qwen Sparse Attention (QSA) layers with a Block-4 pooled indexer, and 40 MoE layers with 256 routed experts (top-8 active) plus one shared expert.
 
 Deploying this model across three personal hosts (a 32\,GiB M1 Max laptop sharing RAM with interactive apps, a 48\,GiB M4 Pro laptop running local coding agents, and a 96\,GiB M3 Ultra Mac Studio coexisting with resident Ollama services) exposes five bottlenecks:
 
 \begin{enumerate}
   \item \textbf{Page-cache growth from \texttt{mmap} Engram access.} Memory-mapping a 13.11\,GiB (\texttt{Q5\_0}) or 20.27\,GiB (\texttt{Q8\_0}) Engram table fills the macOS unified buffer cache on pseudo-random row lookups and pressures resident GPU allocations.
-  \item \textbf{Linear QSA KV and raw-indexer growth.} While 30 Gated DeltaNet layers hold constant $O(1)$ state, the 10 QSA layers scale linearly with context length $L$. At 32K context in FP32, QSA KV plus a full-context raw indexer takes 1,480.0\,MiB, pushing a 32\,GiB M1 Max past a 19.5\,GiB GPU cap.
-  \item \textbf{Decode bandwidth and small-batch MMA occupancy.} Single-token decode reads 2.44--2.91\,GB of active weights per token, including 687\,MB/tok across 81 BF16 Hyper-Connection matrices (notably \texttt{hc\_*\_down\_inject}: $8192\rightarrow 260$, called 80 times per step). Dispatching 32$\times$32 \texttt{simdgroup\_float8x8} MMA on small verification batches ($T \in [2, 17]$) launches only $\lceil 260/32\rceil = 9$ threadgroups on a 60-core GPU and zero-pads most token columns, slowing verification unless routed to a narrower kernel.
+  \item \textbf{Linear QSA KV, raw-indexer, and scratch growth.} While 30 Gated DeltaNet layers hold constant $O(1)$ state, the 10 QSA layers scale linearly with context length $L$. At 32K context in FP32, QSA KV plus a full-context raw indexer takes 1,480.0\,MiB, pushing a 32\,GiB M1 Max past a 19.5\,GiB GPU cap; naive prefill logits and per-layer QSA score buffers can add tens of gigabytes during long-window perplexity or prefill.
+  \item \textbf{Decode bandwidth, dispatch overhead, and small-batch MMA occupancy.} Single-token decode reads 2.44--2.91\,GB of active weights per token, including 687\,MB/tok across 81 BF16 Hyper-Connection matrices (\texttt{hc\_*\_down\_inject}: $8192\rightarrow 260$, called 80 times per step). Unfused post-projections, gated norms, and 32$\times$32 \texttt{simdgroup\_float8x8} MMA on small verification batches ($T \in [2, 17]$) under-occupy Apple Silicon GPUs unless fused or routed to narrower kernels.
   \item \textbf{In-place recurrent state mutation during speculative verify.} Rejecting $K-a$ draft tokens leaves Gated DeltaNet's $[32\times 128\times 128]$ state matrix $\mathbf{M}$ and 4-tap convolution history advanced past the accepted prefix, requiring replay passes without per-step snapshots.
-  \item \textbf{Prefix cache misses in OpenAI tool loops.} Stateless agents rebuild the full \texttt{messages[]} array each turn. Differences in \texttt{<think>} stripping or tool-argument JSON spacing shift tokens at the first assistant turn, dropping prefix reuse to 13.5\% in the M4 Pro baseline run.
+  \item \textbf{Prefix cache misses and safety gaps in autonomous tool loops.} Stateless OpenAI clients rebuild \texttt{messages[]} each turn; formatting differences break live-prefix equality at the first assistant turn, while unhardened shell tools or incomplete truncated tool calls risk destructive workspace mutations.
 \end{enumerate}
 
-\texttt{qwen4-metal} fixes the computation graph to \texttt{qwen4exp} in 17,235 lines of standalone C++20/Objective-C++ and Metal Shading Language (MSL). It builds with stock macOS Command Line Tools (\texttt{/usr/bin/clang++} under \texttt{-Wall -Wextra -Werror}), links zero external libraries, and compiles shaders at runtime through Apple's public Metal API.
+\texttt{qwen4-metal} fixes the computation graph to \texttt{qwen4exp} across three zero-external-dependency layers built with stock macOS Command Line Tools: 18,278 lines of C++20/Objective-C++/MSL (\texttt{/usr/bin/clang++}, \texttt{-Wall -Wextra -Werror}), 1,644 lines of stdlib Python 3.9+ (\texttt{q4m\_broker.py} and \texttt{q4m\_agent.py}), and 2,009 lines of pure Swift 5 (\texttt{Qwen4 Metal.app}, compiled with \texttt{/usr/bin/swiftc -swift-version 5} without requiring Xcode.app).
 
-The system covers five components:
+The system covers five technical components:
 \begin{itemize}
-  \item \textbf{Direct-NVMe Engram streaming and \texttt{-{}-ple-gguf} (\S\ref{sec:engram}):} Static-checked zero-\texttt{mmap} I/O (0\,MiB RAM default), up to 8 gather threads for prefill, Layer-0 GPU overlap during decode, an opt-in bounded LRU, and decoupled external \texttt{Q8\_0} Engram files at 0\,MiB extra RAM.
-  \item \textbf{4-slot $O(1)$ indexer ring and FP4 QSA KV cache (\S\ref{sec:kv}):} Replaces $O(L)$ raw indexer storage with a 20\,KiB ring and packs QSA K/V rows into FP4 E2M1 nibbles with 16-element FP16 scales (6.0$\times$ KV compression; 6.73$\times$ combined with the ring), fitting 128K context under a 19.5\,GiB cap on M1 Max.
-  \item \textbf{Roofline kernels and \texttt{SmallMmGuard} (\S\ref{sec:roofline}):} Pairs narrow-$K$ full-SIMD GEMV, Split-8 wide-$K$ GEMV, and named-register hierarchical \texttt{simdgroup\_float8x8} prefill GEMM with an RAII guard that routes $2 \le T \le 17$ bursts to Split-4 8-token GEMM.
-  \item \textbf{Hybrid speculative decoding with zero-replay rollback (\S\ref{sec:spec}):} Snapshots per-step GDN/PLE register states during \texttt{forward\_verify()} for $O(1)$ \texttt{memcpy} rollback across N-gram, optional \texttt{blk.40} MTP, and hybrid drafters under \texttt{f32}, \texttt{f16}, and \texttt{nvfp4} KV modes.
-  \item \textbf{\texttt{q4m-agent} and pre-assistant \texttt{turn\_snap} (\S\ref{sec:agent}):} Pairs host-RAM pre-assistant state checkpoints (bounded by headroom checks) with a loopback-locked, sandboxed two-phase Python harness.
+  \item \textbf{Direct-NVMe Engram streaming and \texttt{-{}-ple-gguf} (\S\ref{sec:engram}):} Static-checked zero-\texttt{mmap} I/O (0\,MiB persistent Engram RAM default), a lazy persistent 8-thread worker pool, shared-staging async gathers overlapping Layer~0, an opt-in bounded LRU, and split-precision external \texttt{Q8\_0} Engram streaming.
+  \item \textbf{4-slot $O(1)$ indexer ring, NVFP4-style KV, and streaming PPL (\S\ref{sec:kv}):} Replaces $O(L)$ raw indexer storage with a 20\,KiB ring, packs QSA K/V rows into E2M1 nibbles with 16-element FP16 scales (6.0$\times$ KV compression; 6.73$\times$ combined), compacts sparse top-2048 indices with a 4-stage radix kernel, and streams FP64 perplexity without materializing full-sequence logit matrices.
+  \item \textbf{Roofline kernels, fusions, and fail-closed RAM admission (\S\ref{sec:roofline}):} Pairs narrow-$K$ full-SIMD GEMV, Split-8 wide-$K$ GEMV, hierarchical \texttt{simdgroup\_float8x8} prefill GEMM, \texttt{SmallMmGuard}, fused HC post-projection and GDN norm kernels, \texttt{AdvanceState} prefill, and pre-load working-set admission over non-overlapping XNU host-RAM telemetry.
+  \item \textbf{Adaptive hybrid speculative decoding with zero-replay rollback (\S\ref{sec:spec}):} Snapshots per-step GDN/PLE register states during \texttt{forward\_verify()} for $O(1)$-in-context rollback across adaptive/fixed N-gram, optional \texttt{blk.40} MTP, and hybrid drafters under \texttt{f32}, \texttt{f16}, and \texttt{nvfp4}.
+  \item \textbf{Pre-assistant \texttt{turn\_snap}, hardened broker, and native SwiftUI workbench (\S\ref{sec:agent}):} Combines pre-assistant host-RAM snapshots and stateless \texttt{/api/tokenize} predictive compaction with a descriptor-relative broker, typed verification profiles, authenticated loopback control hooks, and a 10-stage fail-closed Local-to-Frontier prompt decompiler.
 \end{itemize}
 
 \begin{figure*}[t]
   \centering
   \includegraphics[width=\textwidth]{figures/fig1_architecture.pdf}
-  \caption{\textbf{System architecture of \texttt{qwen4-metal} and \texttt{q4m-agent}.} The 20.48B Engram table streams via \texttt{F\_NOCACHE}+\texttt{pread()} (0\,MiB RAM default) overlapped with Layer~0; 30 Gated DeltaNet layers keep $O(1)$ state while 10 QSA layers use a 20\,KiB 4-slot indexer ring and \texttt{nvfp4}/\texttt{f16} KV caches; \texttt{VerifyStepCache} stores per-step recurrent register snapshots for $O(1)$ rollback; and the loopback OpenAI server preserves hybrid state across turns with \texttt{turn\_snap}.}
+  \caption{\textbf{System architecture of \texttt{qwen4-metal}, the hardened workspace broker, and \texttt{Qwen4 Metal.app}.} The 20.48B Engram table streams via \texttt{F\_NOCACHE}+\texttt{pread()} (0\,MiB persistent RAM default) through a persistent 8-thread pool; 30 Gated DeltaNet layers keep $O(1)$ state while 10 QSA layers combine a 20\,KiB 4-slot indexer ring, radix top-2048 compaction, and NVFP4-style KV caches; \texttt{VerifyStepCache} stores per-step recurrent register snapshots for $O(1)$-in-context rollback; and the authenticated loopback server preserves multi-turn state with \texttt{turn\_snap}.}
   \label{fig:arch}
 \end{figure*}
 
@@ -92,7 +94,7 @@ The \texttt{qwen4exp} (\texttt{Qwen4-35B-A3B}) graph has 40 base layers, hidden 
 
 \begin{table*}[t]
   \centering
-  \caption{\textbf{\texttt{Qwen4-35B-A3B} (\texttt{qwen4exp}) component geometry and active decode weight traffic per token} on \texttt{i1-Q4\_K\_M} (BF16 Hyper-Connections, \texttt{Q5\_0} Engram) and \texttt{MTP-Q4\_K\_M} (\texttt{Q4\_K}/\texttt{Q6\_K} Hyper-Connections). Traffic uses decimal MB/GB ($10^6/10^9$\,B; totals are rounded sums of component rows); resident GPU memory uses binary MiB ($2^{20}$\,B). The \texttt{MTP-Q4\_K\_M} resident row covers the 40 base layers and excludes \texttt{blk.40} and \texttt{VerifyStepCache}.}
+  \caption{\textbf{\texttt{Qwen4-35B-A3B} (\texttt{qwen4exp}) component geometry and active decode weight traffic per token} on \texttt{i1-Q4\_K\_M} (BF16 Hyper-Connections, \texttt{Q5\_0} Engram) and \texttt{MTP-Q4\_K\_M} (\texttt{Q4\_K}/\texttt{Q6\_K} Hyper-Connections). Traffic uses decimal MB/GB ($10^6/10^9$\,B); resident GPU memory uses binary MiB ($2^{20}$\,B). The \texttt{MTP-Q4\_K\_M} resident row covers the 40 base layers and excludes \texttt{blk.40} and \texttt{VerifyStepCache}.}
   \label{tab:arch}
   \footnotesize
   \setlength{\tabcolsep}{5pt}
@@ -107,8 +109,8 @@ The \texttt{qwen4exp} (\texttt{Qwen4-35B-A3B}) graph has 40 base layers, hidden 
     MoE FFN ($\times$40) & 256 routed experts (top-8 active) + 1 shared expert ($d_{\text{ff}}=512$) & 927\,MB/tok & 927\,MB/tok \\
     Output Head & $2048 \rightarrow 248{,}320$ (\texttt{Q6\_K}; no standalone \texttt{output\_norm}) & 417\,MB/tok & 417\,MB/tok \\
     \midrule
-    \textbf{Active weight reads / token} & \textbf{Short-context single-token decode ($T=1$)} & \textbf{$\approx$2.91\,GB/tok} & \textbf{$\approx$2.44\,GB/tok} \\
-    \textbf{Resident GPU memory} & \textbf{Base weights + $O(1)$ GDN + 32K FP4 QSA KV + arena} & \textbf{21,194.8\,MiB} & \textbf{20,731.7\,MiB} \\
+    \textbf{Active weight reads / token} & \textbf{Short-context single-token decode ($T=1$)} & \textbf{2.91\,GB/tok} & \textbf{2.44\,GB/tok} \\
+    \textbf{Resident GPU memory} & \textbf{Base weights + $O(1)$ GDN + 32K NVFP4-style KV + arena} & \textbf{21,194.8\,MiB} & \textbf{20,731.7\,MiB} \\
     \bottomrule
   \end{tabularx}
 \end{table*}
@@ -131,88 +133,89 @@ Figure~\ref{fig:arch} shows the end-to-end data path. Every Metal kernel compile
 \subsection{Zero-RAM NVMe Engram Streaming and \texttt{-{}-ple-gguf}}
 \label{sec:engram}
 
-\texttt{per\_layer\_token\_embd.weight} holds $160{,}003{,}584 \times 128$ elements (13.11\,GiB in \texttt{Q5\_0}; 20.27\,GiB in \texttt{Q8\_0}). \texttt{qwen4-metal} opens shard descriptors with \texttt{O\_RDONLY} and \texttt{fcntl(fd, F\_NOCACHE, 1)}, reading the 16 hashed rows per token via \texttt{pread()} into transient buffers. At build time, \texttt{make check-no-mmap} runs \texttt{nm -u} over \texttt{gguf.o}, \texttt{engram.o}, \texttt{metal\_ctx.o}, \texttt{metal\_ops.o}, and \texttt{qwen4\_model.o} to verify that none reference \texttt{mmap}.
+\texttt{per\_layer\_token\_embd.weight} holds $160{,}003{,}584 \times 128$ elements (13.11\,GiB in \texttt{Q5\_0}; 20.27\,GiB in \texttt{Q8\_0}). \texttt{qwen4-metal} opens every GGUF, external PLE, and scale descriptor with \texttt{O\_RDONLY} and \texttt{fcntl(fd, F\_NOCACHE, 1)}, reading the 16 hashed rows per token via \texttt{pread()} into transient staging buffers. At build time, \texttt{make check-no-mmap} runs \texttt{nm -u} over every production object file and the final linked \texttt{build/qwen4-metal} binary to verify zero \texttt{mmap} references.
 
-Three mechanisms reduce I/O stalls while keeping the 0\,MiB RAM default:
+Three mechanisms hide NVMe latency while preserving the 0\,MiB persistent Engram RAM default:
 \begin{itemize}
-  \item \textbf{Parallel prefill gather:} For multi-token prefill ($T$ tokens, $16T$ row reads), \texttt{EngramTable::gather\_rows()} distributes synchronous \texttt{pread()} calls across up to 8 worker threads (\texttt{kEngramMaxGatherThreads = 8}) with zero persistent RAM overhead.
-  \item \textbf{Layer-0 GPU overlap:} Because \texttt{blk.0} has no PLE module, single-token decode allocates the 8\,KiB PLE staging buffer up front, launches the 16 \texttt{pread()} calls on a worker thread, commits Layer~0 via \texttt{commit\_and\_continue\_batch()}, joins the worker while Layer~0 executes on the GPU, copies the dequantized rows, and encodes Layers 1--39 in a second command buffer. Unit tests verify bit-identical output against synchronous execution (\texttt{max |err| = 4.63e-7} vs.\ FP64 across 16 steps).
-  \item \textbf{Split-precision \texttt{-{}-ple-gguf} and opt-in LRU:} Passing \texttt{-{}-ple-gguf <path>} streams a standalone \texttt{Q8\_0} Engram table over a smaller \texttt{IQ4\_XS} or \texttt{Q4\_K\_M} GPU core at 0\,MiB extra RAM. An opt-in LRU (\texttt{-{}-engram-cache-mb N}, default 0) caches raw quantized rows in host RAM when enabled.
+  \item \textbf{Lazy persistent 8-thread worker pool:} \texttt{EngramTable} lazily spawns up to 8 persistent worker threads (\texttt{kEngramMaxGatherThreads = 8}) on multi-token gathers, eliminating per-chunk thread creation overhead while draining exceptions cleanly across worker joins.
+  \item \textbf{Shared-staging Layer-0 GPU overlap:} Because \texttt{blk.0} has no PLE module, single-token decode and small verification batches ($T \in [1, 17]$) plus multi-chunk prefill lookahead launch \texttt{pread()} gathers directly into Metal shared staging buffers while Layer~0 executes on the GPU, avoiding redundant host copies and joining before Layer~1 executes.
+  \item \textbf{Split-precision \texttt{-{}-ple-gguf} and opt-in LRU:} Passing \texttt{-{}-ple-gguf <path>} streams a standalone \texttt{Q8\_0} Engram table over a smaller \texttt{IQ4\_XS} or \texttt{Q4\_K\_M} GPU core at 0\,MiB extra persistent RAM. An opt-in LRU (\texttt{-{}-engram-cache-mb N}, default 0) caches raw quantized rows in host RAM only when explicitly enabled.
 \end{itemize}
 
-\subsection{4-Slot $O(1)$ Indexer Ring Buffer and FP4 KV Cache}
+\subsection{4-Slot Indexer Ring, NVFP4-Style KV, and Streaming PPL}
 \label{sec:kv}
 
-Each QSA layer pools every $R = 4$ raw indexer keys ($d_{\text{idx}} = 128$) into one block descriptor. Earlier builds retained an $O(L)$ raw-key buffer (160.0\,MiB across 10 layers at 32K). Because raw keys are unused once a 4-token block is pooled, \texttt{idx\_raw\_} is replaced by a 4-slot tail buffer \texttt{idx\_tail\_} holding positions $[\lfloor n_{\text{past}}/4\rfloor \cdot 4, n_{\text{past}})$: 2\,KiB per layer, 20\,KiB total, constant in $L$.
+Each QSA layer pools every $R = 4$ raw indexer keys ($d_{\text{idx}} = 128$) into one block descriptor. Replacing the $O(L)$ raw-key buffer (160.0\,MiB across 10 layers at 32K) with a 4-slot tail ring \texttt{idx\_tail\_} holding positions $[\lfloor n_{\text{past}}/4\rfloor \cdot 4, n_{\text{past}})$ reduces raw indexer memory to 2\,KiB per layer (20\,KiB total, constant in $L$).
 
-For QSA K/V and pooled indexer caches, \texttt{-{}-kv-cache f32|f16|nvfp4} selects storage format with fused Metal pack and 8-SIMD-group FlashDecoding~\cite{dao2023flashdecoding} kernels:
+For QSA K/V and pooled indexer caches, \texttt{-{}-kv-cache f32|f16|nvfp4} selects storage format with paired K/V pack kernels (\texttt{kernel\_kv\_pack\_pair\_\{f16,nvfp4\}}) and 8-SIMD-group FlashDecoding~\cite{dao2023flashdecoding}:
 \begin{itemize}
-  \item \textbf{\texttt{f16}:} IEEE binary16 K/V rows and FP16 pooled indexer keys (2.0$\times$ smaller than FP32+ring; 2.24$\times$ smaller than baseline FP32+raw indexer).
-  \item \textbf{\texttt{nvfp4} (NVFP4-style E2M1 / FP16-scaled FP4):} Following microscaling FP4 designs~\cite{rouhani2023mx}, each 16-element group along $d_h = 256$ quantizes to 4-bit FP4 E2M1 codes ($\pm\{0, 0.5, 1, 1.5, 2, 3, 4, 6\}$, 8 bytes) paired with one FP16 group scale $s = \max_i |x_i| / 6.0$ (16 scales = 32 bytes per head; unlike NVIDIA hardware NVFP4 with FP8 E4M3 scales and a per-tensor FP32 scale, this format uses FP16 scales decoded in MSL software). Each 256-dim head takes 160 bytes versus 1,024 bytes in FP32 (6.4$\times$ row compression), paired with FP16 pooled indexer keys.
+  \item \textbf{\texttt{f16}:} IEEE binary16 K/V rows and FP16 pooled indexer keys (2.0$\times$ smaller than FP32+ring; 2.24$\times$ smaller than FP32+raw indexer).
+  \item \textbf{\texttt{nvfp4} (NVFP4-style E2M1 / FP16-scaled FP4):} Following microscaling FP4 designs~\cite{rouhani2023mx}, each 16-element group along $d_h = 256$ quantizes to 4-bit FP4 E2M1 codes ($\pm\{0, 0.5, 1, 1.5, 2, 3, 4, 6\}$, 8 bytes) paired with one FP16 group scale $s = \max_i |x_i| / 6.0$ (16 scales = 32 bytes per head; unlike NVIDIA hardware NVFP4 with FP8 E4M3 scales and a per-tensor FP32 scale, this software format uses FP16 scales decoded in MSL). Each 256-dim head takes 160 bytes versus 1,024 bytes in FP32 (6.4$\times$ row compression), paired with FP16 pooled indexer keys.
 \end{itemize}
-Across 10 QSA layers at 32K context, total KV+indexer memory drops from 1,480.0\,MiB (FP32 + $O(L)$ raw indexer) to 1,320.0\,MiB (FP32 + ring), 660.0\,MiB (\texttt{f16}), and 220.0\,MiB (\texttt{nvfp4}: 6.0$\times$ from FP4 KV compression alone, 6.73$\times$ combined with the ring). At 128K context, \texttt{nvfp4} takes 880.0\,MiB.
+Across 10 QSA layers at 32K context, total KV+indexer memory drops from 1,480.0\,MiB (FP32 + raw indexer) to 1,320.0\,MiB (FP32 + ring), 660.0\,MiB (\texttt{f16}), and 220.0\,MiB (\texttt{nvfp4}: 6.0$\times$ from NVFP4-style KV compression alone, 6.73$\times$ combined with the ring). At 128K context, \texttt{nvfp4} takes 880.0\,MiB.
 
-\subsection{Roofline Kernels and Small-Batch Dispatch}
+\paragraph{Sparse Compaction and Bounded Streaming Perplexity.}
+Earlier QSA builds scanned every dense block in the attention kernel and materialized full $[T, V]$ FP32 logit buffers during perplexity evaluation (30--121\,GiB on long windows). Two upgrades bound both compute and RAM:
+\begin{enumerate}
+  \item \textbf{Radix-compacted sparse QSA:} When total blocks exceed the 512-block top-2048 budget, a 4-stage 8-bit radix kernel (\texttt{kernel\_index\_select\_compact}) selects and compacts the exact top-512 block indices once per layer, feeding dedicated sparse FlashDecoding kernels (\texttt{kernel\_qsa\_attn\_\{,f16\_,nvfp4\_\}sparse}) that skip unselected blocks completely. When $n_{\text{blocks}} \le 512$, the engine bypasses indexer query projection, scoring, and selection entirely; across prefill, one batch-scoped QSA score/mask buffer pair is reused across layers (saving 144--288\,MiB).
+  \item \textbf{Bounded streaming \texttt{forward\_scored()}:} Perplexity evaluation (\texttt{-{}-ppl}) streams micro-batches ($u \le 256$) and accumulates FP64 cross-entropy directly from a single reusable $[u, V]$ logit slice ($\approx$242.5\,MiB at $u=256$), enabling 4K and 8K long-window PPL under the 19.5\,GiB M1 Max cap.
+\end{enumerate}
+
+\subsection{Roofline Kernels, Fusions, and Fail-Closed Admission}
 \label{sec:roofline}
 
-Single-token profiling identified two Hyper-Connection bottlenecks: narrow-$K$ \texttt{hc\_*\_up} ($256\rightarrow 8192$, 80 calls/tok) and wide-$K$ narrow-output \texttt{hc\_*\_down\_inject} ($8192\rightarrow 260$, 80 calls/tok), alongside compute-bound prefill GEMM ($T \ge 16$). All four kernel families below dequantize 16-weight units in registers and are benchmarked in the archived \texttt{test\_slice9} log on M3 Ultra (\path{benchmarks/results/test_logs/}):
+Single-token and long-context profiling guided two waves of Metal optimization (base roofline kernels plus Slice 12A/12B fusions):
 \begin{enumerate}
-  \item \textbf{Full-SIMD narrow-$K$ GEMV/GEMM (\texttt{k256}):} Removes Split-$K$ threadgroup barriers when $K=256$ (32 lanes $\times$ 8 elements), moving BF16 $256\rightarrow 8192$ ($T=1$) from 9.17\,$\mu$s to 6.01\,$\mu$s (1.53$\times$, 698.3\,GB/s weight bandwidth, max FP64 error $7.61\times 10^{-8}$).
-  \item \textbf{Split-8 wide-$K$ GEMV (\texttt{s8}):} Assigns 8 SIMD-groups (256 threads) per 2 output rows for $K \ge 8192$ at $T=1$, speeding up $8192\rightarrow 260$ on BF16 from 7.38 to 6.20\,$\mu$s (1.19$\times$, 687.5\,GB/s) and on \texttt{Q4\_K} from 13.53 to 7.00\,$\mu$s (1.93$\times$; max FP64 error $1.04\times 10^{-6}$ across 11 formats).
-  \item \textbf{Hierarchical \texttt{simdgroup\_float8x8} MMA (\texttt{mm\_sg}):} Tiles $32\times 32\times 32$ prefill GEMM across 8 formats using Apple Silicon SIMD-group matrix instructions. Scalar tile names (\texttt{c00..c11}, \texttt{m00..m11}) prevent Metal compiler register spilling from C-style tile arrays; pairwise mid-level flushes every 8 $K$-steps via \texttt{thread\_elements()} keep max FP64 error at $8.12\times 10^{-7}$ while speeding up \texttt{Q4\_K} $2048\rightarrow 8192$ by 2.82$\times$ at $T=64$ ($650.4\rightarrow 230.4\,\mu$s) and 3.36$\times$ at $T=256$ ($2{,}576.2\rightarrow 767.8\,\mu$s).
-  \item \textbf{Small-batch MMA guard (\texttt{SmallMmGuard}):} Speculative verification runs batched passes of $T = K + 1 \in [2, 17]$ tokens. Dispatching 32$\times$32 \texttt{mm\_sg} on $8192\rightarrow 260$ launches only $\lceil 260/32\rceil = 9$ threadgroups on 60 GPU cores while zero-padding 15--30 of 32 columns; an RAII \texttt{SmallMmGuard} routes $2 \le T \le 17$ inside \texttt{Qwen4Engine} to Split-4 8-token \texttt{mul\_mm}, restoring occupancy for the speculative rates in Table~\ref{tab:spec}.
+  \item \textbf{Narrow-$K$ (\texttt{k256}) and Split-8 wide-$K$ (\texttt{s8}) GEMV:} Full-SIMD \texttt{k256} removes Split-$K$ barriers for $K=256$ (BF16 $256\rightarrow 8192$ at 698.3\,GB/s weight bandwidth), while Split-8 assigns 256 threads per 2 output rows for $K \ge 8192$ (687.5\,GB/s on BF16; 1.93$\times$ on \texttt{Q4\_K}).
+  \item \textbf{Hierarchical \texttt{simdgroup\_float8x8} MMA (\texttt{mm\_sg}) and \texttt{SmallMmGuard}:} Scalar-named $32\times 32\times 32$ tiles prevent Metal compiler register spilling (3.36$\times$ on \texttt{Q4\_K} $2048\rightarrow 8192$ at $T=256$), while an RAII \texttt{SmallMmGuard} routes $2 \le T \le 17$ verification batches to Split-4 8-token \texttt{mul\_mm} to avoid 9-threadgroup under-occupancy on 60 GPU cores.
+  \item \textbf{Dispatch fusions and \texttt{AdvanceState} prefill:} Fused \texttt{kernel\_hc\_post\_proj} eliminates up to 320 dispatches/token across 4-stream Hyper-Connection updates; \texttt{kernel\_rms\_norm\_sigmoid\_mul} removes 30 dispatches/pass; specialized \texttt{kernel\_gdn\_recurrence\_\{,snap\_\}dk128} optimizes the $d_k=128$ recurrence path; and \texttt{ForwardMode::AdvanceState} (\texttt{forward\_state()}) skips intermediate output-head projections during multi-chunk prompt prefill.
+  \item \textbf{Non-overlapping XNU RAM probe and working-set admission:} \texttt{host\_ram\_info()} queries XNU \texttt{vm\_statistics64} using non-overlapping \texttt{free\_count + inactive\_count} (avoiding double-counting \texttt{speculative\_count}, which XNU already includes in \texttt{free\_count}, and dropping overlapping \texttt{purgeable\_count}). Before uploading weights, \texttt{estimate\_working\_set()} computes a VM-page-rounded resident upper bound and rejects loads exceeding \texttt{max\_gpu\_bytes} up front. \texttt{resolve\_guardrails()} locks \texttt{-{}-profile studio} to $\ge$16\,GiB free RAM so concurrent Ollama workloads cannot be starved, and enforces \texttt{min\_free\_ram\_bytes} on every GPU buffer, scratch arena, and host snapshot allocation.
 \end{enumerate}
 
-A persistent bump-allocated scratch arena holds per-layer temporaries for $T \le 16$ and rewinds after each layer. Larger prefill chunks ($T > 16$) use a single batch-scoped arena (\texttt{use\_batch\_arena()}), avoiding $\approx$1,000 per-step Metal buffer allocations.
-
-\subsection{Hybrid Speculative Decoding and Zero-Replay Rollback}
+\subsection{Adaptive Speculative Decoding and Zero-Replay Rollback}
 \label{sec:spec}
 
-Speculative decoding~\cite{leviathan2023speculative,chen2023speculative} verifies $[x_0, d_1, \dots, d_K]$ in one forward pass, returning logits for all $K+1$ positions. On hybrid recurrent-attention graphs, rejecting at $a < K$ leaves 30 GDN state matrices $\mathbf{M}_l$, 30 GDN conv buffers, the \texttt{blk.1} PLE conv buffer, and 10 QSA caches updated by rejected steps $a+1 \dots K$.
+Speculative decoding~\cite{leviathan2023speculative,chen2023speculative} verifies $[x_0, d_1, \dots, d_K]$ in one forward pass, returning logits for all $K+1$ positions. On hybrid recurrent-attention graphs, rejecting at $a < K$ leaves 30 GDN state matrices $\mathbf{M}_l$, 30 GDN conv buffers, the \texttt{blk.1} PLE conv buffer, and 10 QSA caches advanced past the accepted prefix.
 
-\paragraph{Zero-Replay \texttt{VerifyStepCache}.}
-When \texttt{spec\_max\_draft} $= K > 0$ (0 bytes when disabled), the engine allocates $K$ snapshot slots per recurrent layer (63.09\,MiB $\times K$: 60.00\,MiB GDN $\mathbf{M}$, 2.81\,MiB GDN conv, 0.28\,MiB PLE conv) plus a $(3 + K + 1)\times 128$ FP32 \texttt{snap\_idx\_chunk} per QSA layer. During \texttt{forward\_verify(tokens[0..K])}:
-\begin{itemize}
-  \item \texttt{kernel\_gdn\_recurrence\_snap} stores post-step register state $\mathbf{M}^{(t)}$ into \texttt{snap\_ssm[t]} for $t < K$, keeping arithmetic bit-identical to \texttt{kernel\_gdn\_recurrence} (FP64 max error $3.74\times 10^{-8}$).
-  \item \texttt{kernel\_ssm\_conv\_state\_snap} and \texttt{kernel\_ple\_conv\_state\_snap} copy all $K$ rolling conv windows before in-place state updates run.
-  \item \texttt{qsa\_forward} writes $[\text{live tail} \,\|\, T \text{ new raw keys}]$ into \texttt{snap\_idx\_chunk}.
-\end{itemize}
-On acceptance count $a \in [0, K]$, \texttt{commit\_verify(a)} leaves live state intact if $a = K$ or rolls back in $O(1)$ with zero replay passes if $a < K$: \texttt{memcpy} \texttt{snap\_ssm[a]}, \texttt{snap\_conv[a]}, and \texttt{snap\_ple[a]} back to live buffers; zero QSA K/V rows $[n_{\text{new}}, n_{\text{end}})$ and pooled blocks $[\lfloor n_{\text{new}}/4\rfloor, \lfloor n_{\text{end}}/4\rfloor)$; and copy \texttt{idx\_tail\_[0 .. n\_new mod 4)} from \texttt{snap\_idx\_chunk} at offset $(\lfloor n_{\text{new}}/4\rfloor - \lfloor n_{\text{old}}/4\rfloor)\cdot 4$. The rollback sequence is identical across \texttt{f32}, \texttt{f16}, and \texttt{nvfp4}.
+\paragraph{Zero-Replay \texttt{VerifyStepCache} and RAM Disclosure.}
+Speculative decoding adds zero extra draft-model weights in N-gram mode, but verification storage is not zero-RAM. When \texttt{spec\_max\_draft} $= K > 0$ (0 bytes when disabled), the engine allocates $K$ snapshot slots per recurrent layer (63.09\,MiB$\times K$: 60.00\,MiB GDN $\mathbf{M}$, 2.81\,MiB GDN conv, 0.28\,MiB PLE conv; approximately 257--1,026\,MiB across $K \in \{4..16\}$ including QSA staging) plus a $(3 + K + 1)\times 128$ FP32 \texttt{snap\_idx\_chunk} per QSA layer. During \texttt{forward\_verify(tokens[0..K])}, \texttt{kernel\_gdn\_recurrence\_snap\_dk128}, \texttt{kernel\_ssm\_conv\_state\_snap}, and \texttt{kernel\_ple\_conv\_state\_snap} capture all $K$ post-step recurrent states while \texttt{qsa\_forward} records $[\text{live tail} \,\|\, T \text{ new raw keys}]$.
 
-\paragraph{Drafters and Verification.}
+On acceptance count $a \in [0, K]$, \texttt{commit\_verify(a)} leaves live state intact if $a = K$ or rolls back in \textbf{$O(1)$ time with respect to existing context length $L$} (for bounded $K$) without any replay forward pass: copying \texttt{snap\_ssm[a]}, \texttt{snap\_conv[a]}, and \texttt{snap\_ple[a]} back to live buffers, clearing rejected QSA K/V rows $[n_{\text{new}}, n_{\text{end}})$ and pooled blocks $[\lfloor n_{\text{new}}/4\rfloor, \lfloor n_{\text{end}}/4\rfloor)$, and restoring \texttt{idx\_tail\_[0 .. n\_new mod 4)}. The rollback path is identical across \texttt{f32}, \texttt{f16}, and \texttt{nvfp4}.
+
+\paragraph{Drafters, Adaptive Guard, and Verification.}
 One loop (\texttt{spec\_decode}) drives two drafters:
 \begin{enumerate}
-  \item \textbf{N-Gram Suffix Drafter (\texttt{-{}-spec-ngram K}):} Keeps a fixed 65,536-token ring and a $2^{15}$-bucket $\times$ 8-slot 3-gram table (2.3\,MiB host RAM, zero per-token allocation; 0.030--0.143\,$\mu$s measured push+draft latency at 16K in archived logs, gate $< 10\,\mu$s). It proposes up to $K$ tokens from the most recent longest suffix match ($m \in [3, 8]$) across prompt and output history on any GGUF, extending Prompt Lookup Decoding~\cite{saxena2023pld}.
-  \item \textbf{Optional MTP \texttt{blk.40} Drafter (\texttt{-{}-spec-mtp K}):} On MTP GGUFs, syncs committed $(h_j, t_{j+1})$ pairs into \texttt{blk.40}'s QSA cache and drafts up to $K$ tokens (with filtered distributions $q_i$) whenever N-gram matching finds no continuation.
+  \item \textbf{N-Gram Suffix Drafter (\texttt{-{}-spec-ngram K}):} Maintains a fixed 65,536-token ring and a $2^{15}$-bucket $\times$ 8-slot 3-gram table in 2.3\,MiB host RAM (with a small transient output vector reserved when a match drafts tokens; extending Prompt Lookup Decoding~\cite{saxena2023pld}). An adaptive AIMD and rolling per-phase cost controller shrinks active draft depth or inserts short cooldowns when low-overlap prose fails to amortize verify cost; \texttt{-{}-no-adaptive-ngram} disables adaptation for controlled ablations.
+  \item \textbf{Optional MTP \texttt{blk.40} Drafter (\texttt{-{}-spec-mtp K}):} On MTP GGUFs, syncs committed $(h_j, t_{j+1})$ pairs into \texttt{blk.40}'s QSA cache (skipping unused FFN work during sync) and drafts up to $K$ tokens with filtered distributions $q_i$ whenever N-gram matching finds no continuation.
 \end{enumerate}
 
-In exact arithmetic, verification preserves the target distribution. For greedy decoding ($T_{\text{temp}} \le 0$), verification compares lowest-id argmax; because $T=1$ decode uses 8-way Split-$K$ \texttt{mul\_mv\_s8} while $T \ge 2$ verify uses 4-way Split-$K$ \texttt{mul\_mm}, FP32 reduction order differs at $\le 10^{-5}$ and a logit near-tie could flip argmax, though all 28 speculative runs (36 archived rows including 8 baselines) matched greedy baselines byte-for-byte via SHA-256. For $T_{\text{temp}} > 0$, \texttt{spec\_verify\_step} shares \texttt{sampler\_filtered\_probs} with \texttt{Sampler::sample} and runs Leviathan acceptance ($\alpha = p_i(d_i)$ for N-gram delta drafts; $\alpha = \min(1, p_i(d_i)/q_i(d_i))$ for MTP, rejecting when $q_i(d_i) = 0$) with residual resampling from $\max(0, p_i - q_i)$; across 50,000 Monte Carlo trials per regime on a $V=48$ sampler, all regimes pass the \texttt{TV} $< 0.015$ gate with max observed \texttt{TV} = 0.00710 (vs.\ 0.00615 for plain \texttt{Sampler::sample}).
+In exact arithmetic, verification preserves the target distribution. Under FP32 GPU execution, $T=1$ decode uses 8-way Split-$K$ \texttt{mul\_mv\_s8} while $T \ge 2$ verify uses 4-way Split-$K$ \texttt{mul\_mm}, so floating-point reduction order differs at $\le 10^{-5}$ and a logit near-tie can theoretically flip greedy argmax. Empirically, all \qval{spec_nonbase_trials} non-baseline greedy speculative runs (\qval{spec_total_trials} total runs across \qval{spec_total_modes} modes on all three Macs) matched their greedy baselines byte-for-byte via SHA-256. For stochastic sampling ($T_{\text{temp}} > 0$), per-request RNG streams run Leviathan acceptance over shared \texttt{sampler\_filtered\_probs} (with bounded top-$k$ fast-path extraction), passing the 50,000-trial Monte Carlo gate ($\text{TV} < 0.015$, observed max 0.00710).
 
-\subsection{\texttt{q4m-agent} and Pre-Assistant \texttt{turn\_snap}}
+\subsection{\texttt{turn\_snap}, Hardened Broker, and Native SwiftUI Workbench}
 \label{sec:agent}
 
-Early live coding tests on M4 Pro exposed two failure modes in stateless OpenAI agent loops. First, re-templating \texttt{messages[]} across tool calls drops empty \texttt{<think>\textbackslash n\textbackslash n</think>\textbackslash n\textbackslash n} blocks or alters JSON argument spacing, causing longest-common-prefix matching against live Gated DeltaNet state to diverge at the first assistant turn (86.5\% of aggregate prompt tokens freshly prefilled in the M4 Pro baseline run). Second, leaving \texttt{think: true} enabled on routine file edits consumes 1,000--3,000 tokens per call and hits output caps mid-edit.
+Stateless OpenAI tool loops rebuild \texttt{messages[]} each turn, so re-serializing assistant \texttt{tool\_calls} or stripping \texttt{<think>} blocks diverges from live GPU token history at the first assistant turn. Meanwhile, early agent harnesses faced three operational risks: arbitrary shell execution, destructive edits from truncated tool calls, and reactive compaction after context overflow. Slices 12A, 12C, and 12D resolve these across three layers:
 
-Two coordinated changes address both behaviors:
 \begin{enumerate}
-  \item \textbf{Pre-assistant \texttt{turn\_snap} (\texttt{src/server.cpp}):} After prompt prefill and before assistant decode, the server captures a host-RAM \texttt{EngineSnapshot} (\texttt{turn\_snap}, disabled above \texttt{kTurnSnapMaxTokens = 16,384}), gated up front by zero-allocation \texttt{snapshot\_bytes()} checks against a 512\,MiB cap and the profile's \texttt{min\_free\_ram\_bytes} floor. On the next call, the server restores the longest match among live state, \texttt{turn\_snap}, and the system+tools \texttt{prefix\_snap}, prefilling only the latest assistant+tool delta.
-  \item \textbf{Two-phase \texttt{q4m-agent} (\texttt{tools/q4m\_agent.py}):} An 878-LOC stdlib Python 3.9+ CLI restricted to loopback URLs (refusing proxies and redirects) with a \texttt{WorkspaceSandbox} blocking path traversal, symlink escapes, and case-insensitive \texttt{.git/} access while setting \texttt{PYTHONDONTWRITEBYTECODE=1}. Phase~1 runs once with \texttt{think: true} to write \texttt{PLAN.md}; Phase~2..$N$ executes one deliverable per task with \texttt{think: false}, recovers unclosed \texttt{<tool\_call>} tags at EOF, runs each task's verify command independently, auto-continues on \texttt{length} cutoffs, and compacts into a Handoff Spec before 75\% of \texttt{max\_ctx}.
+  \item \textbf{Pre-assistant \texttt{turn\_snap} and server control hooks (\texttt{src/server.cpp}):} Before assistant decode, the server checks \texttt{estimate\_snapshot\_bytes(turn\_end)} against both \texttt{-{}-turn-snap-mb} (default 512\,MiB, up to 16,384 tokens) and \texttt{min\_free\_ram\_bytes} before splitting prefill, avoiding wasted work when a snapshot cannot fit. Under FP32 KV (63.09\,MiB fixed + 41.25\,KiB/tok), the 512\,MiB cap admits $\approx$11.1K tokens; under FP16 or NVFP4-style KV, snapshots fit through the full 16,384-token policy cap. Server hooks add constant-time Bearer auth via \texttt{-{}-auth-token-fd}, structured port-0 startup via \texttt{-{}-ready-fd}, generation-scoped \texttt{/api/stop}, strict terminal-status gating (suppressing executable \texttt{tool\_calls} on \texttt{length}/\texttt{cancelled}), and stateless \texttt{POST /api/tokenize} for exact token counting without mutating chat state.
+  \item \textbf{Descriptor-relative broker and verified task controller (\texttt{tools/q4m\_broker.py}, \texttt{tools/q4m\_agent.py}):} All file operations traverse directory components relative to a held workspace \texttt{dir\_fd} with \texttt{O\_NOFOLLOW}, rejecting symlinks, hardlinks, FIFOs, binaries, and \texttt{.git/} access while tracking per-file revisions and rejecting overlapping edits. Arbitrary shell execution (\texttt{run\_cmd}) is disabled by default; the model invokes only locally registered \texttt{verify\_id} commands executed with \texttt{shell=False}, minimal sanitized environments, bounded streaming output, and PID-reuse-safe process-group cancellation. Because verification commands still execute workspace code, untrusted repositories require OS-level containment or disabled autonomous test execution. The controller validates entire tool batches before any mutation (zero-mutation regression matrix), gates \texttt{finish\_task} on current-revision verification, runs predictive compaction via \texttt{/api/tokenize} while preserving bounded unconsumed tool excerpts and duplicate-call memory, and emits versioned \texttt{-{}-events-jsonl} telemetry with \texttt{-{}-control-fd} approval/cancel support and zero disk artifacts (\texttt{-{}-no-disk-artifacts}).
+  \item \textbf{Native SwiftUI workbench and 10-stage Local-to-Frontier Decompiler (\texttt{app/Sources/}):} \texttt{Qwen4 Metal.app} (2,009 lines of Swift 5, zero third-party packages, zero Xcode.app requirement) supervises \texttt{qwen4-metal} over numeric loopback \texttt{127.0.0.1} with inherited \texttt{-{}-auth-token-fd} and \texttt{-{}-ready-fd}. Users structure briefs locally, review live verification events and diffs, and optionally prepare anonymized Frontier packets through a 10-stage fail-closed decompiler (deterministic secret/path/identifier scrubbing, pairwise same-packet split checks, manual copy/paste transfer with zero outbound network sockets, and strict JSON import validation against bound workspace revisions).
 \end{enumerate}
 
 % =============================================================================
 \section{Experimental Setup}
 \label{sec:setup}
 
-Evaluation covers three Apple Silicon hosts (Table~\ref{tab:hosts}). All 3-Mac memory, context-scaling, perplexity, SSD, speculative, and \texttt{make test} artifacts were collected at commit \texttt{c16aab2} via \path{benchmarks/run_suite.py} using neutral host labels and stamped \texttt{git\_sha} metadata (the offline M1 Max wall-clock was unsynced $\approx$6 days behind UTC while its checkout and binary were verified at \texttt{c16aab2}).
+Evaluation covers three physical Apple Silicon hosts (Table~\ref{tab:hosts}). Historical \texttt{c16aab2} and \texttt{377e035} results are preserved separately under \path{benchmarks/results/archive_c16aab2/}. Fresh post-Slice-12 telemetry (\path{benchmarks/results/}) records exact \texttt{git\_sha}, \texttt{git\_dirty: false}, compiled \texttt{binary\_sha256}, \texttt{runner\_sha256}, compiler and macOS versions, and neutral host labels. All three hosts ran identical C++20/Metal engine sources (\texttt{5454ca0}--\texttt{ccc9d74}; commits \texttt{2577f61} and \texttt{ccc9d74} touched only Swift UI and Python harness scripts, leaving the compiled C++ binary SHA-256 bit-identical on each host). Machine-readable provenance and exact reproduction invocations reside in \path{benchmarks/results/manifest.json}.
 
-The $n=1$ M4 Pro \texttt{q4m-agent} dogfood pair (\S\ref{sec:eval-agent}) was collected earlier at commit \texttt{377e035} (FP32 32K KV, 22,454.8\,MiB resident). Runs use profile guardrails (\texttt{-{}-profile studio} holds a 16\,GiB free-RAM floor so Studio's resident Ollama service stays undisturbed; laptops run under \texttt{caffeinate -is}) and greedy decoding (\texttt{-{}-temp 0 -{}-no-think}).
+All runs enforce host profile guardrails (\texttt{-{}-profile studio} locks a 16\,GiB free-RAM floor so Studio's resident Ollama service stays undisturbed; laptops run under \texttt{caffeinate -i}) and greedy decoding (\texttt{-{}-temp 0 -{}-no-think}). Speculative experiments execute 3 independent trials per mode and report the median plus min--max range, checking SHA-256 parity only on valid non-empty zero-exit outputs.
 
 \paragraph{Units.}
-Metal and host memory allocations (\texttt{allocated\_bytes() / $2^{20}$}) use binary \textbf{MiB} and \textbf{GiB} ($1024^2$ and $1024^3$\,B). NVMe \texttt{IOBlockStorageDriver} counters and memory-bandwidth rates use decimal \textbf{MB} and \textbf{GB} ($10^6$ and $10^9$\,B).
+Metal allocations (\texttt{allocated\_bytes() / $2^{20}$}) and process footprints (\texttt{/usr/bin/time -l} peak memory footprint) use binary \textbf{MiB} and \textbf{GiB} ($1024^2$ and $1024^3$\,B). NVMe \texttt{IOBlockStorageDriver} counters and memory-bandwidth rates use decimal \textbf{MB} and \textbf{GB} ($10^6$ and $10^9$\,B).
 
 \begin{table*}[t]
   \centering
-  \caption{\textbf{Apple Silicon testbed and profile guardrails (commit \texttt{c16aab2}).} All three hosts pass every C++ check (12,945 on M3 Ultra; 12,944 on M4 Pro and M1 Max, reflecting 3 vs.\ 2 active non-loopback IPv4 addresses probed in loopback-isolation tests) and 6 agent tests with zero warnings (\texttt{-Werror}); \texttt{make test} logs are archived in \texttt{benchmarks/results/test\_logs/}.}
+  \caption{\textbf{Apple Silicon testbed, guardrails, and full verification matrix.} All three hosts pass every C++ suite (16,600 checks on M3 Ultra; 16,599 on M4 Pro and M1 Max, reflecting 3 vs.\ 2 active non-loopback IPv4 interfaces), all 153 SwiftUI workbench checks (including stock CLT-only macOS 26 on M4 Pro), all 34 Python broker/agent tests, \texttt{check-no-mmap}, and \texttt{check-headers} with zero warnings (\texttt{-Werror}). Logs are archived in \texttt{benchmarks/results/test\_logs/}.}
   \label{tab:hosts}
   \footnotesize
   \setlength{\tabcolsep}{4pt}
@@ -220,59 +223,97 @@ Metal and host memory allocations (\texttt{allocated\_bytes() / $2^{20}$}) use b
     \toprule
     \textbf{Host / Chip} & \textbf{GPU Cores} & \textbf{Unified RAM} & \textbf{macOS} & \textbf{Profile Guardrails} & \textbf{GGUF Checkpoints Evaluated} \\
     \midrule
-    Mac Studio M3 Ultra & 60 & 96\,GiB & 26.6.2 & \texttt{studio}: 38\,GiB GPU / 16\,GiB free floor & \texttt{i1-Q4\_K\_M}, \texttt{MTP-Q4\_K\_M}, \texttt{Q8\_0} PLE \\
+    Mac Studio M3 Ultra & 60 & 96\,GiB & 26.6.2 & \texttt{studio}: 38\,GiB GPU / 16\,GiB locked floor & \texttt{i1-Q4\_K\_M}, \texttt{MTP-Q4\_K\_M}, \texttt{Q8\_0} PLE \\
     MacBook Pro M4 Pro & 20 & 48\,GiB & 26.6.2 & \texttt{macbook}: 38\,GiB GPU / 2\,GiB free floor & \texttt{i1-Q4\_K\_M} \\
     MacBook Pro M1 Max & 32 & 32\,GiB & 26.3 & \texttt{m1-32gb}: 19.5\,GiB GPU / 2\,GiB free floor & \texttt{i1-IQ4\_XS} + external \texttt{Q8\_0} PLE \\
     \bottomrule
   \end{tabularx}
 \end{table*}
 
-\paragraph{Correctness Gate.}
-Before benchmarking, \texttt{make clean \&\& make \&\& make test} runs on every host and GitHub Actions \texttt{macos-15} CI (\texttt{make test} logs archived in \path{benchmarks/results/test_logs/}). The 10 C++ suites (12,945 checks on M3 Ultra; 12,944 on M4 Pro and M1 Max) verify: 11-format dequant/matmul parity ($\le 10^{-3}$ vs.\ FP64; norms/HC $\le 10^{-4}$); active Block-4 sparse QSA parity past 2,048 tokens (observed max \texttt{nvfp4} FP64 error $2.75\times 10^{-8}$ across positions 2,100--4,100 on M3 Ultra/M4 Pro and $2.83\times 10^{-8}$ on M1 Max; $3.73\times 10^{-7}$ kernel-level across head dims 64--512); 60-case rollback across $a \in [0,4] \times (n_{\text{past}}\bmod 4) \times \{\text{f32},\text{f16},\text{nvfp4}\}$ (48 cases $a \ge 1$ asserted bit-identical \texttt{0.000e+00}; 12 cases $a=0$ asserted $\le 10^{-5}$ vs.\ single-token decode, observed \texttt{0.000e+00} on all three hosts); a 5-block synthetic MTP fixture (\texttt{blk.4} in tests, matching \texttt{blk.40} in production; asserted $\le 10^{-3}$ vs.\ FP64, observed max $4.03\times 10^{-7}$ on M3 Ultra/M4 Pro and $4.08\times 10^{-7}$ on M1 Max); and 50K-trial Monte Carlo Leviathan checks on a $V=48$ sampler (asserted \texttt{TV} $< 0.015$, observed max 0.00710). \texttt{test-agent} (6/6), \texttt{check-no-mmap}, and \texttt{check-headers} also pass on every host.
+\paragraph{Correctness Gate and Fail-Closed Paper Pipeline.}
+Before and after benchmarking, \texttt{make clean \&\& make \&\& make app \&\& make test} runs on all three Macs and GitHub Actions \texttt{macos-15} CI. The 13 C++ suites cover 11-format dequant/matmul parity ($\le 10^{-3}$ vs.\ FP64), active Block-4 sparse QSA parity past 2,048 tokens, 60-case rollback parity across $\{a \in [0,4]\} \times (n_{\text{past}}\bmod 4) \times \{\text{f32},\text{f16},\text{nvfp4}\}$, synthetic MTP parity, non-overlapping XNU RAM floor enforcement, pre-load working-set admission, streaming FP64 PPL parity, 10 Slice 12B fused Metal kernels, and inherited auth/readiness/tokenize server hooks. All numbers in this manuscript are injected at compile time via \path{paper/generated_metrics.tex} produced by the fail-closed validator \path{paper/fill_tables.py}, which aborts on missing rows, dirty trees, zero \texttt{gpu\_resident\_bytes}, or any parity mismatch.
 
 % =============================================================================
 \section{Evaluation}
 \label{sec:eval}
 
-\subsection{GPU Memory Scaling and 128K Context on M1 Max}
+\subsection{GPU Memory Scaling and Populated 32K--128K Capacity}
 \label{sec:eval-kvram}
 
-Figure~\ref{fig:kvram} shows Metal \texttt{allocated\_bytes()} from 4K to 128K configured context. On M3 Ultra and M4 Pro (\texttt{i1-Q4\_K\_M}), \texttt{nvfp4} saves 1,100.0\,MiB (1.07\,GiB) at 32K (22,294.8 $\rightarrow$ 21,194.8\,MiB) and 4,400.0\,MiB (4.30\,GiB) at 128K (26,254.8 $\rightarrow$ 21,854.8\,MiB) relative to \texttt{f32}.
+Figure~\ref{fig:kvram} separates configured allocation scaling (\texttt{kvram}, 13-token prompt from 4K to 128K) from genuinely populated 128K peak process footprints. On both M3 Ultra and M4 Pro (\texttt{i1-Q4\_K\_M}, verified identical Metal allocations across all 15 points), NVFP4-style KV saves 1,100.0\,MiB (1.07\,GiB) at 32K (\qval{kvr_st_f32_32768_mb} $\rightarrow$ \qval{kvr_st_nvfp4_32768_mb}\,MiB) and 4,400.0\,MiB (4.30\,GiB) at 128K (\qval{kvr_st_f32_131072_mb} $\rightarrow$ \qval{kvr_st_nvfp4_131072_mb}\,MiB) relative to FP32. On M1 Max 32\,GiB (\texttt{i1-IQ4\_XS}, 19.5\,GiB = 20,937,965,568-byte cap), pre-load admission fails closed (\texttt{guardrail\_refused}) for \texttt{f32} at $\ge$32K and \texttt{f16} at $\ge$64K, while \texttt{nvfp4} loads through 128K at \qval{kvr_m1_nvfp4_131072_mb}\,MiB (\qval{kvr_m1_nvfp4_131072_gib}\,GiB).
 
-On the 32\,GiB M1 Max (\texttt{i1-IQ4\_XS}, 19.5\,GiB = 20,937,965,568-byte cap), \texttt{f32} fails closed at $\ge$32K and \texttt{f16} fails closed at $\ge$64K. Under \texttt{nvfp4}, the model loads at 32K (18,877.7\,MiB = 18.44\,GiB), 64K (19,097.7\,MiB = 18.65\,GiB), and 128K (19,537.7\,MiB = 19.08\,GiB), leaving 12.92\,GiB for macOS and local applications.
+Because configured allocation alone does not prove usable long-context capacity, Table~\ref{tab:longctx} evaluates genuinely populated contexts from 32K (\qval{lc_st_32k_tok} tokens) through 128K (\qval{lc_st_128k_tok} prompt tokens plus 31 decoded tokens) across all three hosts, reporting Metal allocation, \texttt{/usr/bin/time -l} peak process footprint, observed \texttt{vm\_stat} host availability before/after, and system page swapouts. Every host completes populated 128K cleanly:
+\begin{itemize}
+  \item \textbf{M3 Ultra (96\,GiB, locked 16\,GiB floor):} Sustains \qval{lc_st_128k_pre}\,tok/s prefill and \qval{lc_st_128k_dec}\,tok/s decode at \qval{lc_st_128k_tok} tokens with \qval{lc_st_128k_peak_gib}\,GiB peak footprint and \qval{lc_st_128k_swap} swapouts.
+  \item \textbf{M4 Pro (48\,GiB, sharing RAM with active desktop apps):} Sustains \qval{lc_m4_128k_pre}\,tok/s prefill and \qval{lc_m4_128k_dec}\,tok/s decode at \qval{lc_m4_128k_peak_gib}\,GiB peak while macOS swaps \qval{lc_m4_128k_swap} background pages from inactive desktop apps (\qval{lc_m4_128k_avail_pre} $\rightarrow$ \qval{lc_m4_128k_avail_post}\,GiB available RAM).
+  \item \textbf{M1 Max (32\,GiB, 19.5\,GiB GPU cap):} Completes \qval{lc_m1_128k_tok} tokens at \qval{lc_m1_128k_pre}\,tok/s prefill and \qval{lc_m1_128k_dec}\,tok/s decode at \qval{lc_m1_128k_gpu_gib}\,GiB GPU resident and \qval{lc_m1_128k_peak_gib}\,GiB peak process footprint (\qval{lc_m1_128k_swap} page swapouts).
+\end{itemize}
 
 \begin{figure*}[t]
   \centering
   \includegraphics[width=\textwidth]{figures/fig2_kv_memory_scaling.pdf}
-  \caption{\textbf{Measured GPU resident memory vs.\ configured context length (4K--128K).} (a) On M3 Ultra and M4 Pro (\texttt{i1-Q4\_K\_M}), \texttt{nvfp4} saves 4.30\,GiB (4,400\,MiB) at 128K vs.\ FP32. (b) On M1 Max 32\,GiB (\texttt{i1-IQ4\_XS}, 19.5\,GiB cap), FP32 fails closed at $\ge$32K and FP16 at $\ge$64K; \texttt{nvfp4} fits through 128K at 19.08\,GiB.}
+  \caption{\textbf{Measured GPU resident memory (4K--128K configured) and genuinely populated 128K peak process footprints.} (a) M3 Ultra and M4 Pro (\texttt{i1-Q4\_K\_M}, identical Metal allocations verified on both hosts): NVFP4-style KV saves 4.30\,GiB at 128K vs.\ FP32, with 128K populated peak footprint at \qval{lc_st_128k_peak_gib}\,GiB (Studio) and \qval{lc_m4_128k_peak_gib}\,GiB (M4 Pro). (b) M1 Max 32\,GiB (\texttt{i1-IQ4\_XS}, 19.5\,GiB cap): pre-load admission refuses FP32 at $\ge$32K and FP16 at $\ge$64K, while NVFP4-style KV completes populated 128K at \qval{lc_m1_128k_gpu_gib}\,GiB GPU and \qval{lc_m1_128k_peak_gib}\,GiB peak.}
   \label{fig:kvram}
 \end{figure*}
 
-\subsection{3-Mac Prefill and Decode Scaling}
+\begin{table*}[t]
+  \centering
+  \caption{\textbf{Genuinely populated long-context capacity across 3 Macs (\texttt{-{}-kv-cache nvfp4}, 0\,MiB Engram RAM).} Each row prefills \qval{lc_st_32k_tok} to \qval{lc_st_128k_tok} real prompt tokens and generates 31 decoded tokens (\texttt{-{}-max-tokens 32}). Peak footprint comes from \texttt{/usr/bin/time -l}; available RAM and swapouts come from \texttt{vm\_stat} deltas (not arithmetic total minus GPU).}
+  \label{tab:longctx}
+  \scriptsize
+  \setlength{\tabcolsep}{4.0pt}
+  \begin{tabular}{@{}lrrrrrrr@{}}
+    \toprule
+    \textbf{Host / Target} & \textbf{Prompt Tok} & \textbf{Prefill} & \textbf{Decode} & \textbf{GPU (GiB)} & \textbf{Peak (GiB)} & \textbf{Avail (GiB)} & \textbf{Swapouts} \\
+    \midrule
+    M3 Ultra (96\,GiB) 32K & \qval{lc_st_32k_tok} & \qval{lc_st_32k_pre} & \qval{lc_st_32k_dec} & \qval{lc_st_32k_gpu_gib} & \qval{lc_st_32k_peak_gib} & \qval{lc_st_32k_avail_pre}$\rightarrow$\qval{lc_st_32k_avail_post} & \qval{lc_st_32k_swap} \\
+    M3 Ultra (96\,GiB) 64K & \qval{lc_st_64k_tok} & \qval{lc_st_64k_pre} & \qval{lc_st_64k_dec} & \qval{lc_st_64k_gpu_gib} & \qval{lc_st_64k_peak_gib} & \qval{lc_st_64k_avail_pre}$\rightarrow$\qval{lc_st_64k_avail_post} & \qval{lc_st_64k_swap} \\
+    M3 Ultra (96\,GiB) 96K & \qval{lc_st_96k_tok} & \qval{lc_st_96k_pre} & \qval{lc_st_96k_dec} & \qval{lc_st_96k_gpu_gib} & \qval{lc_st_96k_peak_gib} & \qval{lc_st_96k_avail_pre}$\rightarrow$\qval{lc_st_96k_avail_post} & \qval{lc_st_96k_swap} \\
+    M3 Ultra (96\,GiB) 128K & \qval{lc_st_128k_tok} & \textbf{\qval{lc_st_128k_pre}} & \textbf{\qval{lc_st_128k_dec}} & \qval{lc_st_128k_gpu_gib} & \qval{lc_st_128k_peak_gib} & \qval{lc_st_128k_avail_pre}$\rightarrow$\qval{lc_st_128k_avail_post} & \textbf{\qval{lc_st_128k_swap}} \\
+    \midrule
+    M4 Pro (48\,GiB) 32K & \qval{lc_m4_32k_tok} & \qval{lc_m4_32k_pre} & \qval{lc_m4_32k_dec} & \qval{lc_m4_32k_gpu_gib} & \qval{lc_m4_32k_peak_gib} & \qval{lc_m4_32k_avail_pre}$\rightarrow$\qval{lc_m4_32k_avail_post} & \qval{lc_m4_32k_swap} \\
+    M4 Pro (48\,GiB) 64K & \qval{lc_m4_64k_tok} & \qval{lc_m4_64k_pre} & \qval{lc_m4_64k_dec} & \qval{lc_m4_64k_gpu_gib} & \qval{lc_m4_64k_peak_gib} & \qval{lc_m4_64k_avail_pre}$\rightarrow$\qval{lc_m4_64k_avail_post} & \qval{lc_m4_64k_swap} \\
+    M4 Pro (48\,GiB) 96K & \qval{lc_m4_96k_tok} & \qval{lc_m4_96k_pre} & \qval{lc_m4_96k_dec} & \qval{lc_m4_96k_gpu_gib} & \qval{lc_m4_96k_peak_gib} & \qval{lc_m4_96k_avail_pre}$\rightarrow$\qval{lc_m4_96k_avail_post} & \qval{lc_m4_96k_swap} \\
+    M4 Pro (48\,GiB) 128K & \qval{lc_m4_128k_tok} & \textbf{\qval{lc_m4_128k_pre}} & \textbf{\qval{lc_m4_128k_dec}} & \qval{lc_m4_128k_gpu_gib} & \qval{lc_m4_128k_peak_gib} & \qval{lc_m4_128k_avail_pre}$\rightarrow$\qval{lc_m4_128k_avail_post} & \qval{lc_m4_128k_swap} \\
+    \midrule
+    M1 Max (32\,GiB) 32K & \qval{lc_m1_32k_tok} & \qval{lc_m1_32k_pre} & \qval{lc_m1_32k_dec} & \qval{lc_m1_32k_gpu_gib} & \qval{lc_m1_32k_peak_gib} & \qval{lc_m1_32k_avail_pre}$\rightarrow$\qval{lc_m1_32k_avail_post} & \qval{lc_m1_32k_swap} \\
+    M1 Max (32\,GiB) 64K & \qval{lc_m1_64k_tok} & \qval{lc_m1_64k_pre} & \qval{lc_m1_64k_dec} & \qval{lc_m1_64k_gpu_gib} & \qval{lc_m1_64k_peak_gib} & \qval{lc_m1_64k_avail_pre}$\rightarrow$\qval{lc_m1_64k_avail_post} & \qval{lc_m1_64k_swap} \\
+    M1 Max (32\,GiB) 96K & \qval{lc_m1_96k_tok} & \qval{lc_m1_96k_pre} & \qval{lc_m1_96k_dec} & \qval{lc_m1_96k_gpu_gib} & \qval{lc_m1_96k_peak_gib} & \qval{lc_m1_96k_avail_pre}$\rightarrow$\qval{lc_m1_96k_avail_post} & \qval{lc_m1_96k_swap} \\
+    M1 Max (32\,GiB) 128K & \qval{lc_m1_128k_tok} & \textbf{\qval{lc_m1_128k_pre}} & \textbf{\qval{lc_m1_128k_dec}} & \qval{lc_m1_128k_gpu_gib} & \textbf{\qval{lc_m1_128k_peak_gib}} & \qval{lc_m1_128k_avail_pre}$\rightarrow$\qval{lc_m1_128k_avail_post} & \qval{lc_m1_128k_swap} \\
+    \bottomrule
+  \end{tabular}
+\end{table*}
+
+\subsection{3-Mac Context Scaling and Slice 12 Speedup Gains}
 \label{sec:eval-ctx}
 
-Table~\ref{tab:ctx} and Figure~\ref{fig:ctx} report single-run prefill and decode throughput from 41 to 28,675 prompt tokens under \texttt{-{}-kv-cache nvfp4}. On M3 Ultra, single-run \texttt{nvfp4} decode dipped at 15.9K (\S\ref{sec:limits}); on M1 Max, \texttt{i1-IQ4\_XS} reaches 34.6\,tok/s decode at 41 tokens and 18.44\,GiB GPU RAM with constant-memory lookup-table dequantization (\texttt{kvalues\_iq4nl}; threadgroup vs.\ constant LUT placement was not ablated).
+Table~\ref{tab:ctx} and Figure~\ref{fig:ctx} report prefill and decode throughput from 41 to 28,675 prompt tokens (continuing through 122,877 tokens in Figure~\ref{fig:ctx}). Relative to the archived \texttt{c16aab2} baseline (hollow markers in Figure~\ref{fig:ctx}), the Slice 12A/12B fusions, radix sparse QSA kernels, persistent Engram pool, and \texttt{AdvanceState} prefill deliver large, consistent gains across every generation of Apple Silicon:
+\begin{itemize}
+  \item \textbf{M3 Ultra (\texttt{Q4\_K\_M}):} 30K decode rises from \qval{old_st_30k_dec} to \qval{ctx_st_30k_dec}\,tok/s (\qval{gain_st_30k_dec}), 30K prefill rises from \qval{old_st_30k_pre} to \qval{ctx_st_30k_pre}\,tok/s (\qval{gain_st_30k_pre}), and the prior 15.9K \texttt{nvfp4} decode dip (\qval{old_st_16k_dec}\,tok/s) is resolved at \qval{ctx_st_16k_dec}\,tok/s (\qval{gain_st_16k_dec}), outperforming FP32 at both 15.9K and 28.7K.
+  \item \textbf{M4 Pro (\texttt{Q4\_K\_M}):} 30K decode rises from \qval{old_m4_30k_dec} to \qval{ctx_m4_30k_dec}\,tok/s (\qval{gain_m4_30k_dec}), and 30K prefill rises from \qval{old_m4_30k_pre} to \qval{ctx_m4_30k_pre}\,tok/s (\qval{gain_m4_30k_pre}).
+  \item \textbf{M1 Max (\texttt{IQ4\_XS}):} 30K decode rises from \qval{old_m1_30k_dec} to \qval{ctx_m1_30k_dec}\,tok/s (\qval{gain_m1_30k_dec}), and 30K prefill rises from \qval{old_m1_30k_pre} to \qval{ctx_m1_30k_pre}\,tok/s (\qval{gain_m1_30k_pre}). Note that 41-token prefill on M4 Pro (\qval{ctx_m4_short_pre}) and M1 Max (\qval{ctx_m1_short_pre}) reflects first-run Metal shader compilation immediately after a clean build; warm 952-token prefill immediately reaches \qval{ctx_m4_1k_pre} and \qval{ctx_m1_1k_pre}\,tok/s.
+\end{itemize}
 
 \begin{table}[t]
   \centering
   \caption{\textbf{3-Mac prefill and decode throughput (\texttt{tok/s}) by prompt length} (\texttt{-{}-kv-cache nvfp4}, 32K max context, 0\,MiB Engram RAM; headers are exact prompt token counts).}
   \label{tab:ctx}
   \scriptsize
-  \setlength{\tabcolsep}{3.0pt}
+  \setlength{\tabcolsep}{2.9pt}
   \begin{tabular}{@{}lrrrrr@{}}
     \toprule
     \textbf{Host / Metric} & \textbf{41} & \textbf{952} & \textbf{3.9K} & \textbf{15.9K} & \textbf{28.7K} \\
     \midrule
     \multicolumn{6}{@{}l}{\textit{Decode throughput (tok/s)}} \\
-    M3 Ultra (\texttt{Q4\_K\_M}) & 51.3 & 48.7 & 47.1 & 33.1 & 36.4 \\
-    M3 Ultra (\texttt{Q4\_K\_M}, F32) & 54.0 & 50.9 & 47.9 & 41.7 & 34.1 \\
-    M4 Pro (\texttt{Q4\_K\_M}) & 39.0 & 37.9 & 35.7 & 33.1 & 30.3 \\
-    M1 Max (\texttt{IQ4\_XS}) & 34.6 & 32.4 & 28.7 & 25.2 & 21.4 \\
+    M3 Ultra (\texttt{Q4\_K\_M}) & \qval{ctx_st_short_dec} & \qval{ctx_st_1k_dec} & \qval{ctx_st_4k_dec} & \qval{ctx_st_16k_dec} & \qval{ctx_st_30k_dec} \\
+    M3 Ultra (\texttt{Q4\_K\_M}, F32) & \qval{ctx_stf_short_dec} & \qval{ctx_stf_1k_dec} & \qval{ctx_stf_4k_dec} & \qval{ctx_stf_16k_dec} & \qval{ctx_stf_30k_dec} \\
+    M4 Pro (\texttt{Q4\_K\_M}) & \qval{ctx_m4_short_dec} & \qval{ctx_m4_1k_dec} & \qval{ctx_m4_4k_dec} & \qval{ctx_m4_16k_dec} & \qval{ctx_m4_30k_dec} \\
+    M1 Max (\texttt{IQ4\_XS}) & \qval{ctx_m1_short_dec} & \qval{ctx_m1_1k_dec} & \qval{ctx_m1_4k_dec} & \qval{ctx_m1_16k_dec} & \qval{ctx_m1_30k_dec} \\
     \midrule
     \multicolumn{6}{@{}l}{\textit{Prefill throughput (tok/s)}} \\
-    M3 Ultra (\texttt{Q4\_K\_M}) & 104.6 & 355.9 & 370.1 & 349.9 & 301.3 \\
-    M4 Pro (\texttt{Q4\_K\_M}) & 14.8 & 117.7 & 144.6 & 147.9 & 139.8 \\
-    M1 Max (\texttt{IQ4\_XS}) & 14.1 & 112.1 & 136.5 & 130.3 & 113.5 \\
+    M3 Ultra (\texttt{Q4\_K\_M}) & \qval{ctx_st_short_pre} & \qval{ctx_st_1k_pre} & \qval{ctx_st_4k_pre} & \qval{ctx_st_16k_pre} & \qval{ctx_st_30k_pre} \\
+    M4 Pro (\texttt{Q4\_K\_M}) & \qval{ctx_m4_short_pre} & \qval{ctx_m4_1k_pre} & \qval{ctx_m4_4k_pre} & \qval{ctx_m4_16k_pre} & \qval{ctx_m4_30k_pre} \\
+    M1 Max (\texttt{IQ4\_XS}) & \qval{ctx_m1_short_pre} & \qval{ctx_m1_1k_pre} & \qval{ctx_m1_4k_pre} & \qval{ctx_m1_16k_pre} & \qval{ctx_m1_30k_pre} \\
     \bottomrule
   \end{tabular}
 \end{table}
@@ -280,20 +321,20 @@ Table~\ref{tab:ctx} and Figure~\ref{fig:ctx} report single-run prefill and decod
 \begin{figure*}[t]
   \centering
   \includegraphics[width=\textwidth]{figures/fig3_ctx_scaling_3macs.pdf}
-  \caption{\textbf{Decode and prefill throughput from 41 to 28,675 prompt tokens on three hosts} (\texttt{nvfp4} KV, 0\,MiB Engram RAM; Table~\ref{tab:ctx}). Prefill at 28.7K is 301.3\,tok/s on M3 Ultra, 139.8 on M4 Pro, and 113.5 on M1 Max.}
+  \caption{\textbf{Decode and prefill throughput from 41 to 122,877 populated prompt tokens across three hosts} (NVFP4-style KV, 0\,MiB Engram RAM; combining Table~\ref{tab:ctx} and Table~\ref{tab:longctx}). Hollow markers at 28.7K plot the archived \texttt{c16aab2} baseline, illustrating Slice 12A/12B speedups of \qval{gain_st_30k_dec} decode / \qval{gain_st_30k_pre} prefill on M3 Ultra, \qval{gain_m4_30k_dec} / \qval{gain_m4_30k_pre} on M4 Pro, and \qval{gain_m1_30k_dec} / \qval{gain_m1_30k_pre} on M1 Max.}
   \label{fig:ctx}
 \end{figure*}
 
-\subsection{WikiText-2 Perplexity Ablations}
+\subsection{Short-Window and Long-Window Sparse Perplexity}
 \label{sec:eval-ppl}
 
-Table~\ref{tab:ppl} reports deterministic FP64 cross-entropy perplexity (\texttt{-{}-ppl}, 4,096 WikiText-2 test tokens, 4,094 scored targets, \texttt{-{}-ppl-ctx 2048}) across KV formats, Hyper-Connection quantization, and external \texttt{Q8\_0} Engram streaming. Relative to FP32, \texttt{nvfp4} shifts perplexity by -0.16\% on \texttt{i1-Q4\_K\_M}, +0.19\% on \texttt{i1-IQ4\_XS}, and +0.24\% on \texttt{MTP-Q4\_K\_M}; quantizing Hyper-Connections to \texttt{Q4\_K}/\texttt{Q6\_K} saves 463.1\,MiB GPU RAM at +0.98\% perplexity.
+Table~\ref{tab:ppl} reports deterministic FP64 WikiText-2 perplexity on 2,048-token windows (4,094 scored targets). Every single configuration matches \texttt{c16aab2} to all six decimal places of NLL after Slices 12A--12D, confirming exact numerical preservation across the 10 new Metal kernels and streaming scorer. On \texttt{i1-IQ4\_XS}, external \texttt{Q8\_0} Engram streaming via \texttt{-{}-ple-gguf} lowers 2K perplexity from \qval{ppl_m1_native_f32_ppl} to \qval{ppl_m1_ext_q8_0_f32_ppl} (\qval{ppl_m1_ext_q8_0_f32_d}; \qval{ppl_m1_ext_q8_0_nvfp4_ppl} / \qval{ppl_m1_ext_q8_0_nvfp4_d} with NVFP4-style KV) at 0\,MiB extra persistent RAM. Because \texttt{MTP-Q4\_K\_M} and \texttt{i1-Q4\_K\_M} are separate community GGUF exports, the \qval{ppl_st_mtp_q4km_f32_d} difference between them compares two distinct exports rather than isolating Hyper-Connection quantization alone.
 
-Streaming external \texttt{Q8\_0} Engram via \texttt{-{}-ple-gguf} leaves \texttt{i1-Q4\_K\_M} near its native \texttt{Q5\_0} score (+0.10\%) and lowers \texttt{i1-IQ4\_XS} perplexity to 6.9825 (-0.84\%, or 7.0024 / -0.56\% with \texttt{nvfp4} KV) at 0\,MiB extra RAM, compared with 7.0149 for \texttt{i1-Q4\_K\_M} (which uses 2.26\,GiB more GPU RAM at matched 32K \texttt{nvfp4}). Because 4,094 tokens in 2K windows is a small sample, sub-1\% deltas remain indicative rather than proof of statistical separation at long context (\S\ref{sec:limits}).
+Because 2,048-token windows retain every causal block without triggering QSA sparse pruning, Table~\ref{tab:longppl} evaluates 4,096-token and 8,192-token windows (8,190--8,191 scored targets) using streaming \texttt{forward\_scored()}, where QSA actively selects the top 512 blocks (2,048 tokens) from longer histories. Across both checkpoints, NVFP4-style KV tracks FP32 closely even under active sparse block selection: at 8,192 tokens, \texttt{nvfp4} shifts perplexity by \qval{lppl_st_8192_nvfp4_d} on \texttt{i1-Q4\_K\_M} (Studio, \qval{lppl_st_8192_nvfp4_peak_gib}\,GiB peak) and \qval{lppl_m1_8192_nvfp4_d} on \texttt{i1-IQ4\_XS} (M1 Max, \qval{lppl_m1_8192_nvfp4_peak_gib}\,GiB peak).
 
 \begin{table*}[t]
   \centering
-  \caption{\textbf{WikiText-2 perplexity ablations} (4,096 tokens, 4,094 scored, \texttt{-{}-ppl-ctx 2048}; Studio uses \texttt{max\_ctx=32768}, M1 Max uses \texttt{max\_ctx=4096} so FP32 fits under 19.5\,GiB). External \texttt{Q8\_0} Engram adds 0\,MiB GPU/host RAM.}
+  \caption{\textbf{Short-window WikiText-2 perplexity ablations} (4,096 tokens, 4,094 scored, \texttt{-{}-ppl-ctx 2048}; Studio uses \texttt{max\_ctx=32768}, M1 Max uses \texttt{max\_ctx=8192}). External \texttt{Q8\_0} Engram adds 0\,MiB persistent RAM. All values match \texttt{c16aab2} to 6 NLL decimal places.}
   \label{tab:ppl}
   \scriptsize
   \setlength{\tabcolsep}{5pt}
@@ -301,87 +342,121 @@ Streaming external \texttt{Q8\_0} Engram via \texttt{-{}-ple-gguf} leaves \textt
     \toprule
     \textbf{Core Quant / Host} & \textbf{Engram Table} & \textbf{KV Cache} & \textbf{GPU Resident (MiB)} & \textbf{NLL} & \textbf{PPL} & \textbf{$\Delta$ PPL vs.\ Base} \\
     \midrule
-    \texttt{i1-Q4\_K\_M} (BF16 HC, Studio) & \texttt{Q5\_0} (native) & \texttt{f32} & 22,294.8 & 1.948034 & 7.0149 & base \\
-    \texttt{i1-Q4\_K\_M} (BF16 HC, Studio) & \texttt{Q5\_0} (native) & \texttt{f16} & 21,634.8 & 1.949611 & 7.0260 & +0.16\% \\
-    \texttt{i1-Q4\_K\_M} (BF16 HC, Studio) & \texttt{Q5\_0} (native) & \texttt{nvfp4} & 21,194.8 & 1.946407 & \textbf{7.0035} & \textbf{-0.16\%} \\
-    \texttt{i1-Q4\_K\_M} + \texttt{-{}-ple-gguf} (Studio) & \texttt{Q8\_0} (external) & \texttt{f32} & 22,294.8 & 1.949027 & 7.0219 & +0.10\% \\
-    \texttt{i1-Q4\_K\_M} + \texttt{-{}-ple-gguf} (Studio) & \texttt{Q8\_0} (external) & \texttt{nvfp4} & 21,194.8 & 1.947756 & 7.0129 & -0.03\% \\
-    \texttt{MTP-Q4\_K\_M} (Q4/Q6 HC, Studio) & \texttt{Q5\_0} (native) & \texttt{f32} & 21,831.7 & 1.957824 & 7.0839 & +0.98\% \\
-    \texttt{MTP-Q4\_K\_M} (Q4/Q6 HC, Studio) & \texttt{Q5\_0} (native) & \texttt{nvfp4} & 20,731.7 & 1.960258 & 7.1012 & +1.23\% \\
+    \texttt{i1-Q4\_K\_M} (Studio) & \texttt{Q5\_0} (native) & \texttt{f32} & \qval{ppl_st_native_f32_mb} & \qval{ppl_st_native_f32_nll} & \qval{ppl_st_native_f32_ppl} & base \\
+    \texttt{i1-Q4\_K\_M} (Studio) & \texttt{Q5\_0} (native) & \texttt{f16} & \qval{ppl_st_native_f16_mb} & \qval{ppl_st_native_f16_nll} & \qval{ppl_st_native_f16_ppl} & \qval{ppl_st_native_f16_d} \\
+    \texttt{i1-Q4\_K\_M} (Studio) & \texttt{Q5\_0} (native) & \texttt{nvfp4} & \qval{ppl_st_native_nvfp4_mb} & \qval{ppl_st_native_nvfp4_nll} & \textbf{\qval{ppl_st_native_nvfp4_ppl}} & \textbf{\qval{ppl_st_native_nvfp4_d}} \\
+    \texttt{i1-Q4\_K\_M} + \texttt{-{}-ple-gguf} (Studio) & \texttt{Q8\_0} (external) & \texttt{f32} & \qval{ppl_st_ext_q8_0_f32_mb} & \qval{ppl_st_ext_q8_0_f32_nll} & \qval{ppl_st_ext_q8_0_f32_ppl} & \qval{ppl_st_ext_q8_0_f32_d} \\
+    \texttt{i1-Q4\_K\_M} + \texttt{-{}-ple-gguf} (Studio) & \texttt{Q8\_0} (external) & \texttt{nvfp4} & \qval{ppl_st_ext_q8_0_nvfp4_mb} & \qval{ppl_st_ext_q8_0_nvfp4_nll} & \qval{ppl_st_ext_q8_0_nvfp4_ppl} & \qval{ppl_st_ext_q8_0_nvfp4_d} \\
+    \texttt{MTP-Q4\_K\_M} (Studio export) & \texttt{Q5\_0} (native) & \texttt{f32} & \qval{ppl_st_mtp_q4km_f32_mb} & \qval{ppl_st_mtp_q4km_f32_nll} & \qval{ppl_st_mtp_q4km_f32_ppl} & \qval{ppl_st_mtp_q4km_f32_d} \\
+    \texttt{MTP-Q4\_K\_M} (Studio export) & \texttt{Q5\_0} (native) & \texttt{nvfp4} & \qval{ppl_st_mtp_q4km_nvfp4_mb} & \qval{ppl_st_mtp_q4km_nvfp4_nll} & \qval{ppl_st_mtp_q4km_nvfp4_ppl} & \qval{ppl_st_mtp_q4km_nvfp4_d} \\
     \midrule
-    \texttt{i1-IQ4\_XS} (M1 Max) & \texttt{IQ4\_NL} (native) & \texttt{f32} & 18,822.7 & 1.951876 & 7.0419 & base \\
-    \texttt{i1-IQ4\_XS} (M1 Max) & \texttt{IQ4\_NL} (native) & \texttt{f16} & 18,740.2 & 1.952009 & 7.0428 & +0.01\% \\
-    \texttt{i1-IQ4\_XS} (M1 Max) & \texttt{IQ4\_NL} (native) & \texttt{nvfp4} & 18,685.2 & 1.953779 & 7.0553 & +0.19\% \\
-    \texttt{i1-IQ4\_XS} + \texttt{-{}-ple-gguf} (M1 Max) & \texttt{Q8\_0} (external) & \texttt{f32} & 18,822.7 & 1.943411 & \textbf{6.9825} & \textbf{-0.84\%} \\
-    \texttt{i1-IQ4\_XS} + \texttt{-{}-ple-gguf} (M1 Max) & \texttt{Q8\_0} (external) & \texttt{nvfp4} & 18,685.2 & 1.946250 & \textbf{7.0024} & \textbf{-0.56\%} \\
+    \texttt{i1-IQ4\_XS} (M1 Max) & \texttt{IQ4\_NL} (native) & \texttt{f32} & \qval{ppl_m1_native_f32_mb} & \qval{ppl_m1_native_f32_nll} & \qval{ppl_m1_native_f32_ppl} & base \\
+    \texttt{i1-IQ4\_XS} (M1 Max) & \texttt{IQ4\_NL} (native) & \texttt{f16} & \qval{ppl_m1_native_f16_mb} & \qval{ppl_m1_native_f16_nll} & \qval{ppl_m1_native_f16_ppl} & \qval{ppl_m1_native_f16_d} \\
+    \texttt{i1-IQ4\_XS} (M1 Max) & \texttt{IQ4\_NL} (native) & \texttt{nvfp4} & \qval{ppl_m1_native_nvfp4_mb} & \qval{ppl_m1_native_nvfp4_nll} & \qval{ppl_m1_native_nvfp4_ppl} & \qval{ppl_m1_native_nvfp4_d} \\
+    \texttt{i1-IQ4\_XS} + \texttt{-{}-ple-gguf} (M1 Max) & \texttt{Q8\_0} (external) & \texttt{f32} & \qval{ppl_m1_ext_q8_0_f32_mb} & \qval{ppl_m1_ext_q8_0_f32_nll} & \textbf{\qval{ppl_m1_ext_q8_0_f32_ppl}} & \textbf{\qval{ppl_m1_ext_q8_0_f32_d}} \\
+    \texttt{i1-IQ4\_XS} + \texttt{-{}-ple-gguf} (M1 Max) & \texttt{Q8\_0} (external) & \texttt{nvfp4} & \qval{ppl_m1_ext_q8_0_nvfp4_mb} & \qval{ppl_m1_ext_q8_0_nvfp4_nll} & \textbf{\qval{ppl_m1_ext_q8_0_nvfp4_ppl}} & \textbf{\qval{ppl_m1_ext_q8_0_nvfp4_d}} \\
     \bottomrule
   \end{tabular}
 \end{table*}
 
-\subsection{NVMe SSD Wear and Page-Cache Telemetry}
+\begin{table*}[t]
+  \centering
+  \caption{\textbf{Long-window streaming WikiText-2 perplexity with active QSA top-2048 sparse block selection} (\texttt{-{}-ppl-ctx} 4,096 and 8,192; 8,190--8,191 scored targets via bounded \texttt{forward\_scored()}). Delta is relative to FP32 at the same window and checkpoint.}
+  \label{tab:longppl}
+  \scriptsize
+  \setlength{\tabcolsep}{5.2pt}
+  \begin{tabular}{@{}lrrrrrr@{}}
+    \toprule
+    \textbf{Checkpoint / Window} & \textbf{FP32 PPL} & \textbf{FP16 PPL ($\Delta$)} & \textbf{NVFP4-style PPL ($\Delta$)} & \textbf{FP32 Peak} & \textbf{NVFP4 Peak} & \textbf{Scored Tok} \\
+    \midrule
+    M3 Ultra \texttt{i1-Q4\_K\_M} (4,096) & \qval{lppl_st_4096_f32_ppl} & \qval{lppl_st_4096_f16_ppl} (\qval{lppl_st_4096_f16_d}) & \qval{lppl_st_4096_nvfp4_ppl} (\qval{lppl_st_4096_nvfp4_d}) & \qval{lppl_st_4096_f32_peak_gib}\,GiB & \qval{lppl_st_4096_nvfp4_peak_gib}\,GiB & \qval{lppl_st_4096_nvfp4_scored} \\
+    M3 Ultra \texttt{i1-Q4\_K\_M} (8,192) & \qval{lppl_st_8192_f32_ppl} & \qval{lppl_st_8192_f16_ppl} (\qval{lppl_st_8192_f16_d}) & \textbf{\qval{lppl_st_8192_nvfp4_ppl} (\qval{lppl_st_8192_nvfp4_d})} & \qval{lppl_st_8192_f32_peak_gib}\,GiB & \qval{lppl_st_8192_nvfp4_peak_gib}\,GiB & \qval{lppl_st_8192_nvfp4_scored} \\
+    \midrule
+    M1 Max \texttt{i1-IQ4\_XS} (4,096) & \qval{lppl_m1_4096_f32_ppl} & \qval{lppl_m1_4096_f16_ppl} (\qval{lppl_m1_4096_f16_d}) & \qval{lppl_m1_4096_nvfp4_ppl} (\qval{lppl_m1_4096_nvfp4_d}) & \qval{lppl_m1_4096_f32_peak_gib}\,GiB & \qval{lppl_m1_4096_nvfp4_peak_gib}\,GiB & \qval{lppl_m1_4096_nvfp4_scored} \\
+    M1 Max \texttt{i1-IQ4\_XS} (8,192) & \qval{lppl_m1_8192_f32_ppl} & \qval{lppl_m1_8192_f16_ppl} (\qval{lppl_m1_8192_f16_d}) & \textbf{\qval{lppl_m1_8192_nvfp4_ppl} (\qval{lppl_m1_8192_nvfp4_d})} & \qval{lppl_m1_8192_f32_peak_gib}\,GiB & \qval{lppl_m1_8192_nvfp4_peak_gib}\,GiB & \qval{lppl_m1_8192_nvfp4_scored} \\
+    \bottomrule
+  \end{tabular}
+\end{table*}
+
+\subsection{Direct Engram I/O and Device-Wide SSD Telemetry}
 \label{sec:eval-ssd}
 
-Flash endurance (TBW) depends on program/erase write cycles rather than reads. Table~\ref{tab:ssd} lists device-wide \texttt{ioreg IOBlockStorageDriver} deltas measured against an already-loaded loopback \texttt{-{}-serve} process to exclude model-load traffic. Because these counters aggregate whole-device I/O and \texttt{qwen4-metal} opens shards \texttt{O\_RDONLY} with \texttt{F\_NOCACHE} and zero logging, observed write deltas are inferred to come from concurrent macOS background activity.
+To separate engine behavior from host-wide background storage traffic, Table~\ref{tab:ssd} reports four distinct layers against an already-loaded loopback \texttt{-{}-serve} instance (verified non-zero \texttt{gpu\_resident\_bytes} on all \qval{ssd_total_rows} rows): (1) zero persistent Engram RAM allocated in default mode; (2) zero Engram file writes by construction (\texttt{O\_RDONLY} + \texttt{F\_NOCACHE}); (3) exact engine-level \texttt{engram\_rows\_delta} and logical bytes read; and (4) device-wide \texttt{IOBlockStorageDriver} counters.
 
-On M3 Ultra native \texttt{Q5\_0} (3,935 tokens; 62,960 Engram rows), device-wide reads total 1,077.6\,MB across 65,084 read ops: 273.8\,KB/token ($\approx$17.1\,KB/row at 1.034 ops/row, consistent with 16\,KiB Apple NVMe read granularity rather than the 1.41\,KB/tok logical row width). At 100,000 tokens/day, that rate projects to $\approx$27.4\,GB/day of non-destructive reads and 0\,bytes of Engram writes, avoiding the swap writes that an \texttt{mmap}-ed 13.11\,GiB Engram table can trigger on a 32\,GiB laptop. With the 64\,MiB LRU enabled on this repetitive prompt, device-wide reads fell 7.75$\times$ (87.1\%) on M3 Ultra native \texttt{Q5\_0}, 2.03$\times$ on M4 Pro, 1.55$\times$ on M1 Max native, and 1.28$\times$ (22.1\%) on M3 Ultra external \texttt{Q8\_0} (where concurrent device read ops rose from 81,376 to 196,284 despite an 89.0\% LRU hit rate).
+Across all three hosts, enabling the opt-in 64\,MiB LRU on the repetitive 3.9K prompt cuts exact engine NVMe row reads by \qval{ssd_engram_row_cut} (\qval{ssd_st_zero_ram_native_rows} $\rightarrow$ \qval{ssd_st_lru_64mb_native_rows} rows, \qval{ssd_st_lru_64mb_native_hr} hit rate). Device-wide counters confirm that physical read amplification is governed by Apple's 16\,KiB NVMe read granularity ($\approx$17\,KB physical per logical 88--136\,B row) and also reflect concurrent OS traffic: Studio's external \texttt{Q8\_0} run drops \qval{ssd_cut_st_q8} (\qval{ssd_st_zero_ram_ext_q8_0_rd} $\rightarrow$ \qval{ssd_st_lru_64mb_ext_q8_0_rd}\,MB), M4 Pro native drops \qval{ssd_cut_m4_nat} (\qval{ssd_m4_zero_ram_native_rd} $\rightarrow$ \qval{ssd_m4_lru_64mb_native_rd}\,MB), and M1 Max drops \qval{ssd_cut_m1_nat} native and \qval{ssd_cut_m1_q8} external \texttt{Q8\_0}, while Studio's native 0\,MiB row captured a concurrent macOS background read/write burst (\qval{ssd_st_zero_ram_native_rd}\,MB read, \qval{ssd_st_zero_ram_native_wr}\,MB write). Keeping the 64\,MiB LRU opt-in preserves the strict 0\,MiB persistent Engram RAM guarantee by default.
 
 \begin{table*}[t]
   \centering
-  \caption{\textbf{Warm-server device-wide \texttt{IOBlockStorageDriver} SSD I/O deltas} (3,873 prompt + 56--64 decode tokens, excluding model load). Counters are device-wide; \texttt{qwen4-metal} opens shards \texttt{O\_RDONLY} with \texttt{F\_NOCACHE} and issues zero file writes.}
+  \caption{\textbf{Warm-server direct Engram I/O and device-wide \texttt{IOBlockStorageDriver} SSD deltas} (3,873 prompt + 56--64 decode tokens, excluding model load; \texttt{gpu\_resident\_bytes} verified positive on every row: \qval{ssd_st_zero_ram_native_gpu_gib}\,GiB Studio/M4 Pro, \qval{ssd_m1_zero_ram_native_gpu_gib}\,GiB M1 Max). Engine rows are exact process counters; SSD Read/Write are device-wide.}
   \label{tab:ssd}
-  \footnotesize
-  \setlength{\tabcolsep}{4.0pt}
-  \begin{tabularx}{\textwidth}{@{}Xrrrrrr@{}}
+  \scriptsize
+  \setlength{\tabcolsep}{3.8pt}
+  \begin{tabularx}{\textwidth}{@{}Xrrrrrrr@{}}
     \toprule
-    \textbf{Host / Engram Configuration (3.9K + 56--64 tok)} & \textbf{Prefill} & \textbf{Decode} & \textbf{LRU Hits / Misses} & \textbf{Hit Rate} & \textbf{SSD Read} & \textbf{SSD Write} \\
+    \textbf{Host / Engram Configuration (3.9K + 56--64 tok)} & \textbf{Prefill} & \textbf{Decode} & \textbf{Engram Rows} & \textbf{LRU Hit \%} & \textbf{SSD Read} & \textbf{SSD Write} \\
     \midrule
-    M3 Ultra: \texttt{Q5\_0} native, 0\,MiB RAM (default) & 377.9 & 40.1 & 0 / 0 & 0.0\% & 1,077.6\,MB & 9.7\,MB \\
-    M3 Ultra: \texttt{Q5\_0} native, 64\,MiB LRU & 422.6 & 46.6 & 55,968 / 6,992 & 88.9\% & \textbf{139.1\,MB} & 18.9\,MB \\
-    M3 Ultra: \texttt{Q8\_0} external (\texttt{-{}-ple-gguf}), 0\,MiB & 320.5 & 46.2 & 0 / 0 & 0.0\% & 1,161.2\,MB & 17.5\,MB \\
-    M3 Ultra: \texttt{Q8\_0} external (\texttt{-{}-ple-gguf}), 64\,MiB LRU & 422.4 & 48.1 & 56,065 / 6,911 & 89.0\% & 904.4\,MB & 35.1\,MB \\
+    M3 Ultra: \texttt{Q5\_0} native, 0\,MiB RAM (default) & \qval{ssd_st_zero_ram_native_pre} & \qval{ssd_st_zero_ram_native_dec} & \qval{ssd_st_zero_ram_native_rows} & \qval{ssd_st_zero_ram_native_hr} & \qval{ssd_st_zero_ram_native_rd}\,MB & \qval{ssd_st_zero_ram_native_wr}\,MB \\
+    M3 Ultra: \texttt{Q5\_0} native, 64\,MiB LRU & \qval{ssd_st_lru_64mb_native_pre} & \qval{ssd_st_lru_64mb_native_dec} & \qval{ssd_st_lru_64mb_native_rows} & \qval{ssd_st_lru_64mb_native_hr} & \qval{ssd_st_lru_64mb_native_rd}\,MB & \qval{ssd_st_lru_64mb_native_wr}\,MB \\
+    M3 Ultra: \texttt{Q8\_0} external (\texttt{-{}-ple-gguf}), 0\,MiB & \qval{ssd_st_zero_ram_ext_q8_0_pre} & \qval{ssd_st_zero_ram_ext_q8_0_dec} & \qval{ssd_st_zero_ram_ext_q8_0_rows} & \qval{ssd_st_zero_ram_ext_q8_0_hr} & \qval{ssd_st_zero_ram_ext_q8_0_rd}\,MB & \qval{ssd_st_zero_ram_ext_q8_0_wr}\,MB \\
+    M3 Ultra: \texttt{Q8\_0} external (\texttt{-{}-ple-gguf}), 64\,MiB LRU & \qval{ssd_st_lru_64mb_ext_q8_0_pre} & \qval{ssd_st_lru_64mb_ext_q8_0_dec} & \qval{ssd_st_lru_64mb_ext_q8_0_rows} & \qval{ssd_st_lru_64mb_ext_q8_0_hr} & \textbf{\qval{ssd_st_lru_64mb_ext_q8_0_rd}\,MB} & \qval{ssd_st_lru_64mb_ext_q8_0_wr}\,MB \\
     \midrule
-    M4 Pro: \texttt{Q5\_0} native, 0\,MiB RAM (default) & 163.1 & 35.5 & 0 / 0 & 0.0\% & 1,229.8\,MB & 9.0\,MB \\
-    M4 Pro: \texttt{Q5\_0} native, 64\,MiB LRU & 169.4 & 35.8 & 55,968 / 6,992 & 88.9\% & 606.2\,MB & 29.5\,MB \\
-    M1 Max: \texttt{IQ4\_NL} native, 0\,MiB RAM (default) & 158.8 & 28.4 & 0 / 0 & 0.0\% & 2,341.6\,MB & 6.7\,MB \\
-    M1 Max: \texttt{IQ4\_NL} native, 64\,MiB LRU & 164.8 & 28.9 & 56,041 / 6,823 & 89.1\% & 1,510.1\,MB & 2.4\,MB \\
-    M1 Max: \texttt{Q8\_0} external (\texttt{-{}-ple-gguf}), 0\,MiB & 158.8 & 28.7 & 0 / 0 & 0.0\% & 2,468.0\,MB & 4.9\,MB \\
-    M1 Max: \texttt{Q8\_0} external (\texttt{-{}-ple-gguf}), 64\,MiB LRU & 164.8 & 29.2 & 56,209 / 6,767 & 89.3\% & 1,336.9\,MB & 5.7\,MB \\
+    M4 Pro: \texttt{Q5\_0} native, 0\,MiB RAM (default) & \qval{ssd_m4_zero_ram_native_pre} & \qval{ssd_m4_zero_ram_native_dec} & \qval{ssd_m4_zero_ram_native_rows} & \qval{ssd_m4_zero_ram_native_hr} & \qval{ssd_m4_zero_ram_native_rd}\,MB & \qval{ssd_m4_zero_ram_native_wr}\,MB \\
+    M4 Pro: \texttt{Q5\_0} native, 64\,MiB LRU & \qval{ssd_m4_lru_64mb_native_pre} & \qval{ssd_m4_lru_64mb_native_dec} & \qval{ssd_m4_lru_64mb_native_rows} & \qval{ssd_m4_lru_64mb_native_hr} & \textbf{\qval{ssd_m4_lru_64mb_native_rd}\,MB} & \qval{ssd_m4_lru_64mb_native_wr}\,MB \\
+    M1 Max: \texttt{IQ4\_NL} native, 0\,MiB RAM (default) & \qval{ssd_m1_zero_ram_native_pre} & \qval{ssd_m1_zero_ram_native_dec} & \qval{ssd_m1_zero_ram_native_rows} & \qval{ssd_m1_zero_ram_native_hr} & \qval{ssd_m1_zero_ram_native_rd}\,MB & \qval{ssd_m1_zero_ram_native_wr}\,MB \\
+    M1 Max: \texttt{IQ4\_NL} native, 64\,MiB LRU & \qval{ssd_m1_lru_64mb_native_pre} & \qval{ssd_m1_lru_64mb_native_dec} & \qval{ssd_m1_lru_64mb_native_rows} & \qval{ssd_m1_lru_64mb_native_hr} & \qval{ssd_m1_lru_64mb_native_rd}\,MB & \qval{ssd_m1_lru_64mb_native_wr}\,MB \\
+    M1 Max: \texttt{Q8\_0} external (\texttt{-{}-ple-gguf}), 0\,MiB & \qval{ssd_m1_zero_ram_ext_q8_0_pre} & \qval{ssd_m1_zero_ram_ext_q8_0_dec} & \qval{ssd_m1_zero_ram_ext_q8_0_rows} & \qval{ssd_m1_zero_ram_ext_q8_0_hr} & \qval{ssd_m1_zero_ram_ext_q8_0_rd}\,MB & \qval{ssd_m1_zero_ram_ext_q8_0_wr}\,MB \\
+    M1 Max: \texttt{Q8\_0} external (\texttt{-{}-ple-gguf}), 64\,MiB LRU & \qval{ssd_m1_lru_64mb_ext_q8_0_pre} & \qval{ssd_m1_lru_64mb_ext_q8_0_dec} & \qval{ssd_m1_lru_64mb_ext_q8_0_rows} & \qval{ssd_m1_lru_64mb_ext_q8_0_hr} & \qval{ssd_m1_lru_64mb_ext_q8_0_rd}\,MB & \qval{ssd_m1_lru_64mb_ext_q8_0_wr}\,MB \\
     \bottomrule
   \end{tabularx}
 \end{table*}
 
-\subsection{Hybrid Speculative Decoding Across 3 Macs}
+\subsection{Adaptive and Hybrid Speculative Decoding Across 3 Macs}
 \label{sec:eval-spec}
 
-Table~\ref{tab:spec} and Figure~\ref{fig:spec} report speculative throughput on two prompts (\emph{Code Refactor}, Python type annotation with high lexical overlap, and \emph{Technical Prose}, open systems explanation with low overlap), using the second warm repetition at \texttt{-{}-max-tokens 128} (127 measured decode tokens). All 28 speculative runs (36 archived rows including 8 baselines) matched their greedy baselines byte-for-byte via SHA-256 (\texttt{greedy\_exact\_match: true}). On open prose, N-gram acceptance stays at 8.3--22.2\% (0.77--0.99$\times$ of baseline) while \texttt{-{}-spec-mtp} reaches 1.08--1.11$\times$; on code refactoring, N-gram acceptance reaches 82.4--85.0\% (1.50--2.03$\times$ across all three hosts), and Hybrid N-gram+MTP reaches 2.01$\times$ on M3 Ultra \texttt{MTP-Q4\_K\_M}.
+Table~\ref{tab:spec} and Figure~\ref{fig:spec} report 3-trial median decode throughput (with min--max trial ranges plotted in Figure~\ref{fig:spec}) across two fixed prompts (\emph{Code Refactor} and \emph{Technical Prose}, \texttt{-{}-max-tokens 128}). Every single one of the \qval{spec_nonbase_trials} non-baseline speculative trials (\qval{spec_total_trials} total runs across \qval{spec_total_modes} modes on all three hosts) matched its greedy baseline byte-for-byte via SHA-256 across all 3 trials.
+
+Across the full matrix without omitting any configuration:
+\begin{itemize}
+  \item \textbf{Code refactoring:} N-gram acceptance spans \qval{spec_ng_code_acc_lo}--\qval{spec_ng_code_acc_hi} with speedups of \qval{spec_ng_code_sp_lo}--\qval{spec_ng_code_sp_hi}. On M3 Ultra, fixed \texttt{-{}-spec-ngram 6 -{}-no-adaptive-ngram} peaks at \qval{sp_st_pri_ngram_6_fixed_c_tps}\,tok/s (\qval{sp_st_pri_ngram_6_fixed_c_sp}) and Hybrid \texttt{ng6+mtp2} reaches \qval{sp_st_mtp_hybrid_ng6_mtp2_c_tps}\,tok/s (\qval{sp_st_mtp_hybrid_ng6_mtp2_c_sp}, \qval{sp_st_mtp_hybrid_ng6_mtp2_c_acc} acceptance). On M4 Pro, fixed \texttt{ngram 6} reaches \qval{sp_m4_pri_ngram_6_fixed_c_tps}\,tok/s (\qval{sp_m4_pri_ngram_6_fixed_c_sp}). On M1 Max, adaptive \texttt{ngram 6} outperforms fixed \texttt{ngram 6} on both code (\qval{sp_m1_pri_ngram_6_c_tps} vs.\ \qval{sp_m1_pri_ngram_6_fixed_c_tps}\,tok/s) and prose (\qval{sp_m1_pri_ngram_6_p_tps} vs.\ \qval{sp_m1_pri_ngram_6_fixed_p_tps}\,tok/s).
+  \item \textbf{Technical prose and adaptive trade-off:} Across all N-gram rows, prose acceptance spans \qval{spec_ng_prose_acc_lo}--\qval{spec_ng_prose_acc_hi} (\qval{spec_ng_prose_sp_lo}--\qval{spec_ng_prose_sp_hi}). With Slice 11/12B's adaptive AIMD and rolling cost guard enabled, open-prose speed stays within \qval{spec_ng_adapt_prose_sp_lo}--\qval{spec_ng_adapt_prose_sp_hi} across all three Macs (eliminating the prior 0.77$\times$ M3 Ultra prose slowdown), trading modest ramp-up cost on short 128-token code bursts on M3 Ultra and M4 Pro (\qval{sp_st_pri_ngram_6_c_tps} adaptive vs.\ \qval{sp_st_pri_ngram_6_fixed_c_tps}\,tok/s fixed). On prose, \texttt{-{}-spec-mtp} reaches \qval{spec_mtp_prose_sp_lo}--\qval{spec_mtp_prose_sp_hi} (\qval{sp_st_mtp_mtp_1_p_tps}\,tok/s at \qval{sp_st_mtp_mtp_1_p_acc} acceptance for \texttt{mtp 1}).
+\end{itemize}
 
 \begin{table*}[t]
   \centering
-  \caption{\textbf{Speculative decoding throughput (\texttt{tok/s}), acceptance rate, and speedup} across 3 hosts (\texttt{-{}-max-tokens 128}, 127 measured decode tokens, \texttt{-{}-temp 0 -{}-kv-cache nvfp4}, 2nd warm repetition). Every row verified 0-diff SHA-256 stdout parity against its greedy baseline.}
+  \caption{\textbf{3-trial median speculative decoding throughput (\texttt{tok/s}), acceptance rate, and speedup} across 3 hosts (\texttt{-{}-max-tokens 128}, \texttt{-{}-temp 0 -{}-kv-cache nvfp4}, $n=3$ trials per mode). All \qval{spec_nonbase_trials} non-baseline trials verified 0-diff SHA-256 stdout parity against greedy baselines.}
   \label{tab:spec}
   \scriptsize
-  \setlength{\tabcolsep}{5.5pt}
+  \setlength{\tabcolsep}{5.0pt}
   \begin{tabular}{@{}llrrrr@{}}
     \toprule
     \textbf{Host / Checkpoint} & \textbf{Speculative Mode} & \multicolumn{2}{c}{\textbf{Code Refactor}} & \multicolumn{2}{c}{\textbf{Technical Prose}} \\
     \cmidrule(lr){3-4}\cmidrule(lr){5-6}
     & & \textbf{tok/s (Speedup)} & \textbf{Accept} & \textbf{tok/s (Speedup)} & \textbf{Accept} \\
     \midrule
-    M3 Ultra (\texttt{MTP-Q4\_K\_M}) & Baseline (off) & 50.9 (1.00$\times$) & n/a & 52.3 (1.00$\times$) & n/a \\
-    M3 Ultra (\texttt{MTP-Q4\_K\_M}) & \texttt{-{}-spec-ngram 6} & 88.6 (1.74$\times$) & 82.4\% & 51.2 (0.98$\times$) & 8.3\% \\
-    M3 Ultra (\texttt{MTP-Q4\_K\_M}) & \texttt{-{}-spec-mtp 1} & 65.8 (1.29$\times$) & 98.4\% & 56.4 (1.08$\times$) & 80.0\% \\
-    M3 Ultra (\texttt{MTP-Q4\_K\_M}) & \texttt{-{}-spec-mtp 2} & 66.3 (1.30$\times$) & 80.4\% & 56.4 (1.08$\times$) & 58.6\% \\
-    M3 Ultra (\texttt{MTP-Q4\_K\_M}) & \texttt{-{}-spec-mtp 3} & 70.2 (1.38$\times$) & 60.4\% & \textbf{58.0 (1.11$\times$)} & 40.8\% \\
-    M3 Ultra (\texttt{MTP-Q4\_K\_M}) & \textbf{Hybrid (\texttt{-{}-spec-ngram 6 -{}-spec-mtp 2})} & \textbf{102.0 (2.01$\times$)} & \textbf{87.4\%} & 52.6 (1.00$\times$) & 47.1\% \\
+    M3 Ultra (\texttt{MTP-Q4\_K\_M}) & Baseline (off) & \qval{sp_st_mtp_baseline_c} & n/a & \qval{sp_st_mtp_baseline_p} & n/a \\
+    M3 Ultra (\texttt{MTP-Q4\_K\_M}) & \texttt{-{}-spec-ngram 6} (adaptive) & \qval{sp_st_mtp_ngram_6_c} & \qval{sp_st_mtp_ngram_6_c_acc} & \qval{sp_st_mtp_ngram_6_p} & \qval{sp_st_mtp_ngram_6_p_acc} \\
+    M3 Ultra (\texttt{MTP-Q4\_K\_M}) & \texttt{-{}-spec-mtp 1} & \qval{sp_st_mtp_mtp_1_c} & \qval{sp_st_mtp_mtp_1_c_acc} & \textbf{\qval{sp_st_mtp_mtp_1_p}} & \textbf{\qval{sp_st_mtp_mtp_1_p_acc}} \\
+    M3 Ultra (\texttt{MTP-Q4\_K\_M}) & \texttt{-{}-spec-mtp 2} & \qval{sp_st_mtp_mtp_2_c} & \qval{sp_st_mtp_mtp_2_c_acc} & \qval{sp_st_mtp_mtp_2_p} & \qval{sp_st_mtp_mtp_2_p_acc} \\
+    M3 Ultra (\texttt{MTP-Q4\_K\_M}) & \texttt{-{}-spec-mtp 3} & \qval{sp_st_mtp_mtp_3_c} & \qval{sp_st_mtp_mtp_3_c_acc} & \qval{sp_st_mtp_mtp_3_p} & \qval{sp_st_mtp_mtp_3_p_acc} \\
+    M3 Ultra (\texttt{MTP-Q4\_K\_M}) & \textbf{Hybrid (\texttt{-{}-spec-ngram 6 -{}-spec-mtp 2})} & \textbf{\qval{sp_st_mtp_hybrid_ng6_mtp2_c}} & \textbf{\qval{sp_st_mtp_hybrid_ng6_mtp2_c_acc}} & \qval{sp_st_mtp_hybrid_ng6_mtp2_p} & \qval{sp_st_mtp_hybrid_ng6_mtp2_p_acc} \\
     \midrule
-    M3 Ultra (\texttt{i1-Q4\_K\_M}) & Baseline (off) & 51.5 (1.00$\times$) & n/a & 52.8 (1.00$\times$) & n/a \\
-    M3 Ultra (\texttt{i1-Q4\_K\_M}) & \texttt{-{}-spec-ngram 6} & 96.1 (1.87$\times$) & 83.5\% & 40.4 (0.77$\times$) & 11.1\% \\
-    M3 Ultra (\texttt{i1-Q4\_K\_M}) & \textbf{\texttt{-{}-spec-ngram 8}} & \textbf{104.7 (2.03$\times$)} & \textbf{85.0\%} & 52.1 (0.99$\times$) & 8.3\% \\
-    M4 Pro (\texttt{i1-Q4\_K\_M}) & Baseline (off) & 38.5 (1.00$\times$) & n/a & 38.7 (1.00$\times$) & n/a \\
-    M4 Pro (\texttt{i1-Q4\_K\_M}) & \texttt{-{}-spec-ngram 6} & 60.5 (1.57$\times$) & 83.5\% & 37.1 (0.96$\times$) & 11.1\% \\
-    M4 Pro (\texttt{i1-Q4\_K\_M}) & \textbf{\texttt{-{}-spec-ngram 8}} & \textbf{61.4 (1.59$\times$)} & \textbf{85.0\%} & 36.3 (0.94$\times$) & 8.3\% \\
-    M1 Max (\texttt{i1-IQ4\_XS}) & Baseline (off) & 33.8 (1.00$\times$) & n/a & 34.4 (1.00$\times$) & n/a \\
-    M1 Max (\texttt{i1-IQ4\_XS}) & \textbf{\texttt{-{}-spec-ngram 6}} & \textbf{50.7 (1.50$\times$)} & \textbf{83.5\%} & 33.1 (0.96$\times$) & 22.2\% \\
+    M3 Ultra (\texttt{i1-Q4\_K\_M}) & Baseline (off) & \qval{sp_st_pri_baseline_c} & n/a & \qval{sp_st_pri_baseline_p} & n/a \\
+    M3 Ultra (\texttt{i1-Q4\_K\_M}) & \texttt{-{}-spec-ngram 4} (adaptive) & \qval{sp_st_pri_ngram_4_c} & \qval{sp_st_pri_ngram_4_c_acc} & \qval{sp_st_pri_ngram_4_p} & \qval{sp_st_pri_ngram_4_p_acc} \\
+    M3 Ultra (\texttt{i1-Q4\_K\_M}) & \texttt{-{}-spec-ngram 6} (adaptive) & \qval{sp_st_pri_ngram_6_c} & \qval{sp_st_pri_ngram_6_c_acc} & \qval{sp_st_pri_ngram_6_p} & \qval{sp_st_pri_ngram_6_p_acc} \\
+    M3 Ultra (\texttt{i1-Q4\_K\_M}) & \texttt{-{}-spec-ngram 8} (adaptive) & \qval{sp_st_pri_ngram_8_c} & \qval{sp_st_pri_ngram_8_c_acc} & \qval{sp_st_pri_ngram_8_p} & \qval{sp_st_pri_ngram_8_p_acc} \\
+    M3 Ultra (\texttt{i1-Q4\_K\_M}) & \textbf{\texttt{-{}-spec-ngram 6 -{}-no-adaptive-ngram}} & \textbf{\qval{sp_st_pri_ngram_6_fixed_c}} & \textbf{\qval{sp_st_pri_ngram_6_fixed_c_acc}} & \qval{sp_st_pri_ngram_6_fixed_p} & \qval{sp_st_pri_ngram_6_fixed_p_acc} \\
+    \midrule
+    M4 Pro (\texttt{i1-Q4\_K\_M}) & Baseline (off) & \qval{sp_m4_pri_baseline_c} & n/a & \qval{sp_m4_pri_baseline_p} & n/a \\
+    M4 Pro (\texttt{i1-Q4\_K\_M}) & \texttt{-{}-spec-ngram 4} (adaptive) & \qval{sp_m4_pri_ngram_4_c} & \qval{sp_m4_pri_ngram_4_c_acc} & \qval{sp_m4_pri_ngram_4_p} & \qval{sp_m4_pri_ngram_4_p_acc} \\
+    M4 Pro (\texttt{i1-Q4\_K\_M}) & \texttt{-{}-spec-ngram 6} (adaptive) & \qval{sp_m4_pri_ngram_6_c} & \qval{sp_m4_pri_ngram_6_c_acc} & \qval{sp_m4_pri_ngram_6_p} & \qval{sp_m4_pri_ngram_6_p_acc} \\
+    M4 Pro (\texttt{i1-Q4\_K\_M}) & \texttt{-{}-spec-ngram 8} (adaptive) & \qval{sp_m4_pri_ngram_8_c} & \qval{sp_m4_pri_ngram_8_c_acc} & \qval{sp_m4_pri_ngram_8_p} & \qval{sp_m4_pri_ngram_8_p_acc} \\
+    M4 Pro (\texttt{i1-Q4\_K\_M}) & \textbf{\texttt{-{}-spec-ngram 6 -{}-no-adaptive-ngram}} & \textbf{\qval{sp_m4_pri_ngram_6_fixed_c}} & \textbf{\qval{sp_m4_pri_ngram_6_fixed_c_acc}} & \qval{sp_m4_pri_ngram_6_fixed_p} & \qval{sp_m4_pri_ngram_6_fixed_p_acc} \\
+    \midrule
+    M1 Max (\texttt{i1-IQ4\_XS}) & Baseline (off) & \qval{sp_m1_pri_baseline_c} & n/a & \qval{sp_m1_pri_baseline_p} & n/a \\
+    M1 Max (\texttt{i1-IQ4\_XS}) & \texttt{-{}-spec-ngram 4} (adaptive) & \qval{sp_m1_pri_ngram_4_c} & \qval{sp_m1_pri_ngram_4_c_acc} & \qval{sp_m1_pri_ngram_4_p} & \qval{sp_m1_pri_ngram_4_p_acc} \\
+    M1 Max (\texttt{i1-IQ4\_XS}) & \textbf{\texttt{-{}-spec-ngram 6} (adaptive)} & \textbf{\qval{sp_m1_pri_ngram_6_c}} & \textbf{\qval{sp_m1_pri_ngram_6_c_acc}} & \qval{sp_m1_pri_ngram_6_p} & \qval{sp_m1_pri_ngram_6_p_acc} \\
+    M1 Max (\texttt{i1-IQ4\_XS}) & \texttt{-{}-spec-ngram 8} (adaptive) & \qval{sp_m1_pri_ngram_8_c} & \qval{sp_m1_pri_ngram_8_c_acc} & \qval{sp_m1_pri_ngram_8_p} & \qval{sp_m1_pri_ngram_8_p_acc} \\
+    M1 Max (\texttt{i1-IQ4\_XS}) & \texttt{-{}-spec-ngram 6 -{}-no-adaptive-ngram} & \qval{sp_m1_pri_ngram_6_fixed_c} & \qval{sp_m1_pri_ngram_6_fixed_c_acc} & \qval{sp_m1_pri_ngram_6_fixed_p} & \qval{sp_m1_pri_ngram_6_fixed_p_acc} \\
     \bottomrule
   \end{tabular}
 \end{table*}
@@ -389,44 +464,51 @@ Table~\ref{tab:spec} and Figure~\ref{fig:spec} report speculative throughput on 
 \begin{figure*}[t]
   \centering
   \includegraphics[width=\textwidth]{figures/fig4_speculative_speedup.pdf}
-  \caption{\textbf{Speculative decoding throughput (0-diff SHA-256 greedy parity observed on all 28 speculative runs; 36 archived rows including 8 baselines).} (a) On M3 Ultra \texttt{MTP-Q4\_K\_M}, N-gram bursts accelerate high-overlap code edits while MTP accelerates open prose; Hybrid (\texttt{-{}-spec-ngram 6 -{}-spec-mtp 2}) reaches 102.0\,tok/s on code refactoring. (b) Zero-RAM N-gram speculation across all three hosts on code refactoring.}
+  \caption{\textbf{3-trial speculative decoding medians and min--max trial ranges (\qval{spec_nonbase_trials}/\qval{spec_nonbase_trials} non-baseline trials exact SHA-256 parity).} (a) M3 Ultra \texttt{MTP-Q4\_K\_M}: Hybrid (\texttt{ng6+mtp2}) reaches \qval{sp_st_mtp_hybrid_ng6_mtp2_c_tps}\,tok/s on code refactoring while \texttt{mtp 1} accelerates open prose to \qval{sp_st_mtp_mtp_1_p_tps}\,tok/s. (b) Adaptive vs.\ fixed N-gram across all three Macs on code refactoring.}
   \label{fig:spec}
 \end{figure*}
 
-\subsection{Live Autonomous Coding Dogfood}
+\subsection{Controlled \texttt{turn\_snap} and Hardened Agent Ablations}
 \label{sec:eval-agent}
 
-An $n=1$ before/after run of \texttt{q4m-agent} on M4 Pro at commit \texttt{377e035} (FP32 32K KV, 22,454.8\,MiB resident, \texttt{i1-Q4\_K\_M}) built a 3-file HTTP security test suite (\texttt{http\_probe.py}, \texttt{test\_dns\_rebinding.py}, \texttt{test\_input\_hardening.py}) against a loopback server, verified by \texttt{pytest\,-q} (Table~\ref{tab:agent}, Figure~\ref{fig:agent}).
+Earlier dogfood runs on commit \texttt{377e035} (archived under \path{benchmarks/results/archive_c16aab2/}) observed a 4.93$\times$ wall-time drop (1,491.7\,s $\rightarrow$ 302.8\,s), but combined \texttt{turn\_snap}, parser changes, and differing Phase-1 task plans in a single $n=1$ pair. To separate the cache contribution cleanly, \path{benchmarks/run_agent_ablation.py} runs two controlled hardware benchmarks on both M3 Ultra and M4 Pro (Table~\ref{tab:agent}, Figure~\ref{fig:agent}):
 
-Because the pair is $n=1$, produced distinct Phase-1 task plans, and added unclosed-\texttt{<tool\_call>} recovery alongside \texttt{turn\_snap}, the 4.93$\times$ wall-time reduction reflects the combined harness and server changes rather than \texttt{turn\_snap} alone; the baseline exhausted its 12-step limit on Tasks~2 and~3 (32 turns vs.\ 17). Logged system+tools \texttt{prefix\_snap} checkpoints used 68.4\,MiB (118 tokens) and 90.5\,MiB (606 tokens) of host RAM; intra-task \texttt{turn\_snap} checkpoints at 991--4,228 cached tokens scale to $\approx$108--255\,MiB on \texttt{377e035} (63.1\,MiB fixed + 46.4\,KiB/token including the pre-ring raw indexer, inside the 512\,MiB cap; under FP4 KV on \texttt{c16aab2}, $<$95\,MiB).
+\begin{enumerate}
+  \item \textbf{Zero-confounder 10-turn fixed transcript:} Replays an identical 10-turn coding/tool-call conversation growing from 404 to 16,325 tokens (\qval{ft_st_tot_pt} aggregate prompt tokens, 312 completion tokens) with re-serialized OpenAI \texttt{tool\_calls} under \texttt{-{}-turn-snap-mb 0} vs.\ \texttt{512} at \texttt{temperature=0}. On both hosts, all 10/10 turns produce bit-exact SHA-256 replies (\texttt{exact\_sha=True}). Without \texttt{turn\_snap}, each turn falls back to the 363-token system \texttt{prefix\_snap}, causing $O(T^2)$ fresh prefill (\qval{ft_st_off_fresh} tokens) and linear per-turn slowdown (Turn~10 takes \qval{ft_st_off_t10}\,s on M3 Ultra and \qval{ft_m4_off_t10}\,s on M4 Pro). Enabling \texttt{turn\_snap} caps host snapshot storage at \qval{ft_st_peak_mb}\,MiB, cuts fresh prefill \qval{ft_st_fresh_red} to \qval{ft_st_on_fresh} tokens (\qval{ft_st_on_hit} cache hit), flattens Turn~10 to \qval{ft_st_on_t10}\,s (\qval{ft_st_t10_sp}) on M3 Ultra and \qval{ft_m4_on_t10}\,s (\qval{ft_m4_t10_sp}) on M4 Pro, and delivers pure hardware wall-clock speedups of \textbf{\qval{ft_st_wall_sp}} on M3 Ultra and \textbf{\qval{ft_m4_wall_sp}} on M4 Pro.
+  \item \textbf{Controlled live 2$\times$2 agent cohort:} Runs the hardened broker and \texttt{q4m\_agent.py} on a frozen 2-task Python debugging and testing benchmark (\texttt{kv\_parser.py} and \texttt{test\_kv\_parser.py}, fixed \texttt{-{}-plan-json}, \texttt{unittest}, \texttt{-{}-temp 0.0}, 12-step task cap, \texttt{-{}-no-disk-artifacts}) crossing \texttt{-{}-turn-snap-mb} (0 vs.\ 512) and fallback text-call recovery (OFF vs.\ ON). Because structured OpenAI tool calls parsed cleanly on this benchmark, strict vs.\ recovery trajectories matched closely, while \texttt{turn\_snap} cut fresh prompt tokens 3.6$\times$ (\qval{lv_st_ts0_recovery_fresh} $\rightarrow$ \qval{lv_st_ts512_recovery_fresh} on M3 Ultra; \qval{lv_m4_ts0_recovery_fresh} $\rightarrow$ \qval{lv_m4_ts512_recovery_fresh} on M4 Pro), raised cache hit rate from \qval{lv_st_ts0_recovery_hit} to \qval{lv_st_ts512_recovery_hit}--\qval{lv_m4_ts512_strict_hit} at \qval{lv_st_ts512_strict_tsmb}--\qval{lv_m4_ts512_strict_tsmb}\,MiB host RAM, and cut per-turn latency roughly 2$\times$ (\qval{lv_st_ts0_recovery_spt} $\rightarrow$ \qval{lv_st_ts512_recovery_spt}\,s/turn on M3 Ultra; \qval{lv_m4_ts0_recovery_spt} $\rightarrow$ \qval{lv_m4_ts512_recovery_spt}\,s/turn on M4 Pro). On both hosts, both \texttt{ts=512} cells verified 2/2 tasks while both \texttt{ts=0} cells hit the 12-step cap on Task~1 because split-prefill chunk boundaries shift FP32 MMA accumulation at $\le 10^{-5}$, flipping a greedy tie on an intermediate edit turn.
+\end{enumerate}
 
-\begin{table}[t]
+\begin{table*}[t]
   \centering
-  \caption{\textbf{Live M4 Pro autonomous coding dogfood ($n=1$, commit \texttt{377e035}, FP32 32K KV).}}
+  \caption{\textbf{Controlled \texttt{turn\_snap} fixed-transcript isolation and live 2$\times$2 agent cohort} on M3 Ultra and M4 Pro (\texttt{i1-Q4\_K\_M}, NVFP4-style KV, \texttt{-{}-temp 0.0}). Fixed transcript replays 10 identical turns (404 $\rightarrow$ 16,325 tokens) with 10/10 exact SHA-256 parity on both hosts.}
   \label{tab:agent}
   \scriptsize
-  \setlength{\tabcolsep}{3.0pt}
-  \begin{tabular}{@{}lrr@{}}
+  \setlength{\tabcolsep}{4.5pt}
+  \begin{tabular}{@{}llrrrrrrr@{}}
     \toprule
-    \textbf{Metric} & \textbf{Pre-\texttt{turn\_snap}} & \textbf{With \texttt{turn\_snap}} \\
+    \textbf{Experiment / Host} & \textbf{Configuration} & \textbf{Outcome} & \textbf{Turns} & \textbf{Fresh Tok} & \textbf{Hit \%} & \textbf{Wall (s)} & \textbf{s/Turn} & \textbf{Snap MiB} \\
     \midrule
-    Tasks completed / total & 1 / 3 & \textbf{3 / 3} \\
-    Verification outcome & \texttt{verify\_ok} (T1) & \textbf{8/8 (3/3 tasks)} \\
-    Total LLM turns / tools & 32 / 28 & \textbf{17 / 19} \\
-    Total prompt tokens & 134,259 & \textbf{43,441} \\
-    Cached prompt tok (\%) & 18,180 (13.5\%) & \textbf{33,012 (76.0\%)} \\
-    Freshly prefilled tok & 116,079 & \textbf{10,429 (11.13$\times$)} \\
-    Per-task peak hit (\%) & n/a & \textbf{96.2 / 97.7 / 97.6} \\
-    Mean time / turn & 46.6\,s & \textbf{17.8\,s (2.62$\times$)} \\
-    End-to-end wall time & 1,491.7\,s & \textbf{302.8\,s (4.93$\times$)} \\
+    \multicolumn{9}{@{}l}{\textit{Part A: Zero-Confounder 10-Turn Fixed Transcript (\qval{ft_st_tot_pt} prompt tok, 10/10 exact SHA-256)}} \\
+    M3 Ultra & \texttt{-{}-turn-snap-mb 0} (OFF) & 10/10 exact & 10 & \qval{ft_st_off_fresh} & \qval{ft_st_off_hit} & \qval{ft_st_off_wall} & 19.4 & 0.0 \\
+    M3 Ultra & \textbf{\texttt{-{}-turn-snap-mb 512} (ON)} & \textbf{10/10 exact} & 10 & \textbf{\qval{ft_st_on_fresh} (\qval{ft_st_fresh_red})} & \textbf{\qval{ft_st_on_hit}} & \textbf{\qval{ft_st_on_wall} (\qval{ft_st_wall_sp})} & \textbf{4.6} & \qval{ft_st_peak_mb} \\
+    M4 Pro & \texttt{-{}-turn-snap-mb 0} (OFF) & 10/10 exact & 10 & \qval{ft_m4_off_fresh} & \qval{ft_m4_off_hit} & \qval{ft_m4_off_wall} & 45.6 & 0.0 \\
+    M4 Pro & \textbf{\texttt{-{}-turn-snap-mb 512} (ON)} & \textbf{10/10 exact} & 10 & \textbf{\qval{ft_m4_on_fresh} (\qval{ft_m4_fresh_red})} & \textbf{\qval{ft_m4_on_hit}} & \textbf{\qval{ft_m4_on_wall} (\qval{ft_m4_wall_sp})} & \textbf{10.3} & \qval{ft_m4_peak_mb} \\
+    \midrule
+    \multicolumn{9}{@{}l}{\textit{Part B: Controlled Live 2$\times$2 Hardened Broker Cohort (frozen 2-task \texttt{kv\_parser.py} plan)}} \\
+    M3 Ultra & \texttt{ts=0}, strict / recovery & \qval{lv_st_ts0_strict_tasks} / \qval{lv_st_ts0_recovery_tasks} & \qval{lv_st_ts0_recovery_turns} & \qval{lv_st_ts0_recovery_fresh} & \qval{lv_st_ts0_recovery_hit} & \qval{lv_st_ts0_strict_wall} / \qval{lv_st_ts0_recovery_wall} & \qval{lv_st_ts0_recovery_spt} & 0.0 \\
+    M3 Ultra & \textbf{\texttt{ts=512}, strict} & \textbf{\qval{lv_st_ts512_strict_tasks} verified} & \qval{lv_st_ts512_strict_turns} & \qval{lv_st_ts512_strict_fresh} & \qval{lv_st_ts512_strict_hit} & \qval{lv_st_ts512_strict_wall} & \qval{lv_st_ts512_strict_spt} & \qval{lv_st_ts512_strict_tsmb} \\
+    M3 Ultra & \textbf{\texttt{ts=512}, recovery} & \textbf{\qval{lv_st_ts512_recovery_tasks} verified} & \qval{lv_st_ts512_recovery_turns} & \qval{lv_st_ts512_recovery_fresh} & \qval{lv_st_ts512_recovery_hit} & \qval{lv_st_ts512_recovery_wall} & \qval{lv_st_ts512_recovery_spt} & \qval{lv_st_ts512_recovery_tsmb} \\
+    M4 Pro & \texttt{ts=0}, strict / recovery & \qval{lv_m4_ts0_strict_tasks} / \qval{lv_m4_ts0_recovery_tasks} & \qval{lv_m4_ts0_recovery_turns} & \qval{lv_m4_ts0_recovery_fresh} & \qval{lv_m4_ts0_recovery_hit} & \qval{lv_m4_ts0_strict_wall} / \qval{lv_m4_ts0_recovery_wall} & \qval{lv_m4_ts0_recovery_spt} & 0.0 \\
+    M4 Pro & \textbf{\texttt{ts=512}, strict} & \textbf{\qval{lv_m4_ts512_strict_tasks} verified} & \qval{lv_m4_ts512_strict_turns} & \qval{lv_m4_ts512_strict_fresh} & \qval{lv_m4_ts512_strict_hit} & \qval{lv_m4_ts512_strict_wall} & \qval{lv_m4_ts512_strict_spt} & \qval{lv_m4_ts512_strict_tsmb} \\
+    M4 Pro & \textbf{\texttt{ts=512}, recovery} & \textbf{\qval{lv_m4_ts512_recovery_tasks} verified} & \qval{lv_m4_ts512_recovery_turns} & \qval{lv_m4_ts512_recovery_fresh} & \qval{lv_m4_ts512_recovery_hit} & \qval{lv_m4_ts512_recovery_wall} & \qval{lv_m4_ts512_recovery_spt} & \qval{lv_m4_ts512_recovery_tsmb} \\
     \bottomrule
   \end{tabular}
-\end{table}
+\end{table*}
 
 \begin{figure*}[t]
   \centering
   \includegraphics[width=\textwidth]{figures/fig5_agent_turnsnap.pdf}
-  \caption{\textbf{Live M4 Pro \texttt{q4m-agent} dogfood telemetry ($n=1$, commit \texttt{377e035}).} (a) Per-turn prefix cache hit rate across all 17 turns (Plan + Tasks 1--3), peaking at 96.2\%, 97.7\%, and 97.6\% per task (93.8\% on Turn~3). (b) Combined wall-clock time and freshly prefilled token count (Table~\ref{tab:agent}).}
+  \caption{\textbf{Controlled \texttt{turn\_snap} isolation and live agent cohort on M3 Ultra and M4 Pro (Table~\ref{tab:agent}).} (a) Per-turn wall time across 10 identical turns (0.4K $\rightarrow$ 16.3K tokens, 10/10 exact SHA-256): \texttt{turn\_snap=OFF} grows linearly per turn ($O(T^2)$ cumulative), while \texttt{turn\_snap=ON} stays flat at 4.9\,s (M3 Ultra) and 11.0\,s (M4 Pro), yielding \qval{ft_st_wall_sp} and \qval{ft_m4_wall_sp} end-to-end speedups. (b) Live 2$\times$2 cohort fresh prompt tokens and wall time with recovery enabled.}
   \label{fig:agent}
 \end{figure*}
 
@@ -435,16 +517,16 @@ Because the pair is $n=1$, produced distinct Phase-1 task plans, and added unclo
 \label{sec:related}
 
 \paragraph{General Local and Serving Engines.}
-\texttt{llama.cpp}~\cite{gerganov2023llamacpp} and \texttt{MLX}~\cite{hannun2023mlx} cover hundreds of model families and multi-backend portability, while vLLM~\cite{kwon2023vllm} and SGLang RadixAttention~\cite{zheng2024sglang} address multi-tenant paged KV and radix-tree prefix caching on servers. \texttt{qwen4-metal} does not replace those engines, and throughput was not benchmarked directly against them. Fixing the graph to \texttt{qwen4exp} keeps dependencies at zero, allows static zero-\texttt{mmap} verification, and places hybrid recurrent checkpointing and speculative rollback in 17,235 lines.
+\texttt{llama.cpp}~\cite{gerganov2023llamacpp} and \texttt{MLX}~\cite{hannun2023mlx} cover hundreds of model families and multi-backend portability, while vLLM~\cite{kwon2023vllm} and SGLang RadixAttention~\cite{zheng2024sglang} address multi-tenant paged KV and radix-tree prefix caching on servers. \texttt{qwen4-metal} does not replace those engines, and throughput was not benchmarked directly against them. Fixing the graph to \texttt{qwen4exp} keeps dependencies at zero across the engine, broker, and SwiftUI app, allows static zero-\texttt{mmap} verification across the linked binary, and keeps hybrid recurrent checkpointing and speculative rollback compact.
 
 \paragraph{Contemporary \texttt{qwen4exp} Runtimes.}
-Several community projects target \texttt{qwen4exp} or minimal Metal execution, including \texttt{AirMind} (mobile UFS Engram streaming and custom DeltaNet acceleration), \texttt{qwen4\_fast} and \texttt{qwen4-rs} (native/Rust \texttt{qwen4exp} ports), and \texttt{smol-metal} (minimal Metal inference). No speed claims are made against unbenchmarked peer runtimes; this work documents one reproducible macOS/Metal implementation with archived 3-Mac telemetry and parity logs.
+Community projects targeting \texttt{qwen4exp} or minimal Metal execution include \texttt{AirMind} (mobile UFS Engram streaming and custom DeltaNet acceleration), \texttt{qwen4\_fast} and \texttt{qwen4-rs} (native/Rust ports), and \texttt{smol-metal} (minimal Metal inference). No speed claims are made against unbenchmarked peer runtimes; this work documents one reproducible macOS/Metal implementation with archived 3-Mac telemetry and parity logs.
 
 \paragraph{Flash Offloading and KV Compression.}
-\emph{LLM in a flash}~\cite{alizadeh2024flash} streams FFN neurons from flash using windowing and row-column bundling. Here, the active compute trunk stays in GPU memory while only the 20.48B sparse Engram table streams via \texttt{F\_NOCACHE} behind Layer~0. For KV compression, KIVI~\cite{liu2024kivi} quantizes KV to 2 bits asymmetrically and Rouhani et al.~\cite{rouhani2023mx} specify microscaling FP4 formats; the FP16-scaled E2M1 layout compresses QSA KV 6.0$\times$ (6.73$\times$ with the ring) while fusing directly into 8-SG FlashDecoding~\cite{dao2023flashdecoding}.
+\emph{LLM in a flash}~\cite{alizadeh2024flash} streams FFN neurons from flash using windowing and row-column bundling. Here, the active compute trunk stays in GPU memory while only the 20.48B sparse Engram table streams via \texttt{F\_NOCACHE} behind Layer~0. For KV compression, KIVI~\cite{liu2024kivi} quantizes KV to 2 bits asymmetrically and Rouhani et al.~\cite{rouhani2023mx} specify microscaling FP4 formats; our FP16-scaled E2M1 layout compresses QSA KV 6.0$\times$ (6.73$\times$ with the ring) while fusing directly into sparse 8-SG FlashDecoding~\cite{dao2023flashdecoding}.
 
 \paragraph{Speculative Decoding and MTP.}
-Speculative sampling was formalized by Leviathan et al.~\cite{leviathan2023speculative} and Chen et al.~\cite{chen2023speculative}; Prompt Lookup Decoding~\cite{saxena2023pld} drafts from prompt n-grams, and Gloeckle et al.~\cite{gloeckle2024mtp} and DeepSeek-V3~\cite{deepseek2024v3} use Multi-Token Prediction heads. \texttt{qwen4-metal} combines both drafters with zero-replay rollback for hybrid GDN+QSA state and routes small verify batches around 32$\times$32 MMA under-occupancy.
+Speculative sampling was formalized by Leviathan et al.~\cite{leviathan2023speculative} and Chen et al.~\cite{chen2023speculative}; Prompt Lookup Decoding~\cite{saxena2023pld} drafts from prompt n-grams, and Gloeckle et al.~\cite{gloeckle2024mtp} and DeepSeek-V3~\cite{deepseek2024v3} use Multi-Token Prediction heads. \texttt{qwen4-metal} combines both drafters with adaptive backoff, small-batch MMA dispatch, and $O(1)$-in-context zero-replay rollback for hybrid GDN+QSA state.
 
 % =============================================================================
 \section{Limitations and Threats to Validity}
@@ -452,22 +534,22 @@ Speculative sampling was formalized by Leviathan et al.~\cite{leviathan2023specu
 
 Nine boundaries apply to the current implementation and measurements:
 \begin{enumerate}
-  \item \textbf{Single-run variance and prompt scope:} Context, SSD, and agent results are single runs ($n=1$; spec rows keep the 2nd of 2 warm reps) without variance bars. Context and SSD prompts cycle five synthetic snippets (raising LRU hits), and spec gains (1.50--2.03$\times$) apply to high-overlap code edits while open prose yields 0.77--1.11$\times$; multi-trial sweeps on open corpora remain open.
-  \item \textbf{Perplexity sample size and long-context quality:} Table~\ref{tab:ppl} scores 4,094 WikiText-2 tokens in 2,048-token windows, which cannot establish statistical significance on sub-1\% deltas. The 4,094-token slice does not measure 32K--128K quality under FP4 KV.
-  \item \textbf{M3 Ultra 15.9K \texttt{nvfp4} decode dip:} Single-run \texttt{nvfp4} decode dipped at 15.9K (33.1 vs.\ 41.7\,tok/s FP32) before exceeding FP32 at 28.7K (36.4 vs.\ 34.1\,tok/s). Background/thermal jitter and Block-4 mask behavior were not separated across trials.
+  \item \textbf{Trial count and prompt scope:} Context scaling (\texttt{ctx}), populated long context (\texttt{longctx}), and SSD measurements are single runs ($n=1$; speculative runs use $n=3$ trials). Context and SSD prompts cycle five synthetic snippets (raising LRU hit rates), and speculative speedups (\qval{spec_ng_code_sp_lo}--\qval{spec_ng_code_sp_hi}) apply to high-overlap code edits while open prose stays near \qval{spec_ng_adapt_prose_sp_lo}--\qval{spec_ng_adapt_prose_sp_hi} (or \qval{spec_mtp_prose_sp_lo}--\qval{spec_mtp_prose_sp_hi} with MTP).
+  \item \textbf{Long-context quality beyond 8K:} Table~\ref{tab:longppl} validates active QSA top-2048 sparse selection at 4,096 and 8,192 tokens on WikiText-2, but does not measure 32K--128K retrieval accuracy or needle-in-a-haystack recall under NVFP4-style KV.
+  \item \textbf{Device-wide SSD counters:} \texttt{IOBlockStorageDriver} aggregates whole-device traffic, including concurrent macOS daemons (visible in Studio's native 0\,MiB row); process-level isolation comes from the engine's \texttt{engram\_rows\_delta} counters rather than hardware-level per-PID NAND accounting.
   \item \textbf{No external engine baseline:} Throughput is not benchmarked head-to-head against \texttt{llama.cpp} or \texttt{MLX} on these checkpoints.
   \item \textbf{Text-only single-model scope:} \texttt{qwen4-metal} runs \texttt{qwen4exp} text checkpoints only; Vision is not wired, and another architecture requires a new graph.
   \item \textbf{Request serialization and \texttt{turn\_snap} cap:} The loopback server serializes generation behind \texttt{gen\_mu} (HTTP 409 on concurrent calls) to bound personal-host RAM, and disables \texttt{turn\_snap} above 16,384 tokens (\texttt{kTurnSnapMaxTokens}).
-  \item \textbf{Eager \texttt{mtp\_sync} and snapshot reset:} \texttt{commit\_verify()} syncs \texttt{blk.40} KV rows after N-gram bursts, and \texttt{restore\_snapshot()} resets \texttt{blk.40}'s KV cache (base verification stays exact, though early post-restore MTP drafts carry shorter history).
-  \item \textbf{Prefill MoE expert grouping:} Multi-token prefill dispatches \texttt{mul\_mat\_id} per $(t, k)$ pair without grouping tokens by expert ID.
-  \item \textbf{FP32 verify rounding and process-wide RNG:} Different Split-$K$ kernels for $T=1$ and $T \ge 2$ mean FP32 logit near-ties could flip greedy argmax; the server also shares one process-wide \texttt{spec\_rng} across requests (preserving exact marginal draws from $p$, not per-request seed repeatability).
+  \item \textbf{MTP snapshot reset and prefill expert grouping:} \texttt{restore\_snapshot()} resets \texttt{blk.40}'s KV cache (base verification stays exact, though early post-restore MTP drafts carry shorter history), and multi-token prefill dispatches \texttt{mul\_mat\_id} per $(t, k)$ pair without grouping tokens by expert ID.
+  \item \textbf{FP32 reduction order across chunk boundaries:} Because Split-$K$ verify ($T \ge 2$) and split-prefill chunking differ in FP32 accumulation order by $\le 10^{-5}$ from unsplit $T=1$ decode, rare logit near-ties can alter greedy trajectories (observed in the live 2$\times$2 cohort between \texttt{ts=0} and \texttt{ts=512}, while all \qval{spec_nonbase_trials} speculative trials and all 20 fixed-transcript turns stayed bit-identical).
+  \item \textbf{Workspace code execution boundary:} Even with arbitrary shell disabled by default in \texttt{q4m\_broker.py}, running locally registered test commands executes code inside the target repository; untrusted repositories require OS-level sandboxing or manual verification.
 \end{enumerate}
 
 % =============================================================================
 \section{Conclusion}
 \label{sec:conclusion}
 
-\texttt{qwen4-metal} and \texttt{q4m-agent} run 56.8B-parameter \texttt{qwen4exp} text checkpoints across a 32\,GiB M1 Max, 48\,GiB M4 Pro, and 96\,GiB M3 Ultra with zero external runtime dependencies and 0\,MiB default Engram RAM. Direct \texttt{F\_NOCACHE} streaming (0\,bytes of Engram writes), a 20\,KiB 4-slot indexer ring with FP4 KV storage, small-batch verify kernel dispatch, per-step recurrent state snapshots, and pre-assistant \texttt{turn\_snap} checkpointing address the five bottlenecks described in Section~\ref{sec:intro}. All code, tests, anonymized telemetry, and figure scripts are archived in \texttt{calgulbenkian/qwen4-metal}.
+\texttt{qwen4-metal}, its descriptor-relative broker and agent controller, and \texttt{Qwen4 Metal.app} run 56.8B-parameter \texttt{qwen4exp} text checkpoints across a 32\,GiB M1 Max, 48\,GiB M4 Pro, and 96\,GiB M3 Ultra with zero external runtime dependencies and 0\,MiB persistent Engram RAM by default. Direct \texttt{F\_NOCACHE} streaming (0\,bytes of Engram writes), a 20\,KiB 4-slot indexer ring with NVFP4-style KV and radix sparse selection, fused Metal kernels with pre-load working-set admission, bounded streaming perplexity, $O(1)$-in-context speculative rollback, and pre-assistant \texttt{turn\_snap} checkpointing enable genuinely populated 128K-token inference on a 32\,GiB laptop (\qval{lc_m1_128k_dec}\,tok/s at \qval{lc_m1_128k_peak_gib}\,GiB peak) and \qval{ft_st_wall_sp}--\qval{ft_m4_wall_sp} unconfounded multi-turn prefix reuse speedups. All code, tests, anonymized telemetry, fail-closed validation scripts, and figure generators are archived in \texttt{calgulbenkian/qwen4-metal}.
 
 \paragraph{AI-Assistance Disclosure.}
 Per arXiv authorship transparency guidelines, AI coding and review assistants were used for kernel implementation, test authoring, benchmark scripting, and manuscript drafting and auditing under the author's direction. The author takes responsibility for all code, measurements, and claims.
@@ -477,13 +559,14 @@ Per arXiv authorship transparency guidelines, AI coding and review assistants we
 \section{Reproducibility Artifact Map and Commands}
 \label{sec:appendix}
 
-Source code, \texttt{Makefile}, test suites (\path{tests/}), agent harness (\path{tools/q4m_agent.py}), benchmark runner (\path{benchmarks/run_suite.py}), anonymized 3-Mac telemetry and \texttt{make test} logs (\path{benchmarks/results/}), and figure scripts (\path{paper/generate_figures.py}) reside in \texttt{calgulbenkian/qwen4-metal}. GGUF weights are not committed.
+Source code (\path{src/}, \path{tools/}, \path{app/}), \texttt{Makefile}, test suites (\path{tests/}, \path{app/Tests/}), benchmark runners (\path{benchmarks/run_suite.py}, \path{benchmarks/run_agent_ablation.py}), fresh 3-Mac telemetry and \texttt{manifest.json} (\path{benchmarks/results/}), historical \texttt{c16aab2}/\texttt{377e035} baselines (\path{benchmarks/results/archive_c16aab2/}), and fail-closed paper scripts (\path{paper/fill_tables.py}, \path{paper/generate_figures.py}) reside in \texttt{calgulbenkian/qwen4-metal}. GGUF weights are not committed.
 
 \begin{itemize}
-  \item \textbf{Build and parity suite (commit \texttt{c16aab2}):} \texttt{make clean \&\& make \&\& make test}. Per-host logs: \path{benchmarks/results/test_logs/m3_ultra_make_test.log}, \path{m4_pro_make_test.log}, and \path{m1_max_make_test.log}.
-  \item \textbf{3-Mac benchmark sweep (commit \texttt{c16aab2}):} \texttt{python3} \path{benchmarks/run_suite.py} \texttt{-{}-model <gguf>} \texttt{-{}-profile <studio|macbook|m1-32gb>} \texttt{-{}-exp kvram,ctx,ssd,ppl,spec} \texttt{-{}-out} \path{benchmarks/results/<host>}. Raw artifacts: \path{studio_m3ultra}, \path{macbook_m4pro}, \path{macbook_m1max}, and \path{macbook_m1max_ppl}.
-  \item \textbf{Live \texttt{q4m-agent} dogfood (commit \texttt{377e035}):} Archived under \path{benchmarks/results/} (\path{m2_agent_dogfood_m4pro_before_turnsnap.json}, \path{m2_agent_dogfood_m4pro_after_turnsnap.json}, and \path{m2_agent_dogfood_m4pro_after_srv.log}).
-  \item \textbf{Paper regeneration:} \texttt{uv run -{}-no-project -{}-with matplotlib -{}-with numpy python3} \path{paper/generate_figures.py} followed by \texttt{tectonic} \path{paper/main.tex}.
+  \item \textbf{Build and full parity suite:} \texttt{make clean \&\& make \&\& make app \&\& make test}. Per-host logs: \path{benchmarks/results/test_logs/m3_ultra_make_test.log} (16,600 C++ / 153 Swift / 34 Python), \path{m4_pro_make_test.log} (16,599 / 153 / 34), and \path{m1_max_make_test.log} (16,599 / 153 / 34).
+  \item \textbf{Studio M3 Ultra suite:} \texttt{python3} \path{benchmarks/run_suite.py} with \texttt{-{}-profile studio -{}-ctx-kv-modes nvfp4,f32 -{}-ple-gguf <q8\_ple> -{}-mtp-model <mtp\_gguf> -{}-ppl-file <wikitext2> -{}-exp ctx,kvram,longctx,ssd,ppl,longppl,spec -{}-repeats 3}.
+  \item \textbf{M4 Pro and M1 Max suites:} Full per-host CLI commands, SHA-256 artifact hashes, and binary provenance are recorded verbatim in \path{benchmarks/results/manifest.json} and \path{benchmarks/README.md}.
+  \item \textbf{Controlled agent ablations:} \texttt{python3} \path{benchmarks/run_agent_ablation.py} \texttt{-{}-model <gguf> -{}-profile <studio|macbook> -{}-turns 10 -{}-out} \path{benchmarks/results/agent_ablation_<host>.json}.
+  \item \textbf{Fail-closed paper regeneration:} \texttt{python3} \path{paper/fill_tables.py}, followed by \texttt{uv run -{}-no-project -{}-with matplotlib -{}-with numpy python3} \path{paper/generate_figures.py}, followed by \texttt{tectonic} \path{paper/main.tex}.
 \end{itemize}
 
 {\footnotesize

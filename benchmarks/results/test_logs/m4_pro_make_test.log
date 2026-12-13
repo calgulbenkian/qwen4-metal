@@ -1,21 +1,69 @@
+/usr/bin/clang++ -std=c++20 -O3 -Wall -Wextra -Werror -Isrc -ObjC++ -fobjc-arc tests/test_smoke.mm build/dequant.o build/engram.o build/gguf.o build/json.o build/metal_shaders.o build/profiles.o build/sampler.o build/speculative.o build/tokenizer.o build/ui_html.o -framework Metal -framework Foundation -o build/test_smoke
+/usr/bin/clang++ -std=c++20 -O3 -Wall -Wextra -Werror -Isrc -MMD -MP -MF build/test_slice1.d tests/test_slice1.cpp build/dequant.o build/engram.o build/gguf.o build/json.o build/metal_shaders.o build/profiles.o build/sampler.o build/speculative.o build/tokenizer.o build/ui_html.o -o build/test_slice1
+/usr/bin/clang++ -std=c++20 -O3 -Wall -Wextra -Werror -Isrc -ObjC++ -fobjc-arc -MMD -MP -MF build/test_slice2.d tests/test_slice2.mm build/dequant.o build/engram.o build/gguf.o build/json.o build/metal_shaders.o build/profiles.o build/sampler.o build/speculative.o build/tokenizer.o build/ui_html.o build/metal_ctx.o build/metal_ops.o build/qwen4_model.o -framework Metal -framework Foundation -o build/test_slice2
+/usr/bin/clang++ -std=c++20 -O3 -Wall -Wextra -Werror -Isrc -ObjC++ -fobjc-arc -MMD -MP -MF build/test_slice3.d tests/test_slice3.mm build/dequant.o build/engram.o build/gguf.o build/json.o build/metal_shaders.o build/profiles.o build/sampler.o build/speculative.o build/tokenizer.o build/ui_html.o build/metal_ctx.o build/metal_ops.o build/qwen4_model.o -framework Metal -framework Foundation -o build/test_slice3
+/usr/bin/clang++ -std=c++20 -O3 -Wall -Wextra -Werror -Isrc -ObjC++ -fobjc-arc -MMD -MP -MF build/test_slice4.d tests/test_slice4.mm build/dequant.o build/engram.o build/gguf.o build/json.o build/metal_shaders.o build/profiles.o build/sampler.o build/speculative.o build/tokenizer.o build/ui_html.o build/metal_ctx.o build/metal_ops.o build/qwen4_model.o build/server.o -framework Metal -framework Foundation -o build/test_slice4
+/usr/bin/clang++ -std=c++20 -O3 -Wall -Wextra -Werror -Isrc -ObjC++ -fobjc-arc -MMD -MP -MF build/test_slice5.d tests/test_slice5.mm build/dequant.o build/engram.o build/gguf.o build/json.o build/metal_shaders.o build/profiles.o build/sampler.o build/speculative.o build/tokenizer.o build/ui_html.o build/metal_ctx.o build/metal_ops.o build/qwen4_model.o build/server.o -framework Metal -framework Foundation -o build/test_slice5
+/usr/bin/clang++ -std=c++20 -O3 -Wall -Wextra -Werror -Isrc -ObjC++ -fobjc-arc -MMD -MP -MF build/test_slice7.d tests/test_slice7.mm build/dequant.o build/engram.o build/gguf.o build/json.o build/metal_shaders.o build/profiles.o build/sampler.o build/speculative.o build/tokenizer.o build/ui_html.o build/metal_ctx.o build/metal_ops.o build/qwen4_model.o build/server.o -framework Metal -framework Foundation -o build/test_slice7
+/usr/bin/clang++ -std=c++20 -O3 -Wall -Wextra -Werror -Isrc -ObjC++ -fobjc-arc -MMD -MP -MF build/test_slice8.d tests/test_slice8.mm build/dequant.o build/engram.o build/gguf.o build/json.o build/metal_shaders.o build/profiles.o build/sampler.o build/speculative.o build/tokenizer.o build/ui_html.o build/metal_ctx.o build/metal_ops.o build/qwen4_model.o build/server.o -framework Metal -framework Foundation -o build/test_slice8
+/usr/bin/clang++ -std=c++20 -O3 -Wall -Wextra -Werror -Isrc -ObjC++ -fobjc-arc -MMD -MP -MF build/test_slice9.d tests/test_slice9.mm build/dequant.o build/engram.o build/gguf.o build/json.o build/metal_shaders.o build/profiles.o build/sampler.o build/speculative.o build/tokenizer.o build/ui_html.o build/metal_ctx.o build/metal_ops.o build/qwen4_model.o build/server.o -framework Metal -framework Foundation -o build/test_slice9
+/usr/bin/clang++ -std=c++20 -O3 -Wall -Wextra -Werror -Isrc -ObjC++ -fobjc-arc -MMD -MP -MF build/test_slice10.d tests/test_slice10.mm build/dequant.o build/engram.o build/gguf.o build/json.o build/metal_shaders.o build/profiles.o build/sampler.o build/speculative.o build/tokenizer.o build/ui_html.o build/metal_ctx.o build/metal_ops.o build/qwen4_model.o build/server.o -framework Metal -framework Foundation -o build/test_slice10
+/usr/bin/clang++ -std=c++20 -O3 -Wall -Wextra -Werror -Isrc -ObjC++ -fobjc-arc -MMD -MP -MF build/test_slice12a.d tests/test_slice12a.mm build/dequant.o build/engram.o build/gguf.o build/json.o build/metal_shaders.o build/profiles.o build/sampler.o build/speculative.o build/tokenizer.o build/ui_html.o build/metal_ctx.o build/metal_ops.o build/qwen4_model.o build/server.o -framework Metal -framework Foundation -o build/test_slice12a
+/usr/bin/clang++ -std=c++20 -O3 -Wall -Wextra -Werror -Isrc -ObjC++ -fobjc-arc -MMD -MP -MF build/test_slice12b.d tests/test_slice12b.mm build/dequant.o build/engram.o build/gguf.o build/json.o build/metal_shaders.o build/profiles.o build/sampler.o build/speculative.o build/tokenizer.o build/ui_html.o build/metal_ctx.o build/metal_ops.o build/qwen4_model.o build/server.o -framework Metal -framework Foundation -o build/test_slice12b
+/usr/bin/clang++ -std=c++20 -O3 -Wall -Wextra -Werror -Isrc -ObjC++ -fobjc-arc -MMD -MP -MF build/test_slice12c.d tests/test_slice12c.mm build/dequant.o build/engram.o build/gguf.o build/json.o build/metal_shaders.o build/profiles.o build/sampler.o build/speculative.o build/tokenizer.o build/ui_html.o build/metal_ctx.o build/metal_ops.o build/qwen4_model.o build/server.o -framework Metal -framework Foundation -o build/test_slice12c
 check-no-mmap: PASS
 check-headers: PASS
-python3 -m unittest -v tests/test_q4m_agent.py
-test_auto_continue_on_length_and_cmd_timeout (tests.test_q4m_agent.TestAgentEndToEndMock) ... ok
-test_plan_verify_repair_and_auto_compact_loop (tests.test_q4m_agent.TestAgentEndToEndMock) ... ok
+python3 -m unittest -v tests/test_q4m_agent.py tests/test_q4m_broker.py
+test_edit_file_sandbox_and_uniqueness (tests.test_q4m_agent.TestAgentEndToEndMock) ... ok
+test_shell_shim_and_string_files_plan (tests.test_q4m_agent.TestAgentEndToEndMock) ... ok
+test_control_fd_eof_cancels_running_command (tests.test_q4m_agent.TestController) ... ok
+test_cooperative_cancel_during_command (tests.test_q4m_agent.TestController) ... ok
+test_decline (tests.test_q4m_agent.TestController) ... ok
+test_default_denies_shell_scope_and_stale_pass (tests.test_q4m_agent.TestController) ... ok
+test_dependency_gating_and_prose (tests.test_q4m_agent.TestController) ... ok
+test_duplicate_loop_breaker_missing_files_and_final_repair (tests.test_q4m_agent.TestController) ... ok
+test_failed_task_reconciled_only_after_repair (tests.test_q4m_agent.TestController) ... ok
+test_later_edit_invalidates_earlier_task (tests.test_q4m_agent.TestController) ... ok
+test_length_then_failed_verification_and_fix (tests.test_q4m_agent.TestController) ... ok
+test_no_fallback_recovery_disables_text_tool_recovery (tests.test_q4m_agent.TestController) ... ok
+test_plan_validation (tests.test_q4m_agent.TestController) ... ok
+test_predictive_compaction_preserves_state_and_history (tests.test_q4m_agent.TestController) ... ok
+test_private_cli_events_and_approval (tests.test_q4m_agent.TestController) ... ok
+test_repair_caps_and_repeat (tests.test_q4m_agent.TestController) ... ok
+test_repeated_failure_stops_repair (tests.test_q4m_agent.TestController) ... ok
+test_snapshot_pressure_and_health_fallback (tests.test_q4m_agent.TestController) ... ok
+test_tokenize_legacy_only_and_cap_feedback (tests.test_q4m_agent.TestController) ... ok
+test_workbench_reviewed_plan (tests.test_q4m_agent.TestController) ... ok
+test_workbench_scope_and_concurrent_change (tests.test_q4m_agent.TestController) ... ok
 test_extract_fallback_tool_calls_recovers_unclosed_tag (tests.test_q4m_agent.TestSandboxAndURL) ... ok
 test_extract_plan_tasks_strips_think_and_parses_json (tests.test_q4m_agent.TestSandboxAndURL) ... ok
 test_loopback_enforced_by_default (tests.test_q4m_agent.TestSandboxAndURL) ... ok
 test_workspace_sandbox_blocks_traversal_symlinks_and_git (tests.test_q4m_agent.TestSandboxAndURL) ... ok
+test_zero_mutation_matrix (tests.test_q4m_agent.TestSandboxAndURL) ... ok
+test_atomic_mode_and_noop (tests.test_q4m_broker.TestBroker) ... ok
+test_bounded_output_and_signature (tests.test_q4m_broker.TestBroker) ... ok
+test_confined_descriptors (tests.test_q4m_broker.TestBroker) ... ok
+test_fixed_argv_environment_and_evidence (tests.test_q4m_broker.TestBroker) ... ok
+test_group_timeout_and_cancel (tests.test_q4m_broker.TestBroker) ... ok
+test_kill_group_exited_unreaped_leader (tests.test_q4m_broker.TestBroker) ... ok
+test_stale_and_ambiguous (tests.test_q4m_broker.TestBroker) ... ok
+test_streaming_range_and_cache (tests.test_q4m_broker.TestBroker) ... ok
 
 ----------------------------------------------------------------------
-Ran 6 tests in 2.125s
+Ran 34 tests in 15.453s
 
 OK
+./app/build_app.sh
+build/Qwen4 Metal.app/Contents/Info.plist: OK
+./app/build_app.sh test
+Host and structurer checks 18
+Decompiler checks 117
+Live subprocess checks 18
+test_app: PASS (153 checks)
 ./build/test_smoke
 test_smoke: PASS on Apple M4 Pro (64 elements)
 ./build/test_slice1 ./build/qwen4-metal
-test_slice1 (tmp <tmp>)
+test_slice1 (tmp /var/folders/rk/0nrcksn14pj5ny15jhgj2c600000gn/T//q4m_slice1_l1YG1v)
   gguf: type traits                            ok
   gguf: valid single file + accessors          ok
   gguf: alignment                              ok
@@ -87,7 +135,7 @@ test_slice3
   model: prefill+decode == step-by-step, ubatch            ok
   model: unload frees all, reload, guards                  ok
   cli: --prompt / --chat / sampling / guardrails           ok
-test_slice3: PASS (380 checks)
+test_slice3: PASS (375 checks)
 ./build/test_slice4 ./build/qwen4-metal
 test_slice4
   profiles: macbook / m1-32gb / studio + fail closed           ok
@@ -110,7 +158,7 @@ test_slice4
   serve: zero prompt logging (canary)                          ok
   serve: no prompt text in captured stderr                     ok
   cli: --serve SIGTERM / SIGINT clean exit + precedence        ok
-test_slice4: PASS (616 checks)
+test_slice4: PASS (618 checks)
 ./build/test_slice5 ./build/qwen4-metal
 test_slice5
   device: Apple M4 Pro
@@ -134,10 +182,10 @@ test_slice5
   model: slice 3 mid-prefill budget guard                  ok
   profiles: calibrated floors + host RAM probe             ok
   ui: max_tokens 4096 default, selector, cutoff            ok
-test_slice5: PASS (3082 checks)
+test_slice5: PASS (3080 checks)
 ./build/test_slice7 ./build/qwen4-metal
 test_slice7
-    UI behavior under JavaScriptCore: 26 checks
+    UI behavior under JavaScriptCore: 32 checks
   ui: audit + auto-reset/80%/Continue/Handoff (jsc)        ok
   tools: format_chat_with_tools template                   ok
   tools: parse_assistant_output JSON/XML/malformed         ok
@@ -147,7 +195,7 @@ test_slice7
     parallel gather: 256 rows over 8 threads (hardware_concurrency 14)
   engram: parallel gather_rows + opt-in row cache          ok
   serve: /v1/models, tools, prefix reuse, cache            ok
-test_slice7: PASS (469 checks)
+test_slice7: PASS (475 checks)
 ./build/test_slice8 ./build/qwen4-metal
 test_slice8
   types: KvCacheType names / parse / bytes, FP16 + E2M1 reference ok
@@ -196,17 +244,17 @@ test_slice9
     --ppl: nll 5.734763 (FP64 model 5.734763), ppl 309.4397
   6 --ppl CLI vs FP64 cross-entropy + fail-closed          ok
   6 --ple-gguf CLI / --inspect / /health                   ok
-    bench narrow-K BF16 256->8192 (T=1)          before      7.78 us  after      7.67 us  speedup  1.01x  (weights 547.1 GB/s after)
-    bench split-8 BF16 8192->260 (T=1)           before      7.19 us  after      6.46 us  speedup  1.11x  (weights 659.0 GB/s after)
-    bench split-8 Q4_K 8192->260 (T=1)           before     13.72 us  after      9.35 us  speedup  1.47x  (weights 128.2 GB/s after)
-    bench Q6_K vectorized 2048->248320 (T=1)     before   1869.70 us  after   1844.58 us  speedup  1.01x  (weights 226.2 GB/s after)
-    bench mm_sg Q4_K 2048->8192 (T=64)           before   1648.82 us  after    489.82 us  speedup  3.37x  (weights 19.3 GB/s after)
-    bench mm_sg Q4_K 2048->8192 (T=256)          before   6529.34 us  after   1871.06 us  speedup  3.49x  (weights 5.0 GB/s after)
+    bench narrow-K BF16 256->8192 (T=1)          before      8.00 us  after      7.89 us  speedup  1.01x  (weights 531.7 GB/s after)
+    bench split-8 BF16 8192->260 (T=1)           before      7.33 us  after      6.50 us  speedup  1.13x  (weights 655.3 GB/s after)
+    bench split-8 Q4_K 8192->260 (T=1)           before     11.70 us  after      9.51 us  speedup  1.23x  (weights 126.0 GB/s after)
+    bench Q6_K vectorized 2048->248320 (T=1)     before   1866.40 us  after   1841.30 us  speedup  1.01x  (weights 226.6 GB/s after)
+    bench mm_sg Q4_K 2048->8192 (T=64)           before   1647.36 us  after    489.91 us  speedup  3.36x  (weights 19.3 GB/s after)
+    bench mm_sg Q4_K 2048->8192 (T=256)          before   6523.65 us  after   1854.75 us  speedup  3.52x  (weights 5.1 GB/s after)
   bench: new kernels vs the kernels they replace           ok
-test_slice9: PASS (3122 checks)
+test_slice9: PASS (3126 checks)
 ./build/test_slice10 ./build/qwen4-metal
 test_slice10
-    NgramDrafter at 16K+ tokens: 0.030 us per push + draft(8), 0.001 us per push, 2.3 MB fixed
+    NgramDrafter at 16K+ tokens: 0.147 us per push + draft(8), 0.009 us per push, 2.3 MB fixed
   3 NgramDrafter: longest / recent / periodic / window / us ok
   4 spec_verify_step greedy == Sampler + fail-closed       ok
     MC delta draft (top-1)                      TV 0.00592 (N=50000)
@@ -218,6 +266,7 @@ test_slice10
     MC MTP chain token 1                        TV 0.00598 (N=50000)
     MC Sampler::sample reference                TV 0.00615 (N=50000)
   4 spec_verify_step 50K-trial Monte Carlo TV < 0.015      ok
+  4 adaptive N-gram backoff / recovery + 0-diff parity     ok
   device: Apple M4 Pro
   1 inventory: 5 pinned lists + 4 spec kernels             ok
     kernel_gdn_recurrence_snap: snapshots == plain-kernel bits, FP64 max_abs_err 3.736e-08
@@ -230,18 +279,47 @@ test_slice10
     nvfp4 rollback: a>=1 max diff 0.000e+00 (bit-identical), a=0 max diff 0.000e+00
   2 rollback a=0..4 x n_past%4=0..3, F32/F16/NVFP4         ok
   2 verify_pending fail-closed guards                      ok
-    --spec-ngram 4 (in process, 32 tokens): drafted=23 accepted=4 rate=17.4% verify_steps=6, 0 token diffs
-    CLI --spec-ngram 4: 145 identical stdout bytes, drafted=26 accepted=5
+    --spec-ngram 4 (in process, 32 tokens): drafted=14 accepted=3 rate=21.4% verify_steps=6, 0 token diffs
+    CLI --spec-ngram 4: 145 identical stdout bytes, drafted=12 accepted=3
   5 e2e greedy 0-diff --spec-ngram (engine + CLI)          ok
   6 MTP load / unload / fail-closed                        ok
     MTP blk.4 vs FP64: step0 4.030e-07, chained step1 2.620e-07, after commit 1.828e-07 / 2.209e-07 (base hidden 1.192e-06)
   6 MTP draft step vs FP64 reference + rollback            ok
-    --spec-mtp 2: drafted=59 accepted=0 rate=0.0% verify_steps=30
-    hybrid --spec-ngram 4 --spec-mtp 2: drafted=64 accepted=3 rate=4.7% verify_steps=27 (ngram steps 7, mtp steps 20)
+    --spec-mtp 2: drafted=16 accepted=0 rate=0.0% verify_steps=8
+    hybrid --spec-ngram 4 --spec-mtp 2: drafted=18 accepted=2 rate=11.1% verify_steps=8 (ngram steps 2, mtp steps 6)
   6 MTP e2e greedy 0-diff --spec-mtp 2 + hybrid            ok
   7 CLI --spec-ngram / --spec-mtp validation               ok
-    /health: spec_drafted 53 (ngram) / 325 (hybrid); replies byte-identical
+    /health: spec_drafted 18 (ngram) / 45 (hybrid); replies byte-identical
   7 /health spec fields + server parity                    ok
   7 --ppl out-of-vocabulary target fails closed            ok
-  report: MC TV max 0.00710 | MTP vs FP64 max 4.030e-07 | rollback a>=1 max 0.000e+00, a=0 max 0.000e+00 over 60 cases (a=0 compact KV byte diffs 0) | ngram 0.030 us
-test_slice10: PASS (1506 checks)
+  report: MC TV max 0.00710 | MTP vs FP64 max 4.030e-07 | rollback a>=1 max 0.000e+00, a=0 max 0.000e+00 over 60 cases (a=0 compact KV byte diffs 0) | ngram 0.147 us
+test_slice10: PASS (1551 checks)
+./build/test_slice12a ./build/qwen4-metal
+  XNU queues and Studio floor                              ok
+    UI behavior under JavaScriptCore: 32 checks
+  handoff safety, failed reset and SSE EOF                 ok
+  allocation floor and scratch lifetimes                   ok
+  QSA selection boundaries and serial scratch              ok
+  inline GDN snapshot params                               ok
+  generation IDs, incomplete tools and chat validation     ok
+  tokenizer and stop IDs on reload                         ok
+  prefix and turn snapshot RAM boundaries                  ok
+  state-only prefill, MTP and cancellation                 ok
+test_slice12a: PASS (1658 checks)
+./build/test_slice12b ./build/qwen4-metal
+  pinned inventories and Slice 12B pipelines               ok
+  bounded candidates vs full softmax                       ok
+  committed acceptance, phase costs and cooldown           ok
+  persistent workers, errors and drain                     ok
+  HC post-projection, GDN norm and dk128                   ok
+  radix selection, pair packing and sparse QSA             ok
+  streamed FP64, strided CLI and cancellation              ok
+  working set preflight and post-weight floor              ok
+  Engram overlap, MTP cache sync and rollback              ok
+  loopback snapshot and RAM telemetry                      ok
+test_slice12b: PASS (1817 checks)
+./build/test_slice12c ./build/qwen4-metal
+  inherited authentication and readiness                   ok
+  snapshot estimates                                       ok
+  token counts, chat continuity and split avoidance        ok
+test_slice12c: PASS (130 checks)
