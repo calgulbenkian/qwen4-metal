@@ -22,6 +22,59 @@ class TestBroker(unittest.TestCase):
         self.b = WorkspaceBroker(tmp.name, max_read_bytes=32, max_output_bytes=256)
         self.addCleanup(self.b.close)
 
+    def test_sandbox_fails_closed(self):
+        self.assertFalse(self.b.sandbox)
+        for target, value in (("sys.platform", "linux"), ("os.path.isfile", False), ("os.access", False)):
+            with patch(target, value if target == "sys.platform" else lambda *_: False), self.assertRaises(ValueError):
+                WorkspaceBroker(self.root, sandbox=True)
+        import q4m_broker
+        for char in ("\0", "\n", "\r", "\x1f", "\x7f"):
+            for index in range(3):
+                paths = [str(self.root)] * 3
+                paths[index] += char
+                with self.assertRaises(ValueError):
+                    q4m_broker._sandbox_profile(*paths)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS Seatbelt")
+    def test_sandbox_commands(self):
+        work = self.root / 'a "quoted" \\ folder'
+        work.mkdir()
+        (work / "test_local.py").write_text(
+            "import os, pathlib, unittest\n"
+            "class TestLocal(unittest.TestCase):\n"
+            "    def test_write(self):\n"
+            "        pathlib.Path('ok').write_text('ok')\n"
+            "        pathlib.Path(os.environ['TMPDIR'], 'temp').write_text('ok')\n")
+        outside = self.root / "outside"
+        home = self.root / "fixture"
+        (home / ".ssh").mkdir(parents=True)
+        (home / ".ssh/example").write_text("fixture")
+        with patch("q4m_broker._sandbox_home", return_value=str(home)), \
+                WorkspaceBroker(work, sandbox=True, allow_unsafe_shell=True) as b:
+            result = b.run_verify("unittest")
+            self.assertTrue(result["passed"], result)
+            self.assertEqual((work / "ok").read_text(), "ok")
+            self.assertTrue(b.run_cmd("echo ok > shell")["passed"])
+            self.assertFalse(b.run_cmd("echo denied > ../outside")["passed"])
+            for name, code in [
+                    ("write", "open('../outside', 'w')"),
+                    ("read", "open('../fixture/.ssh/example')"),
+                    ("loopback", "import socket; socket.create_connection(('127.0.0.1', 1), .5)"),
+                    ("outbound", "import socket; socket.create_connection(('192.0.2.1', 80), .5)")]:
+                b.register(VerifyCommand(name, [sys.executable, "-c", code]))
+                result = b.run_verify(name)
+                self.assertFalse(result["passed"], result)
+                self.assertIn("PermissionError", result["output"])
+            self.assertFalse(outside.exists())
+        # Even if the workspace is the real home directory, credential dirs stay non-writable.
+        with patch("q4m_broker._sandbox_home", return_value=str(home)), \
+                WorkspaceBroker(home, sandbox=True) as hb:
+            hb.register(VerifyCommand("ssh_write", [sys.executable, "-c", "open('.ssh/pwn', 'w')"]))
+            r = hb.run_verify("ssh_write")
+            self.assertFalse(r["passed"], r)
+            self.assertIn("PermissionError", r["output"])
+            self.assertFalse((home / ".ssh/pwn").exists())
+
     def test_confined_descriptors(self):
         (self.root / "dir").mkdir()
         (self.root / "dir/file").write_text("text")
@@ -132,9 +185,11 @@ class TestBroker(unittest.TestCase):
         for cancel in (False, True):
             child = ("import signal,time; signal.signal(signal.SIGTERM,signal.SIG_IGN);"
                      "open('ready','w').close();time.sleep(.8);open('escaped','w').close()")
-            script = "import subprocess,sys;subprocess.run([sys.executable,'-c',sys.argv[1]])"
+            # Fork the grandchild directly so the 500 ms timeout does not
+            # also have to cover a second Python interpreter startup.
+            script = "import os,sys\nif os.fork(): os.wait()\nelse: exec(sys.argv[1])"
             name = "cancel" if cancel else "timeout"
-            self.b.register(VerifyCommand(name, [sys.executable, "-c", script, child],
+            self.b.register(VerifyCommand(name, [sys.executable, "-S", "-c", script, child],
                                           timeout_s=5 if cancel else .5))
             ready = self.root / "ready"
             self.b.cancelled = lambda: cancel and ready.exists()

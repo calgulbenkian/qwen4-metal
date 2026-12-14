@@ -33,6 +33,20 @@ bool mul_mat_supported(GGMLType type);
 bool mul_mat(MetalContext& ctx, GGMLType wtype, MetalBinding W, uint32_t in_dim, uint32_t out_dim, MetalBinding x,
              uint32_t T, MetalBinding y, std::string* err);
 
+// One arena allocation: descriptors, stable pair permutation and live tile count.
+// First measured win for gate/up + down including grouping on M3 Ultra.
+inline constexpr uint32_t kMoeGroupMinT = 64;
+inline constexpr uint32_t kMoeGroupTile = 8;
+struct MoeTileDesc { uint32_t expert, start, count, _pad; };
+static_assert(sizeof(MoeTileDesc) == 16);
+inline uint64_t moe_max_tiles(uint64_t pairs, uint64_t experts) {
+    const auto bound = (pairs + (experts + 1) * (kMoeGroupTile - 1)) / kMoeGroupTile;
+    return pairs < bound ? pairs : bound;
+}
+inline uint64_t moe_group_bytes(uint64_t pairs, uint64_t experts) {
+    return moe_max_tiles(pairs, experts) * sizeof(MoeTileDesc) + (pairs + 1) * sizeof(uint32_t);
+}
+
 // Indexed expert matmul over W [in_dim, out_dim, n_expert] with
 // ids [k, T] (uint32): y[(t * k + j) * out_dim + row] =
 //   sum_i W[ids[t * k + j]][row, i] * x_tj[i]
@@ -74,8 +88,8 @@ bool vec_add(MetalContext& ctx, MetalBinding a, MetalBinding b, uint32_t n, Meta
 // out = silu(gate) * up over n elements.
 bool swiglu_mul(MetalContext& ctx, MetalBinding gate, MetalBinding up, uint32_t n, MetalBinding out, std::string* err);
 
-// Router over logits [n_expert, T]: max-shifted softmax, top-k (ties to the
-// lower index), weights renormalized by their top-k sum. out_ids [k, T]
+// Router over logits [n_expert, T]: top-k (ties to the lower index),
+// then max-shifted softmax over selected logits. out_ids [k, T]
 // (uint32), out_weights [k, T]. n_expert <= 1024, 1 <= k <= min(64, n_expert).
 bool moe_router_topk(MetalContext& ctx, MetalBinding logits, uint32_t n_expert, uint32_t T, uint32_t k,
                      MetalBinding out_ids, MetalBinding out_weights, std::string* err);

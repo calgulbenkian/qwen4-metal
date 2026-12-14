@@ -70,8 +70,8 @@
 //      mtp_draft_step() runs [enorm(e) | hnorm(h)] -> eh_proj -> blk.<base>
 //      -> nextn.hc_head -> output.weight at mtp_pos; its rows are tentative
 //      and rolled back (K / V, pooled blocks, tail ring from the MTP
-//      idx_chunk) by the next sync. The MTP state is not part of snapshots:
-//      restore_snapshot() restarts MTP rows at the restored n_past.
+//      idx_chunk) by the next sync. Snapshots retain the committed MTP cache
+//      and pending base hidden states, excluding tentative draft rows.
 //
 // Pure C++ header (no Objective-C).
 #pragma once
@@ -137,19 +137,22 @@ struct EngineSnapshot {
     std::vector<float> data;       // every FP32 state segment, in layer order
     std::vector<uint8_t> kv_bytes; // compact (F16 / NVFP4) QSA k / v / idx_pool segments, in layer order
 
+    bool has_mtp = false;
+    uint32_t mtp_n = 0;
+    std::vector<int32_t> mtp_pend_tok;
+    std::vector<float> mtp_pend_h;
+    std::vector<float> mtp_data;
+    std::vector<uint8_t> mtp_kv_bytes;
+
     bool empty() const { return fingerprint == 0; }
-    // Host bytes held (data + kv_bytes + history).
+    // Host bytes held, including pending MTP inputs.
     uint64_t host_bytes() const {
-        return data.capacity() * sizeof(float) + kv_bytes.capacity() + history.capacity() * sizeof(int32_t);
+        return (data.capacity() + mtp_data.capacity() + mtp_pend_h.capacity()) * sizeof(float) +
+               kv_bytes.capacity() + mtp_kv_bytes.capacity() +
+               (history.capacity() + mtp_pend_tok.capacity()) * sizeof(int32_t);
     }
     // Frees all host memory (host_bytes() == 0 afterwards).
-    void clear() {
-        fingerprint = 0;
-        n_past = 0;
-        std::vector<int32_t>().swap(history);
-        std::vector<float>().swap(data);
-        std::vector<uint8_t>().swap(kv_bytes);
-    }
+    void clear() { *this = EngineSnapshot{}; }
 };
 
 // Which tensor layouts load() found (for diagnostics and tests).
@@ -199,7 +202,7 @@ public:
     // Exact host bytes save_snapshot() would allocate at the current n_past
     // (0 when unloaded, inside a batch, or after an error). Allocates nothing.
     uint64_t snapshot_bytes() const;
-    // Same layout at a hypothetical token count, even before prefill. Zero when unloaded.
+    // Conservative host bytes at a hypothetical token count, even before prefill. Zero when unloaded.
     uint64_t estimate_snapshot_bytes(uint32_t n_tokens) const;
 
     // Copies the current sequence state into *out (replacing its contents).

@@ -349,6 +349,7 @@ bool MetalContext::init(std::string* err, uint64_t max_gpu_bytes, uint64_t min_f
         // Slice 10 speculative-decoding kernels (their own list; the five above stay pinned).
         all_names.insert(all_names.end(), metal_spec_kernel_names().begin(), metal_spec_kernel_names().end());
         all_names.insert(all_names.end(), metal_s12b_kernel_names().begin(), metal_s12b_kernel_names().end());
+        all_names.insert(all_names.end(), metal_s13a_kernel_names().begin(), metal_s13a_kernel_names().end());
         for (const std::string& name : all_names) {
             NSString* nsname = [NSString stringWithUTF8String:name.c_str()];
             id<MTLFunction> fn = [impl->library newFunctionWithName:nsname];

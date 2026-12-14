@@ -176,6 +176,7 @@ struct GenOptions {
     bool have_port = false;
     int auth_token_fd = -1, ready_fd = -1;
     bool lazy_load = false;
+    std::optional<size_t> turn_snap_max_tokens;
     std::optional<uint64_t> turn_snap_max_host_bytes;
     // --ppl (specs/SLICE-9-PLE-ROOFLINE.md §3.3).
     std::string ppl_path;
@@ -227,6 +228,7 @@ void usage(FILE* f) {
                  "  --ready-fd N        write one JSON line after listen, then close N\n"
                  "  --port N            TCP port on 127.0.0.1 (default 8484; 0 = ephemeral)\n"
                  "  --idle-unload-sec N release the GPU after N idle seconds (0 = never)\n"
+                 "  --turn-snap-max-tokens N  per-turn snapshot token cap, 64..32768 (default 16384)\n"
                  "  --turn-snap-mb N    host RAM cap for per-turn prefix snapshots, 0..4096 MiB (0 = off, default 512)\n"
                  "  --lazy-load         start with no GPU memory; load on the first chat request\n"
                  "Generated text goes to stdout; telemetry goes to stderr. Nothing is written to disk.\n"
@@ -374,6 +376,10 @@ int parse_gen_args(int argc, char** argv, GenOptions* o) {
         } else if (a == "--idle-unload-sec") {
             if (!parse_u64_arg(val(), &u) || u > 7u * 24u * 3600u) return bad("--idle-unload-sec");
             o->overrides.idle_unload_sec = static_cast<uint32_t>(u);
+        } else if (a == "--turn-snap-max-tokens") {
+            if (!parse_u64_arg(val(), &u) || u < q4m::kPrefixMinTokens || u > q4m::kTurnSnapMaxTokensLimit)
+                return bad("--turn-snap-max-tokens (64..32768)");
+            o->turn_snap_max_tokens = static_cast<size_t>(u);
         } else if (a == "--turn-snap-mb") {
             if (!parse_u64_arg(val(), &u) || u > 4096) return bad("--turn-snap-mb (0..4096)");
             o->turn_snap_max_host_bytes = u << 20;
@@ -408,7 +414,7 @@ int parse_gen_args(int argc, char** argv, GenOptions* o) {
         return 2;
     }
     if (!o->serve && (o->have_port || o->lazy_load || o->overrides.idle_unload_sec ||
-                      o->turn_snap_max_host_bytes || o->ready_fd >= 0 || o->auth_token_fd >= 0)) {
+                      o->turn_snap_max_tokens || o->turn_snap_max_host_bytes || o->ready_fd >= 0 || o->auth_token_fd >= 0)) {
         std::fprintf(stderr, "qwen4-metal: server options apply to --serve only\n");
         return 2;
     }
@@ -655,6 +661,7 @@ int run_serve(const GenOptions& o) {
         if (!ok) return gen_fail("serve: invalid or unreadable bearer token fd");
     }
     so.idle_unload_sec = o.idle_unload_sec;
+    if (o.turn_snap_max_tokens) so.turn_snap_max_tokens = *o.turn_snap_max_tokens;
     if (o.turn_snap_max_host_bytes) so.turn_snap_max_host_bytes = *o.turn_snap_max_host_bytes;
     so.lazy_load = o.lazy_load;
     so.think = o.think;

@@ -148,9 +148,27 @@ bool mul_mat(MetalContext& ctx, GGMLType wtype, MetalBinding W, uint32_t in_dim,
                       err);
 }
 
-bool mul_mat_id(MetalContext& ctx, GGMLType wtype, MetalBinding W, uint32_t in_dim, uint32_t out_dim, uint32_t n_expert,
+namespace {
+struct MoeGroup {
+    MetalBinding pairs, tiles, meta;
+    uint32_t max_tiles = 0;
+};
+
+bool group_pairs(MetalContext& ctx, MetalBinding ids, uint32_t pairs, uint32_t experts, MoeGroup& group,
+                 std::string* err) {
+    if (!scratch(ctx, err, moe_group_bytes(pairs, experts), &group.tiles)) return false;
+    group.max_tiles = static_cast<uint32_t>(moe_max_tiles(pairs, experts));
+    group.pairs = group.tiles.at(group.max_tiles * sizeof(MoeTileDesc));
+    group.meta = group.pairs.at(pairs * sizeof(uint32_t));
+    const uint32_t p[] = {pairs, experts};
+    return ctx.encode("kernel_moe_group_pairs", {ids, group.pairs, group.tiles, group.meta}, p, sizeof(p),
+                      {1}, {256}, err);
+}
+
+bool indexed_mm(const MoeGroup* prepared, MetalContext& ctx, GGMLType wtype, MetalBinding W,
+                uint32_t in_dim, uint32_t out_dim, uint32_t n_expert,
                 MetalBinding ids, uint32_t k, MetalBinding x, bool broadcast_x, uint32_t T, MetalBinding y,
-                std::string* err) {
+                std::string* err, bool paired = false) {
     const char* sfx = metal_type_suffix(wtype);
     if (!sfx) return fail(ctx, err, std::string("mul_mat_id: unsupported weight type ") + ggml_type_name(wtype));
     if (in_dim == 0 || out_dim == 0 || n_expert == 0 || k == 0 || T == 0 || in_dim > kU32Max - kMetalChunkElems) {
@@ -164,7 +182,8 @@ bool mul_mat_id(MetalContext& ctx, GGMLType wtype, MetalBinding W, uint32_t in_d
                                   " is not a whole number of " + ggml_type_name(wtype) + " blocks");
     }
     if (!checked_mul_u64(row_bytes, out_dim, &e_bytes) || !checked_mul_u64(e_bytes, n_expert, &w_bytes) ||
-        !mul3(in_dim, broadcast_x ? T : pairs, kF, &x_bytes) || !mul3(out_dim, pairs, kF, &y_bytes)) {
+        !mul3(in_dim, broadcast_x ? T : pairs, kF, &x_bytes) ||
+        !mul3(paired ? out_dim / 2 : out_dim, pairs, kF, &y_bytes)) {
         return fail(ctx, err, "mul_mat_id: size overflow");
     }
     if (!need(ctx, err, W, w_bytes, "mul_mat_id", "W") || !need(ctx, err, ids, pairs * 4, "mul_mat_id", "ids") ||
@@ -183,6 +202,23 @@ bool mul_mat_id(MetalContext& ctx, GGMLType wtype, MetalBinding W, uint32_t in_d
     p.broadcast_x = broadcast_x ? 1u : 0u;
     p.split = metal_mat_split(in_dim);
     const MetalGrid tg{kMetalMatSimdGroups * kMetalSimdWidth, 1, 1};
+    if (paired) {
+        // W and the grid still cover both halves. Only the output stride
+        // shrinks. The TT=1 specialization ignores the two tile bindings.
+        p.out_dim = out_dim / 2;
+        return ctx.encode(std::string("pair_mv_") + sfx, {W, x, y, ids, ids, ids}, &p, sizeof(p),
+                          {ceil_div(out_dim, kMetalMvRowsPerTG / p.split), k}, tg, err);
+    }
+    MoeGroup local;
+    if (!prepared && T >= kMoeGroupMinT && n_expert <= kMetalRouterMaxExperts) {
+        if (!group_pairs(ctx, ids, static_cast<uint32_t>(pairs), n_expert, local, err)) return false;
+        prepared = &local;
+    }
+    if (prepared) {
+        return ctx.encode(std::string("mul_mm_id_grp_") + sfx,
+                          {W, x, y, prepared->pairs, prepared->tiles, prepared->meta}, &p, sizeof(p),
+                          {ceil_div(out_dim, kMetalMmRowsPerTG / p.split), prepared->max_tiles}, tg, err);
+    }
     if (T == 1) {  // decode: k pairs, 4 rows per SIMD-group
         return ctx.encode(std::string("mul_mv_id_") + sfx, {W, x, y, ids}, &p, sizeof(p),
                           MetalGrid{ceil_div(out_dim, kMetalMvRowsPerTG / p.split), static_cast<uint32_t>(pairs), 1},
@@ -191,6 +227,14 @@ bool mul_mat_id(MetalContext& ctx, GGMLType wtype, MetalBinding W, uint32_t in_d
     return ctx.encode(std::string("mul_mm_id_") + sfx, {W, x, y, ids}, &p, sizeof(p),
                       MetalGrid{ceil_div(out_dim, kMetalMmRowsPerTG / p.split), static_cast<uint32_t>(pairs), 1}, tg,
                       err);
+}
+
+}  // namespace
+
+bool mul_mat_id(MetalContext& ctx, GGMLType wtype, MetalBinding W, uint32_t in_dim, uint32_t out_dim, uint32_t n_expert,
+                MetalBinding ids, uint32_t k, MetalBinding x, bool broadcast_x, uint32_t T, MetalBinding y,
+                std::string* err) {
+    return indexed_mm(nullptr, ctx, wtype, W, in_dim, out_dim, n_expert, ids, k, x, broadcast_x, T, y, err);
 }
 
 bool dequantize_rows(MetalContext& ctx, GGMLType wtype, MetalBinding W, uint32_t in_dim, uint32_t n_rows,
@@ -413,6 +457,10 @@ bool moe_ffn_forward(MetalContext& ctx, const MoeDims& d, const MoeWeights& w, M
         return fail(ctx, err, "moe_ffn_forward: invalid dims");
     }
     const bool merged = w.gate_up_exps.buf != nullptr;
+    // Decode won on both measured formats. Keep verification and grouped
+    // prefill separate: the paired epilogue did not win consistently there.
+    const bool paired = merged && T == 1 && d.n_embd == 2048 && d.n_ff == 512 && d.k == 8 &&
+                        (w.gate_up_exps_type == GGMLType::Q4_K || w.gate_up_exps_type == GGMLType::Q6_K);
     const bool shared = d.n_ff_sh != 0;
     uint64_t logit_b = 0, kt_b = 0, ff_b = 0, ff2_b = 0, routed_b = 0, sh_b = 0, emb_b = 0, tok_b = 0;
     if (!f32_bytes(ctx, err, d.n_expert, T, "moe_ffn_forward", &logit_b) ||
@@ -431,7 +479,7 @@ bool moe_ffn_forward(MetalContext& ctx, const MoeDims& d, const MoeWeights& w, M
         return false;
     }
     if (merged) {
-        if (!scratch(ctx, err, ff2_b, &gu)) return false;
+        if (!paired && !scratch(ctx, err, ff2_b, &gu)) return false;
     } else if (!scratch(ctx, err, ff_b, &g) || !scratch(ctx, err, ff_b, &u)) {
         return false;
     }
@@ -447,23 +495,25 @@ bool moe_ffn_forward(MetalContext& ctx, const MoeDims& d, const MoeWeights& w, M
           moe_router_topk(ctx, logits, d.n_expert, T, d.k, ids, wts, err))) {
         return false;
     }
-    if (merged) {
-        if (!(mul_mat_id(ctx, w.gate_up_exps_type, w.gate_up_exps, d.n_embd, 2 * d.n_ff, d.n_expert, ids, d.k, x, true,
-                         T, gu, err) &&
-              swiglu_split(ctx, gu, d.n_ff, d.k * T, h, err))) {
-            return false;
-        }
-    } else if (!(mul_mat_id(ctx, w.gate_exps_type, w.gate_exps, d.n_embd, d.n_ff, d.n_expert, ids, d.k, x, true, T, g,
-                            err) &&
-                 mul_mat_id(ctx, w.up_exps_type, w.up_exps, d.n_embd, d.n_ff, d.n_expert, ids, d.k, x, true, T, u,
-                            err) &&
-                 swiglu_mul(ctx, g, u, kt_ff, h, err))) {
+    MoeGroup group;
+    if (T >= kMoeGroupMinT && !group_pairs(ctx, ids, d.k * T, d.n_expert, group, err)) return false;
+    auto project = [&](GGMLType type, MetalBinding weight, uint32_t in, uint32_t rows,
+                       MetalBinding input, bool broadcast, MetalBinding output) {
+        return indexed_mm(group.max_tiles ? &group : nullptr, ctx, type, weight, in, rows, d.n_expert,
+                          ids, d.k, input, broadcast, T, output, err);
+    };
+    if (paired) {
+        if (!indexed_mm(nullptr, ctx, w.gate_up_exps_type, w.gate_up_exps, d.n_embd, 2 * d.n_ff, d.n_expert,
+                        ids, d.k, x, true, T, h, err, true)) return false;
+    } else if (merged) {
+        if (!project(w.gate_up_exps_type, w.gate_up_exps, d.n_embd, 2 * d.n_ff, x, true, gu) ||
+            !swiglu_split(ctx, gu, d.n_ff, d.k * T, h, err)) return false;
+    } else if (!project(w.gate_exps_type, w.gate_exps, d.n_embd, d.n_ff, x, true, g) ||
+               !project(w.up_exps_type, w.up_exps, d.n_embd, d.n_ff, x, true, u) ||
+               !swiglu_mul(ctx, g, u, kt_ff, h, err)) {
         return false;
     }
-    if (!mul_mat_id(ctx, w.down_exps_type, w.down_exps, d.n_ff, d.n_embd, d.n_expert, ids, d.k, h, false, T, routed,
-                    err)) {
-        return false;
-    }
+    if (!project(w.down_exps_type, w.down_exps, d.n_ff, d.n_embd, h, false, routed)) return false;
     if (!shared) return moe_combine_routed(ctx, routed, wts, d.n_embd, d.k, T, out, err);
     const uint32_t t_sh = static_cast<uint32_t>(sh_b / kF);
     return mul_mat(ctx, w.gate_sh_type, w.gate_sh, d.n_embd, d.n_ff_sh, x, T, sg, err) &&

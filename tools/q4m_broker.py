@@ -1,7 +1,7 @@
 """Descriptor-relative text tools and trusted local verification profiles.
 
 The file API is confined. Commands (including project tests) execute local code
-with the user's privileges and are never an OS sandbox.
+with the user's privileges unless the optional macOS sandbox is enabled.
 """
 from __future__ import annotations
 
@@ -26,6 +26,39 @@ from typing import Callable, Sequence
 _DIR = os.O_DIRECTORY | os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW
 _READ = os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW
 _SKIP = {"__pycache__", ".pytest_cache", "build", "models", "node_modules", ".venv", "venv"}
+
+
+_SANDBOX = "/usr/bin/sandbox-exec"
+
+
+def _canonical(path):
+    path = os.fsdecode(path)
+    if re.search(r"[\x00-\x1f\x7f]", path):
+        raise ValueError("control character in sandbox path")
+    real = os.path.realpath(path)
+    if re.search(r"[\x00-\x1f\x7f]", real):
+        raise ValueError("control character in resolved sandbox path")
+    return real
+
+
+def _sandbox_home():
+    # The environment's HOME may have been overridden by the caller.
+    import pwd
+    return _canonical(pwd.getpwuid(os.getuid()).pw_dir)
+
+
+def _sandbox_profile(workspace, tmp, home):
+    def subpath(path):
+        escaped = _canonical(path).replace("\\", "\\\\").replace('"', '\\"')
+        return f'(subpath "{escaped}")'
+
+    denied = " ".join(subpath(os.path.join(home, name)) for name in
+                      (".ssh", ".aws", ".gnupg", ".config/gh", ".netrc", "Library/Keychains"))
+    return (f"(version 1)\n(allow default)\n(deny network*)\n(deny file-write*)\n"
+            f"(allow file-write* {subpath(workspace)} {subpath(tmp)} "
+            '(literal "/dev/null") (literal "/dev/zero") (literal "/dev/dtracehelper"))\n'
+            f"(deny file-read* {denied})\n"
+            f"(deny file-write* {denied})")
 
 
 def path_parts(path):
@@ -90,10 +123,16 @@ class StaleRevision(RuntimeError):
 class WorkspaceBroker:
     def __init__(self, root, *, max_read_bytes=65536, max_file_bytes=4 << 20,
                  max_output_bytes=65536, cmd_timeout=60, allow_unsafe_shell=False,
-                 verify_commands=(), cancelled: Callable[[], bool] = lambda: False):
+                 sandbox: bool = False, verify_commands=(), cancelled: Callable[[], bool] = lambda: False):
         if min(max_read_bytes, max_file_bytes, max_output_bytes, cmd_timeout) <= 0:
             raise ValueError("limits must be positive")
-        self.root = os.path.realpath(root)
+        self.sandbox = sandbox
+        if sandbox:
+            if (sys.platform != "darwin" or not os.path.isfile(_SANDBOX)
+                    or not os.access(_SANDBOX, os.X_OK)):
+                raise ValueError("sandbox requires executable /usr/bin/sandbox-exec on macOS")
+            self._home = _sandbox_home()
+        self.root = _canonical(root) if sandbox else os.path.realpath(root)
         self.max_read_bytes = max_read_bytes
         self.max_file_bytes = max_file_bytes
         self.max_output_bytes = max_output_bytes
@@ -418,6 +457,11 @@ class WorkspaceBroker:
                 os.symlink(sys.executable, os.path.join(tmp, "python"))
                 path += ":" + tmp
             env = dict(PATH=path, HOME=tmp, TMPDIR=tmp, LANG="C", LC_ALL="C", PYTHONUNBUFFERED="1")
+            if self.sandbox:
+                profile = _sandbox_profile(self.root, tmp, self._home)
+                command = ["/bin/sh", "-c", argv] if shell else argv
+                argv = [_SANDBOX, "-p", profile, *command]
+                shell = False
             try:
                 proc = subprocess.Popen(argv, shell=shell, cwd=self.root, env=env,
                                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,

@@ -61,6 +61,7 @@ const std::vector<std::string>& metal_opt_kernel_names();
 const std::vector<std::string>& metal_spec_kernel_names();
 // Slice 12B fusions, compact selection, sparse attention and paired KV packing.
 const std::vector<std::string>& metal_s12b_kernel_names();
+const std::vector<std::string>& metal_s13a_kernel_names();
 
 // Kernel-name suffix for a weight format ("f32", "q4_k", ...), or nullptr if
 // the Metal matmul / dequant kernels do not support that format.

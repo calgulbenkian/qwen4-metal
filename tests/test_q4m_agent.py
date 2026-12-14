@@ -525,6 +525,19 @@ class TestController(unittest.TestCase):
             self.assertNotIn(secret, "".join(lines))
         return set(kinds)
 
+    @unittest.skipUnless(sys.platform == "darwin", "macOS Seatbelt")
+    def test_sandbox_events_and_report(self):
+        for enabled in (False, True):
+            self.state.script = [plan(TASK), reply(write("pass"), verify(), FINISH)]
+            proc, _ = self.cli(*(["--sandbox"] if enabled else []))
+            lines = proc.stdout.readlines()
+            self.check_events(lines, "verified")
+            for line in (lines[0], lines[-1]):
+                self.assertIs(json.loads(line)["data"]["sandbox"], enabled)
+            with qa.WorkspaceBroker(self.ws, sandbox=enabled) as broker:
+                agent = qa.Q4MAgent(self.client, broker, verbose=False)
+                self.assertIs(agent.tel.to_dict()["sandbox"], enabled)
+
     def test_workbench_reviewed_plan(self):
         goal = json.dumps(dict(goal="private goal", revisions={"a.py": "missing"}, commands=1, seconds=10))
         self.state.script = [reply(write("pass"), verify(), FINISH)]

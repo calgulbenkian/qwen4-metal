@@ -512,6 +512,27 @@ inline void unit_w<FMT_IQ4_XS>(device const uchar* row, uint u, thread float* w)
     }
 }
 
+// IQ4_XS T=1 decode variant reading the 16-entry LUT from threadgroup memory
+// (measured -9.4% on M1 Max, -2.2% on M4 Pro, -1.4% on M3 Ultra at T=1;
+// bit-identical to unit_w<FMT_IQ4_XS>).
+inline void unit_w_iq4_xs_tg(device const uchar* row, uint u, threadgroup const float* lut, thread float* w) {
+    const uint j = u & 15u, ib = j >> 1;
+    device const uchar* b = row + ulong(u >> 4) * 136;
+    const float d = half_at(b);
+    const uint scales_h = rd16(b + 2);
+    const int ls = int((uint(b[4 + ib / 2]) >> (4 * (ib % 2))) & 0xFu) | int(((scales_h >> (2 * ib)) & 3u) << 4);
+    const float dl = d * float(ls - 32);
+    device const uint* q = (device const uint*)(b + 8 + ib * 16 + (j & 1u) * 8);
+    for (uint h = 0; h < 2; ++h) {
+        const uint v = q[h];
+        for (uint s = 0; s < 4; ++s) {
+            const uint byte = (v >> (8 * s)) & 0xFFu;
+            w[4 * h + s] = dl * lut[byte & 0xFu];
+            w[8 + 4 * h + s] = dl * lut[byte >> 4];
+        }
+    }
+}
+
 // Single element of a float-format row (partial last unit only).
 template <int FMT>
 inline float elem_w(device const uchar* row, uint e) {
@@ -530,14 +551,19 @@ inline float dot16(thread const float* w, float4 a0, float4 a1, float4 b0, float
 
 // Lane partial sums acc[r * TT + t] = sum over this lane's units of
 // W[r0 + r, :] . x[t, :] for NR rows starting at r0 and nt <= TT tokens
-// (x points at token 0, tokens are in_dim apart). The lane walks units
+// (indexed tiles use xi[t] instead of t). The lane walks units
 // u0, u0 + ustep, ... Rows >= out_dim read the last valid row (results
 // discarded by the caller).
-template <int FMT, int NR, int TT>
-inline void rows_dot(device const uchar* W, ulong row_bytes, uint r0, uint out_dim, device const float* x,
-                     uint in_dim, uint n_units, uint nt, uint u0, uint ustep, thread float* acc) {
+template <int FMT, int NR, int TT, bool Indexed, bool Paired = false, bool TgIq4Lut = false>
+inline void rows_dot_indexed(device const uchar* W, ulong row_bytes, uint r0, uint out_dim, device const float* x,
+                             uint in_dim, uint n_units, uint nt, uint u0, uint ustep, thread float* acc,
+                             thread const uint* xi, threadgroup const float* iq_lut = nullptr) {
     device const uchar* wr[NR];
-    for (int r = 0; r < NR; ++r) wr[r] = W + ulong(min(r0 + uint(r), out_dim - 1u)) * row_bytes;
+    for (int r = 0; r < NR; ++r) {
+        const uint row = Paired ? r0 + r / 2 + (r % 2) * out_dim : r0 + r;
+        wr[r] = W + ulong(min(row, (Paired ? 2u : 1u) * out_dim - 1u)) * row_bytes;
+    }
+    if (Indexed && TT == 1) x += ulong(xi[0]) * in_dim;
     for (int i = 0; i < NR * TT; ++i) acc[i] = 0.0f;
     for (uint u = u0; u < n_units; u += ustep) {
         if (FMT > FMT_BF16 || (u + 1u) * CHUNK <= in_dim) {
@@ -548,7 +574,8 @@ inline void rows_dot(device const uchar* W, ulong row_bytes, uint r0, uint out_d
                 const float4 a0 = ld4(x + xa), a1 = ld4(x + xa + 4), b0 = ld4(x + xb), b1 = ld4(x + xb + 4);
                 for (int r = 0; r < NR; ++r) {
                     float w[CHUNK];
-                    unit_w<FMT>(wr[r], u, w);
+                    if (FMT == FMT_IQ4_XS && TgIq4Lut) unit_w_iq4_xs_tg(wr[r], u, iq_lut, w);
+                    else unit_w<FMT>(wr[r], u, w);
                     acc[r] = dot16(w, a0, a1, b0, b1, acc[r]);
                 }
             } else {
@@ -557,7 +584,7 @@ inline void rows_dot(device const uchar* W, ulong row_bytes, uint r0, uint out_d
                 for (int r = 0; r < NR; ++r) unit_w<FMT>(wr[r], u, w[r]);
                 for (int t = 0; t < TT; ++t) {
                     if (uint(t) < nt) {
-                        device const float* xt = x + ulong(t) * in_dim;
+                        device const float* xt = x + ulong(Indexed && TT > 1 ? xi[t] : uint(t)) * in_dim;
                         const float4 a0 = ld4(xt + xa), a1 = ld4(xt + xa + 4), b0 = ld4(xt + xb), b1 = ld4(xt + xb + 4);
                         for (int r = 0; r < NR; ++r) acc[r * TT + t] = dot16(w[r], a0, a1, b0, b1, acc[r * TT + t]);
                     }
@@ -571,12 +598,21 @@ inline void rows_dot(device const uchar* W, ulong row_bytes, uint r0, uint out_d
                 for (int r = 0; r < NR; ++r) {
                     const float wv = elem_w<FMT>(wr[r], e);
                     for (int t = 0; t < TT; ++t) {
-                        if (uint(t) < nt) acc[r * TT + t] = fma(wv, x[ulong(t) * in_dim + e], acc[r * TT + t]);
+                        if (uint(t) >= nt) continue;
+                        const uint token = Indexed && TT > 1 ? xi[t] : uint(t);
+                        acc[r * TT + t] = fma(wv, x[ulong(token) * in_dim + e], acc[r * TT + t]);
                     }
                 }
             }
         }
     }
+}
+
+template <int FMT, int NR, int TT>
+inline void rows_dot(device const uchar* W, ulong row_bytes, uint r0, uint out_dim, device const float* x,
+                     uint in_dim, uint n_units, uint nt, uint u0, uint ustep, thread float* acc) {
+    rows_dot_indexed<FMT, NR, TT, false>(W, row_bytes, r0, out_dim, x, in_dim, n_units, nt,
+                                         u0, ustep, acc, nullptr);
 }
 
 // Split-K reduction: every SIMD-group of the threadgroup reduces its NR * TT
@@ -613,6 +649,12 @@ kernel void kernel_mul_rows(device const uchar* W [[buffer(0)]],
                             ushort sgid [[simdgroup_index_in_threadgroup]],
                             ushort lane [[thread_index_in_simdgroup]]) {
     threadgroup float red[MAT_NSG * NR * TT];
+    threadgroup float iq_lut[16];
+    constexpr bool use_tg_iq = (FMT == FMT_IQ4_XS && TT == 1);
+    if (use_tg_iq) {
+        if (sgid == 0 && lane < 16) iq_lut[lane] = kvalues_iq4nl[lane];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     const uint split = p.split;
     const uint g = uint(sgid) / split, part = uint(sgid) % split;
     const uint r0 = (tgid.x * (MAT_NSG / split) + g) * uint(NR);
@@ -621,8 +663,9 @@ kernel void kernel_mul_rows(device const uchar* W [[buffer(0)]],
     const uint nt = active ? min(uint(TT), p.n_tok - t0) : 0u;
     float acc[NR * TT];
     if (active) {
-        rows_dot<FMT, NR, TT>(W, p.row_bytes, r0, p.out_dim, x + ulong(t0) * p.in_dim, p.in_dim, p.n_chunks, nt,
-                              part * SIMD_W + lane, split * SIMD_W, acc);
+        rows_dot_indexed<FMT, NR, TT, false, false, use_tg_iq>(W, p.row_bytes, r0, p.out_dim, x + ulong(t0) * p.in_dim,
+                                                               p.in_dim, p.n_chunks, nt, part * SIMD_W + lane,
+                                                               split * SIMD_W, acc, nullptr, use_tg_iq ? iq_lut : nullptr);
     } else {
         for (int i = 0; i < NR * TT; ++i) acc[i] = 0.0f;
     }
@@ -678,11 +721,19 @@ kernel void kernel_mul_rows_id(device const uchar* W [[buffer(0)]],
         return;
     }
     const bool active = r0 < p.out_dim;  // uniform per SIMD-group
+    threadgroup float iq_lut[16];
+    constexpr bool use_tg_iq = (FMT == FMT_IQ4_XS && NR == MV_NR);
+    if (use_tg_iq) {
+        if (sgid == 0 && lane < 16) iq_lut[lane] = kvalues_iq4nl[lane];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     const uint xi = p.broadcast_x != 0u ? pair / p.k : pair;
     float acc[NR];
     if (active) {
-        rows_dot<FMT, NR, 1>(W + ulong(e) * p.expert_bytes, p.row_bytes, r0, p.out_dim, x + ulong(xi) * p.in_dim,
-                             p.in_dim, p.n_chunks, 1u, part * SIMD_W + lane, split * SIMD_W, acc);
+        rows_dot_indexed<FMT, NR, 1, false, false, use_tg_iq>(W + ulong(e) * p.expert_bytes, p.row_bytes, r0, p.out_dim,
+                                                              x + ulong(xi) * p.in_dim, p.in_dim, p.n_chunks, 1u,
+                                                              part * SIMD_W + lane, split * SIMD_W, acc, nullptr,
+                                                              use_tg_iq ? iq_lut : nullptr);
     } else {
         for (int i = 0; i < NR; ++i) acc[i] = 0.0f;
     }
@@ -696,6 +747,108 @@ kernel void kernel_mul_rows_id(device const uchar* W [[buffer(0)]],
     }
     const float s = split_reduce<NR, 1>(acc, red, split, sgid, lane);
     if (active && part == 0u && uint(lane) < uint(NR) && r0 + uint(lane) < p.out_dim) yp[r0 + uint(lane)] = s;
+}
+
+#define MOE_GRP_TT 8
+struct MoeTileDesc { uint expert, start, count, _pad; };
+
+// One owner per bucket scans pairs in input order. No sorting atomics, CPU
+// readback or ordering dependence between threadgroups.
+kernel void kernel_moe_group_pairs(device const uint* ids [[buffer(0)]],
+                                   device uint* pairs [[buffer(1)]],
+                                   device MoeTileDesc* tiles [[buffer(2)]],
+                                   device uint* meta [[buffer(3)]],
+                                   constant uint2& p [[buffer(4)]],
+                                   uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup uint counts[1025], starts[1025], first[1025];
+    const uint n = p.x, experts = p.y;
+    for (uint e = tid; e <= experts; e += 256) {
+        uint count = 0;
+        for (uint i = 0; i < n; ++i) count += uint(min(ids[i], experts) == e);
+        counts[e] = count;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        uint pos = 0, tile = 0;
+        for (uint e = 0; e <= experts; ++e) {
+            starts[e] = pos;
+            first[e] = tile;
+            pos += counts[e];
+            tile += counts[e] / MOE_GRP_TT + uint(counts[e] % MOE_GRP_TT != 0);
+        }
+        meta[0] = tile;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint e = tid; e <= experts; e += 256) {
+        if (!counts[e]) continue;
+        uint dst = starts[e];
+        for (uint i = 0; i < n; ++i) {
+            if (min(ids[i], experts) == e) pairs[dst++] = i;
+        }
+        for (ulong j = 0; j < counts[e]; j += MOE_GRP_TT) {
+            tiles[first[e] + j / MOE_GRP_TT] = MoeTileDesc{
+                e == experts ? 0xFFFFFFFFu : e, starts[e] + uint(j), min(uint(MOE_GRP_TT), counts[e] - uint(j)), 0u};
+        }
+    }
+}
+
+// Paired maps adjacent accumulators to the gate and up halves of a
+// merged expert. TT=1 uses raw IDs without grouping.
+template <int FMT, int NR, int TT, bool Paired = false>
+kernel void kernel_mul_rows_id_grp(device const uchar* W [[buffer(0)]],
+                                   device const float* x [[buffer(1)]],
+                                   device float* y [[buffer(2)]],
+                                   device const uint* pairs [[buffer(3)]],
+                                   device const MoeTileDesc* tiles [[buffer(4)]],
+                                   device const uint* meta [[buffer(5)]],
+                                   constant MulMatParams& p [[buffer(6)]],
+                                   uint2 tgid [[threadgroup_position_in_grid]],
+                                   ushort sgid [[simdgroup_index_in_threadgroup]],
+                                   ushort lane [[thread_index_in_simdgroup]]) {
+    threadgroup float red[MAT_NSG * NR * TT];
+    if (TT > 1 && tgid.y >= meta[0]) return;
+    const MoeTileDesc tile = TT == 1 ? MoeTileDesc{pairs[tgid.y], tgid.y, 1u, 0u} : tiles[tgid.y];
+    const uint split = p.split, g = sgid / split, part = sgid % split;
+    const uint rows = Paired ? NR / 2 : NR;
+    const uint r0 = (tgid.x * (MAT_NSG / split) + g) * rows;
+    const uint nt = tile.count;
+    uint pair[TT], xi[TT];
+    for (int t = 0; t < TT; ++t) {
+        if (uint(t) < nt) {
+            pair[t] = TT == 1 ? tgid.y : pairs[tile.start + t];
+            xi[t] = p.broadcast_x ? pair[t] / p.k : pair[t];
+        }
+    }
+    if (tile.expert >= p.n_expert) {
+        if (part == 0 && lane < nt) {
+            for (uint r = r0; r < min(r0 + rows, p.out_dim); ++r)
+                y[ulong(pair[lane]) * p.out_dim + r] = NAN;
+        }
+        return;
+    }
+    float acc[NR * TT] = {};
+    if (r0 < p.out_dim) {
+        rows_dot_indexed<FMT, NR, TT, true, Paired>(W + ulong(tile.expert) * p.expert_bytes, p.row_bytes,
+            r0, p.out_dim, x, p.in_dim, p.n_chunks, nt, part * SIMD_W + lane, split * SIMD_W, acc, xi);
+    }
+    if (split == 1u) {
+        for (uint r = 0; r < rows; ++r) {
+            for (int t = 0; t < TT; ++t) {
+                if (uint(t) >= nt) continue;
+                const uint i = (Paired ? 2 * r : r) * TT + t;
+                float v = simd_sum(acc[i]);
+                if (Paired) v = silu_f(v) * simd_sum(acc[i + TT]);
+                if (lane == 0 && r0 + r < p.out_dim) y[ulong(pair[t]) * p.out_dim + r0 + r] = v;
+            }
+        }
+        return;
+    }
+    float v = split_reduce<NR, TT>(acc, red, split, sgid, lane);
+    const uint i = lane / TT, t = lane % TT;
+    const uint row = r0 + (Paired ? i / 2 : i);
+    if (Paired) v = silu_f(v) * simd_shuffle_xor(v, ushort(TT));
+    if (part == 0 && i < NR && (!Paired || i % 2 == 0) && row < p.out_dim && t < nt)
+        y[ulong(pair[t]) * p.out_dim + row] = v;
 }
 
 // Verification-only: expands rows to FP32 so tests can compare the shader
@@ -718,11 +871,13 @@ kernel void kernel_dequant(device const uchar* W [[buffer(0)]],
 
 typedef decltype(kernel_mul_rows<FMT_F32, MV_NR, 1>) mul_rows_t;
 typedef decltype(kernel_mul_rows_id<FMT_F32, MV_NR>) mul_rows_id_t;
+typedef decltype(kernel_mul_rows_id_grp<FMT_F32, MM_NR, MOE_GRP_TT>) mul_grp_t;
 typedef decltype(kernel_dequant<FMT_F32>) dequant_t;
 
 #define Q4M_INSTANTIATE(SFX, FMT)                                                                       \
     template [[host_name("mul_mm_" #SFX)]] kernel mul_rows_t kernel_mul_rows<FMT, MM_NR, MM_TT>;        \
     template [[host_name("mul_mv_" #SFX)]] kernel mul_rows_t kernel_mul_rows<FMT, MV_NR, 1>;            \
+    template [[host_name("mul_mm_id_grp_" #SFX)]] kernel mul_grp_t kernel_mul_rows_id_grp<FMT, MM_NR, MOE_GRP_TT>; \
     template [[host_name("mul_mm_id_" #SFX)]] kernel mul_rows_id_t kernel_mul_rows_id<FMT, MM_NR>;      \
     template [[host_name("mul_mv_id_" #SFX)]] kernel mul_rows_id_t kernel_mul_rows_id<FMT, MV_NR>;      \
     template [[host_name("dequant_" #SFX)]] kernel dequant_t kernel_dequant<FMT>;
@@ -738,6 +893,9 @@ Q4M_INSTANTIATE(q5_k, FMT_Q5_K)
 Q4M_INSTANTIATE(q6_k, FMT_Q6_K)
 Q4M_INSTANTIATE(iq4_nl, FMT_IQ4_NL)
 Q4M_INSTANTIATE(iq4_xs, FMT_IQ4_XS)
+
+template [[host_name("pair_mv_q4_k")]] kernel mul_grp_t kernel_mul_rows_id_grp<FMT_Q4_K, MV_NR, 1, true>;
+template [[host_name("pair_mv_q6_k")]] kernel mul_grp_t kernel_mul_rows_id_grp<FMT_Q6_K, MV_NR, 1, true>;
 )MSL";
 
 // ---------------------------------------------------------------------------
@@ -891,9 +1049,9 @@ kernel void kernel_swiglu_mul(device const float* g [[buffer(0)]], device const 
 // ---------------------------------------------------------------------------
 const char* const kSrcMoePle = R"MSL(
 // One SIMD-group per token. Lane L owns experts L, L + 32, ... (bit i of
-// `taken` marks expert L + 32 i). Max-shifted softmax over n_expert, k rounds
-// of argmax with ties broken by the lower expert index, weights renormalized
-// by their top-k sum. A NaN logit poisons the token: ids = 0xFFFFFFFF (which
+// `taken` marks expert L + 32 i). k rounds
+// of argmax with ties broken by the lower expert index, max-shifted softmax
+// over the selected logits only. A NaN logit poisons the token: ids = 0xFFFFFFFF (which
 // mul_mm_id turns into NaN outputs) and NaN weights.
 kernel void kernel_moe_router_topk(device const float* logits [[buffer(0)]],
                                    device uint* ids [[buffer(1)]],
@@ -905,14 +1063,8 @@ kernel void kernel_moe_router_topk(device const float* logits [[buffer(0)]],
     device const float* l = logits + ulong(t) * p.n_expert;
     device uint* id_out = ids + ulong(t) * p.k;
     device float* w_out = weights + ulong(t) * p.k;
-    float mx = -INFINITY;
     bool bad = false;
-    for (uint e = lane; e < p.n_expert; e += SIMD_W) {
-        const float v = l[e];
-        bad = bad || isnan(v);
-        mx = max(mx, v);
-    }
-    mx = simd_max(mx);
+    for (uint e = lane; e < p.n_expert; e += SIMD_W) bad = bad || isnan(l[e]);
     if (simd_any(bad)) {
         if (lane == 0) {
             for (uint r = 0; r < p.k; ++r) {
@@ -922,9 +1074,7 @@ kernel void kernel_moe_router_topk(device const float* logits [[buffer(0)]],
         }
         return;
     }
-    float sum = 0.0f;
-    for (uint e = lane; e < p.n_expert; e += SIMD_W) sum += precise::exp(l[e] - mx);
-    sum = simd_sum(sum);
+    float mx_sel = -INFINITY;
     uint taken = 0u;
     float sel[ROUTER_MAX_K];
     float topsum = 0.0f;
@@ -949,7 +1099,8 @@ kernel void kernel_moe_router_topk(device const float* logits [[buffer(0)]],
             }
         }
         if (bi != 0xFFFFFFFFu && lane == (bi % SIMD_W)) taken |= 1u << (bi / SIMD_W);
-        const float prob = precise::exp(bv - mx) / sum;
+        if (r == 0) mx_sel = bv;
+        const float prob = precise::exp(bv - mx_sel);
         sel[r] = prob;
         topsum += prob;
         if (lane == 0) id_out[r] = bi;
@@ -2607,6 +2758,16 @@ const char* metal_type_suffix(GGMLType type) {
         case GGMLType::IQ4_XS: return "iq4_xs";
         default: return nullptr;
     }
+}
+
+const std::vector<std::string>& metal_s13a_kernel_names() {
+    static const std::vector<std::string> names = [] {
+        std::vector<std::string> v{"kernel_moe_group_pairs", "pair_mv_q4_k", "pair_mv_q6_k"};
+        for (const char* sfx : {"f32", "f16", "bf16", "q4_0", "q5_0", "q8_0", "q4_k", "q5_k", "q6_k", "iq4_nl", "iq4_xs"})
+            v.push_back(std::string("mul_mm_id_grp_") + sfx);
+        return v;
+    }();
+    return names;
 }
 
 const std::vector<std::string>& metal_kernel_names() {

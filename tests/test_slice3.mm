@@ -1064,8 +1064,8 @@ static void test_get_rows() {
     CHECK(std::isnan(got[0]) && std::isnan(got[64]));
 }
 
-static void test_moe_merged() {
-    const uint32_t n_embd = 256, n_expert = 16, k = 4, n_ff = 256, n_ff_sh = 256, T = 3;
+static void test_moe_merged(uint32_t T) {
+    const uint32_t n_embd = 256, n_expert = 16, k = 4, n_ff = 256, n_ff_sh = 256;
     Rng r(808);
     TW router, gate, up, down, gsh, ush, dsh, sgi;
     router.make(GGMLType::F32, n_embd, n_expert, r, 0);
@@ -2568,7 +2568,7 @@ int main(int argc, char** argv) {
         });
         run_test("gather: get_rows bit-exact + hc broadcast", test_get_rows);
         run_test("hc: hc_mix merged down_inject == separate == FP64", test_hc_mix_merged);
-        run_test("moe: merged gate_up_exps + routed-only", test_moe_merged);
+        run_test("moe: merged gate_up_exps + routed-only", [] { test_moe_merged(3); });
         run_test("gdn: small (modulo map, sigmoid gate, chunks)", test_gdn_small);
         run_test("gdn: real dims 16->32 heads, 128x128 state", test_gdn_real_dims);
         run_test("gdn: fail-closed validation", test_gdn_errors);
