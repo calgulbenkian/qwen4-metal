@@ -114,7 +114,7 @@ void cli() {
         std::vector<std::string> args{g_bin, "--model", g_unmerged_path, "--serve", "--lazy-load",
                                       "--port", "0", "--profile", "macbook", "--max-ctx", "512",
                                       "--max-gpu-gb", "1", "--min-free-gb", "0",
-                                      "--turn-snap-mb", "0", "--no-adaptive-ngram",
+                                      "--turn-snap-mb", "0", "--turn-snap-max-tokens", "32768", "--no-adaptive-ngram",
                                       "--ready-fd", std::to_string(ready[1]), "--auth-token-fd", std::to_string(auth[0])};
         std::vector<char*> av;
         for (auto& arg : args) av.push_back(arg.data());
@@ -154,6 +154,7 @@ void cli() {
             const auto hresp = s7_http(port, "GET", "/health", "", "Authorization: Bearer " + token + "\r\n");
             json::Value hv;
             CHECK(hresp.status == 200 && json::parse(hresp.body, &hv, nullptr));
+            CHECK(jnum(hv.find("turn_snap_max_tokens")) == 32768);
             CHECK(hv.find("turn_snap_max_host_bytes") && jnum(hv.find("turn_snap_max_host_bytes")) == 0);
             CHECK(hv.find("spec_adaptive_ngram") && !hv.find("spec_adaptive_ngram")->as_bool());
             CHECK(hv.find("spec_cost_adaptive") && !hv.find("spec_cost_adaptive")->as_bool());

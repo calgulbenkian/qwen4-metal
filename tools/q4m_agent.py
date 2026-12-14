@@ -347,6 +347,7 @@ def validate_plan_tasks(tasks, verify_ids, default_verify_id=None):
 
 @dataclass
 class AgentTelemetry:
+    sandbox: bool = False
     tasks_total: int = 0
     tasks_completed: int = 0
     total_turns: int = 0
@@ -371,6 +372,7 @@ class AgentTelemetry:
             else 0.0
         )
         return {
+            "sandbox": self.sandbox,
             "tasks_total": self.tasks_total,
             "tasks_completed": self.tasks_completed,
             "total_turns": self.total_turns,
@@ -517,7 +519,7 @@ class Q4MAgent:
         self.plan_think = plan_think
         self.temperature = temperature
         self.verbose = verbose
-        self.tel = AgentTelemetry()
+        self.tel = AgentTelemetry(sandbox=broker.sandbox)
         self.events = events or Events()
         self.events.broker = broker
         self.control = control or Control()
@@ -1029,6 +1031,8 @@ def parse_args(argv=None):
                    help="Read a revision-bound local brief on stdin and restrict tools to its reviewed scope")
     p.add_argument("--final-verify", help="Trusted operator command parsed as fixed argv")
     p.add_argument("--verify-cmd", action="append", default=[], metavar="ID=ARGV_JSON")
+    p.add_argument("--sandbox", action="store_true",
+                   help="isolate verification and shell commands with macOS sandbox-exec")
     p.add_argument("--allow-unsafe-shell", action="store_true")
     p.add_argument("--require-approval", action="store_true")
     p.add_argument("--auth-token-fd", type=int)
@@ -1067,7 +1071,7 @@ def main(argv=None):
     events = Events(args.events_jsonl)
     status = "failed"
     control = None
-    events.emit("run.started")
+    events.emit("run.started", sandbox=args.sandbox)
     try:
         if args.require_approval and (args.control_fd is None or not args.events_jsonl):
             raise ValueError("approval requires control fd and JSONL")
@@ -1088,7 +1092,7 @@ def main(argv=None):
         for spec in args.verify_cmd:
             name, argv_json = spec.split("=", 1)
             profiles.append(VerifyCommand(name, json.loads(argv_json), name, args.cmd_timeout))
-        with WorkspaceBroker(args.workspace, verify_commands=profiles, cmd_timeout=args.cmd_timeout,
+        with WorkspaceBroker(args.workspace, sandbox=args.sandbox, verify_commands=profiles, cmd_timeout=args.cmd_timeout,
                              allow_unsafe_shell=args.allow_unsafe_shell, cancelled=control.stopped) as broker:
             agent = Q4MAgent(
                 client, broker, max_steps_per_task=args.max_steps_per_task,
@@ -1148,7 +1152,7 @@ def main(argv=None):
             print(f"Run failed ({type(exc).__name__})", file=sys.stderr)
     finally:
         try:
-            events.emit("run.finished", status=status)
+            events.emit("run.finished", status=status, sandbox=args.sandbox)
         finally:
             if control:
                 control.close()

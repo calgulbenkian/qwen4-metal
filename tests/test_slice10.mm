@@ -1125,7 +1125,8 @@ static void test_s10_mtp_load() {
     const EngineLayout& lb = plain.layout();
     CHECK(la.n_layer == 4 && la.n_attention == lb.n_attention && la.n_indexer == lb.n_indexer &&
           la.n_moe == lb.n_moe && la.merged_hc == lb.merged_hc && la.weight_bytes == lb.weight_bytes);
-    CHECK(m.state_fingerprint() == plain.state_fingerprint());
+    // Snapshot layout includes the committed MTP cache and pending inputs.
+    CHECK(m.state_fingerprint() != plain.state_fingerprint());
     // Base logits are unchanged by the MTP block.
     std::vector<float> l1, l2;
     CHECK_MSG(m.forward(g_prompt, &l1, &err, true) && plain.forward(g_prompt, &l2, &err, true), err);
@@ -1241,13 +1242,13 @@ static void test_s10_mtp_parity() {
     const double e3e = max_abs_err(d3, mt3.step(H.back(), 9, nullptr));
     CHECK_MSG(e3e <= 1e-3, "MTP after partial commit vs FP64 " + e2s(e3e));
     g_rep.mtp_err = std::max(g_rep.mtp_err, e3e);
-    // reset_state clears the MTP rows; restore_snapshot restarts them.
+    // reset_state clears the MTP rows; restore_snapshot recovers the committed prefix.
     EngineSnapshot s;
     CHECK_MSG(e3.save_snapshot(&s, &err), err);
     CHECK_MSG(e3.reset_state(&err), err);
     CHECK(e3.mtp_n_past() == 0 && !e3.mtp_draft_ready());
     CHECK_MSG(e3.restore_snapshot(s, &err), err);
-    CHECK(e3.mtp_n_past() == s.n_past && !e3.mtp_draft_ready());
+    CHECK(e3.mtp_n_past() + 1 == s.n_past && e3.mtp_draft_ready());
     const int32_t one = 5;
     CHECK_MSG(e3.forward({&one, 1}, &logits, &err), err);
     CHECK(e3.mtp_draft_ready() && e3.mtp_draft_step(4, s.n_past, true, &d3, &err));

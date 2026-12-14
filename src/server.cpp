@@ -1346,6 +1346,7 @@ struct Server::Impl {
         v.set("spec_cache_bytes", s_spec_bytes.load());
         prefix_stats.report(v, "prefix_snap");
         turn_stats.report(v, "turn_snap");
+        v.set("turn_snap_max_tokens", uint64_t(opt.turn_snap_max_tokens));
         v.set("turn_snap_max_host_bytes", opt.turn_snap_max_host_bytes);
         v.set("gpu_resident_bytes", s_gpu.load());
         v.set("max_gpu_bytes", opt.engine.max_gpu_bytes);
@@ -1960,8 +1961,9 @@ struct Server::Impl {
         v.set("tokens", n);
         v.set("max_ctx", opt.engine.max_ctx);
         v.set("turn_snap_estimated_bytes", est);
+        v.set("turn_snap_max_tokens", uint64_t(opt.turn_snap_max_tokens));
         v.set("turn_snap_max_host_bytes", cap);
-        v.set("turn_snap_eligible", cap > 0 && n >= kPrefixMinTokens && n <= kTurnSnapMaxTokens && est <= cap);
+        v.set("turn_snap_eligible", cap > 0 && n >= kPrefixMinTokens && n <= opt.turn_snap_max_tokens && est <= cap);
         send_json(fd, 200, v);
     }
 
@@ -2059,7 +2061,7 @@ struct Server::Impl {
         // tool_call re-serialization and <think> stripping never force full
         // re-prefill). Pre-checks exact byte size against both the byte cap
         // and min_free_ram_bytes headroom BEFORE allocating any host memory.
-        if (opt.turn_snap_max_host_bytes > 0 && turn_end >= kPrefixMinTokens && turn_end <= kTurnSnapMaxTokens &&
+        if (opt.turn_snap_max_host_bytes > 0 && turn_end >= kPrefixMinTokens && turn_end <= opt.turn_snap_max_tokens &&
             turn_end > pf.skip && turn_end > sys_split && turn_end < ids.size()) {
             if (eng.estimate_snapshot_bytes(static_cast<uint32_t>(turn_end)) > opt.turn_snap_max_host_bytes) {
                 ++turn_stats.skips_cap;

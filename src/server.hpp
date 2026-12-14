@@ -42,7 +42,7 @@
 //  * Prefix reuse: the engine's exact token sequence (live_ids) is extended
 //    in place when a request appends to it; otherwise the longest matching
 //    host-RAM snapshot is restored — either the pre-assistant-boundary turn
-//    checkpoint (turn_snap, up to kTurnSnapMaxTokens / kTurnSnapMaxHostBytes)
+//    checkpoint (turn_snap, up to turn_snap_max_tokens / kTurnSnapMaxHostBytes)
 //    for multi-turn OpenAI / tool-calling loops, or the static leading
 //    system (+ tools) block (prefix_snap, 64..4096 tokens) across tasks.
 //    usage.prompt_tokens_details.cached_tokens reports the reused tokens.
@@ -68,6 +68,9 @@
 #include "sampler.hpp"
 
 namespace q4m {
+
+inline constexpr size_t kTurnSnapMaxTokens = 16384;
+inline constexpr size_t kTurnSnapMaxTokensLimit = 32768;
 
 struct ServerOptions {
     std::string model_path;
@@ -99,6 +102,7 @@ struct ServerOptions {
     uint32_t io_timeout_ms = 15000;     // per-socket recv/send timeout and request-read deadline
     uint32_t max_connections = 32;      // more concurrent connections get 503
     uint64_t prefix_snap_max_host_bytes = 512ULL << 20;
+    size_t turn_snap_max_tokens = kTurnSnapMaxTokens;
     uint64_t turn_snap_max_host_bytes = 512ULL << 20;  // host-RAM cap on turn_snap (0 disables turn_snap)
 
     // Operational log sink (never receives prompt or reply text). Empty:
@@ -129,7 +133,6 @@ struct ServerOptions {
 // that share it.
 inline constexpr size_t kPrefixMinTokens = 64;
 inline constexpr size_t kPrefixMaxTokens = 4096;
-inline constexpr size_t kTurnSnapMaxTokens = 16384;
 inline constexpr uint64_t kTurnSnapMaxHostBytes = 512ULL << 20;
 
 // Request-header validation (exposed for tests).

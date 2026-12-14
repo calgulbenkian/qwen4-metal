@@ -21,6 +21,7 @@ TEST_SLICE10 := $(BUILD_DIR)/test_slice10
 TEST_SLICE12A := $(BUILD_DIR)/test_slice12a
 TEST_SLICE12B := $(BUILD_DIR)/test_slice12b
 TEST_SLICE12C := $(BUILD_DIR)/test_slice12c
+TEST_SLICE13A := $(BUILD_DIR)/test_slice13a
 
 # Plain C++ objects (no Objective-C, no framework references) and the
 # Objective-C++ Metal runtime objects, kept apart so C++-only tests never need
@@ -38,7 +39,7 @@ NO_MMAP_OBJS := $(ALL_OBJS) $(SERVER_OBJS) $(BIN)
 
 # Public Metal headers and every Slice 4 header must stay plain C++20 (no
 # Objective-C syntax) and compile standalone.
-PURE_CXX_HEADERS := metal_ctx.hpp metal_ops.hpp metal_shaders.hpp qwen4_model.hpp sampler.hpp \
+PURE_CXX_HEADERS := dequant.hpp gguf.hpp metal_ctx.hpp metal_ops.hpp metal_shaders.hpp qwen4_model.hpp sampler.hpp \
 	profiles.hpp json.hpp ui_html.hpp server.hpp tokenizer.hpp engram.hpp speculative.hpp
 
 .PHONY: all app test-app test test-agent check-no-mmap check-headers clean
@@ -107,6 +108,9 @@ $(TEST_SLICE12B): tests/test_slice12b.mm tests/test_slice7.mm tests/test_slice3.
 $(TEST_SLICE12C): tests/test_slice12c.mm tests/test_slice7.mm tests/test_slice3.mm $(ALL_OBJS) $(SERVER_OBJS) | $(BUILD_DIR)
 	$(CXX) $(OBJCXXFLAGS) $(DEPFLAGS) -MF $(BUILD_DIR)/test_slice12c.d $< $(ALL_OBJS) $(SERVER_OBJS) $(LDFLAGS) -o $@
 
+$(TEST_SLICE13A): tests/test_slice13a.mm tests/test_slice7.mm tests/test_slice3.mm tests/synthetic_mtp.hpp $(ALL_OBJS) $(SERVER_OBJS) | $(BUILD_DIR)
+	$(CXX) $(OBJCXXFLAGS) $(DEPFLAGS) -MF $(BUILD_DIR)/test_slice13a.d $< $(ALL_OBJS) $(SERVER_OBJS) $(LDFLAGS) -o $@
+
 # Check every production object and the linked executable.
 check-no-mmap: $(NO_MMAP_OBJS)
 	@symbols="$$($(NM) -u $(NO_MMAP_OBJS))" || exit 1; \
@@ -134,7 +138,7 @@ test-agent:
 	python3 -m unittest -v tests/test_q4m_agent.py tests/test_q4m_broker.py
 
 test: $(TEST_SMOKE) $(TEST_SLICE1) $(TEST_SLICE2) $(TEST_SLICE3) $(TEST_SLICE4) $(TEST_SLICE5) $(TEST_SLICE7) $(TEST_SLICE8) \
-		$(TEST_SLICE9) $(TEST_SLICE10) $(TEST_SLICE12A) $(TEST_SLICE12B) $(TEST_SLICE12C) $(BIN) \
+		$(TEST_SLICE9) $(TEST_SLICE10) $(TEST_SLICE12A) $(TEST_SLICE12B) $(TEST_SLICE12C) $(TEST_SLICE13A) $(BIN) \
 		check-no-mmap check-headers test-agent app test-app
 	./$(TEST_SMOKE)
 	./$(TEST_SLICE1) ./$(BIN)
@@ -149,6 +153,7 @@ test: $(TEST_SMOKE) $(TEST_SLICE1) $(TEST_SLICE2) $(TEST_SLICE3) $(TEST_SLICE4) 
 	./$(TEST_SLICE12A) ./$(BIN)
 	./$(TEST_SLICE12B) ./$(BIN)
 	./$(TEST_SLICE12C) ./$(BIN)
+	./$(TEST_SLICE13A) ./$(BIN)
 
 clean:
 	rm -rf $(BUILD_DIR)
