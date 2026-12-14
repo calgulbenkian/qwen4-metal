@@ -38,7 +38,7 @@ During multi-token prefill (`T=128` or `T=256`, `k=8`, `n_expert=256`), `kernel_
    - Otherwise loads `nt = tile.count` (`1..8`) pair indices and input row indices `xi[t] = broadcast_x ? pair[t] / k : pair[t]`, executes `rows_dot_indexed<FMT, MM_NR, MOE_GRP_TT>` decoding each 16-element weight chunk `w[NR][16]` **once** for all `nt` pairs in the tile, reduces identically via `simd_sum` / `split_reduce`, and scatters outputs directly to `y[ulong(pair[t]) * out_dim + row]`.
    - **Exactness contract:** Identical `unit_w<FMT>`, `dot16`, `split_reduce`, and chunk traversal order as `mul_mm_id` -> bit-identical FP32 output (0.0 ULP difference).
 3. **Activation threshold and layer reuse:**
-   - Expose an internal pre-grouped helper so `moe_ffn_forward` executes `kernel_moe_group_pairs` **once** per MoE layer when `T >= kMoeGroupMinT` (default `16`, verified by microbenchmark at `T=8, 16, 32, 64, 128, 256` on Studio M3 Ultra) and reuses the descriptor across `gate_up_exps` (or `gate_exps` + `up_exps`) and `down_exps`.
+   - Expose an internal pre-grouped helper so `moe_ffn_forward` executes `kernel_moe_group_pairs` **once** per MoE layer when `T >= kMoeGroupMinT` (`64`, the first measured win on Studio M3 Ultra and M4 Pro: `1.18x` / `1.24x` at `T=64`, `1.54x` / `1.59x` / `1.20x` at `T=128`, and `1.75x` / `1.80x` / `1.48x` at `T=256` across M3 Ultra, M4 Pro, and M1 Max) and reuses the descriptor across `gate_up_exps` (or `gate_exps` + `up_exps`) and `down_exps`.
    - Keep `T == 1` decode and small `2 <= T < kMoeGroupMinT` speculative verification bursts on the existing `mul_mv_id_*` / `mul_mm_id_*` kernels so small bursts pay zero grouping overhead.
    - Ensure `estimate_working_set()` / pre-load scratch admission accounts for the grouped scratch buffers (~16 KiB at `T=256`, zero violation of `test_slice12b` admission bounds).
 
@@ -62,8 +62,8 @@ During multi-token prefill (`T=128` or `T=256`, `k=8`, `n_expert=256`), `kernel_
   1. `constant float kvalues_iq4nl[16]` (current baseline)
   2. `threadgroup float` 16-entry LUT (loaded once per threadgroup + single barrier)
   3. SIMD-lane shuffle LUT (`simd_shuffle(lut_lane, nibble)`)
-- Benchmark across production `n_embd=2048`, `n_ff=512`, `out_dim=1024/2048` shapes at `T=1, 4, 16, 128` on both Studio M3 Ultra and M1 Max.
-- Only change production `unit_w<FMT_IQ4_XS>` if a variant wins cleanly on M1 Max without regressing Studio M3 Ultra; otherwise keep constant LUT and record the measured ablation numbers in the commit/PR summary.
+- Benchmark across production `n_embd=2048`, `n_ff=512`, `out_dim=1024/2048` shapes at `T=1, 4, 16, 128` on M3 Ultra, M4 Pro, and M1 Max.
+- **Measured 3-Mac decision:** Threadgroup-local 16-entry LUT wins at `T=1` decode on all three hosts (`-9.4%` / `-3.5%` on M1 Max, `-2.2%` / `-0.2%` on M4 Pro, `-1.4%` / `-0.1%` on M3 Ultra), whereas `constant` LUT wins at `T=128` prefill on all three hosts and `simd_shuffle` is ~2x to 3x slower everywhere. Enable threadgroup-local LUT exclusively on `T=1` `mul_mv_iq4_xs` and `mul_mv_id_iq4_xs` (bit-identical to `constant` LUT) and retain `constant` LUT on all multi-token kernels.
 
 ---
 

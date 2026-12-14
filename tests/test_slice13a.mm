@@ -134,24 +134,73 @@ void router() {
             }
         }
     }
+    // Cover k == n_expert selection across multi-word lane bitmasks (32 and 64).
+    for (uint32_t ke : {32u, 64u}) {
+        const auto full_l = rand_f32(rng, ke * 2, -5.f, 5.f);
+        auto lbuf = up_f32(full_l), ids = zeros(ke * 2), w = zeros(ke * 2);
+        CHECK_MSG(g_ctx->run_batch([&] {
+            return mtl::moe_router_topk(*g_ctx, lbuf, ke, 2, ke, ids, w, &err);
+        }, &err), err);
+        const auto indices = rd_u32(ids, ke * 2);
+        const auto weights = rd_f32(w, ke * 2);
+        for (uint32_t t = 0; t < 2; ++t) {
+            std::vector<uint32_t> order(ke);
+            std::iota(order.begin(), order.end(), 0);
+            const float* l = full_l.data() + t * ke;
+            std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return l[a] > l[b]; });
+            const double mx = l[order[0]];
+            double sum = 0;
+            for (uint32_t r = 0; r < ke; ++r) sum += std::exp(l[order[r]] - mx);
+            for (uint32_t r = 0; r < ke; ++r) {
+                CHECK(indices[t * ke + r] == order[r]);
+                CHECK(std::abs(weights[t * ke + r] - std::exp(l[order[r]] - mx) / sum) <= 1e-6);
+            }
+        }
+    }
 }
 
 void decode() {
-    // Production geometry with eight active experts. The separate gate/up
-    // path is the reference for the paired-row decode dispatch.
+    // Production geometry with eight active experts. Validate pair_mv_q4_k /
+    // pair_mv_q6_k directly against both a CPU FP64 reference and the separate
+    // GPU gate/up path, plus CPU parity for the T=1 IQ4_XS threadgroup LUT path.
     constexpr uint32_t C = 2048, F = 512, E = 8;
     Rng rng(133);
-    auto x = up_f32(rand_f32(rng,C,-1,1)), router_w = up_f32(rand_f32(rng,E*C,-.01f,.01f));
-    auto down = up_u8(make_weights(GGMLType::Q6_K,F,E*C,rng,4));
+    const auto host_x = rand_f32(rng, C, -1, 1);
+    const auto host_rw = rand_f32(rng, E * C, -.01f, .01f);
+    const auto down_raw = make_weights(GGMLType::Q6_K, F, E * C, rng, 4);
+    const auto down_cpu = deq_rows(GGMLType::Q6_K, down_raw, F, E * C);
+    auto x = up_f32(host_x), router_w = up_f32(host_rw);
+    auto down = up_u8(down_raw);
+
+    // CPU reference router logits and normalized weights for x.
+    std::vector<double> rlogits(E);
+    for (uint32_t e = 0; e < E; ++e) {
+        rlogits[e] = std::inner_product(host_x.begin(), host_x.end(), host_rw.begin() + e * C, 0.0);
+    }
+    std::vector<uint32_t> order(E);
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return rlogits[a] > rlogits[b]; });
+    const double rmx = rlogits[order[0]];
+    double rsum = 0.0;
+    std::vector<double> rwts(E);
+    for (uint32_t r = 0; r < E; ++r) {
+        rwts[r] = std::exp(rlogits[order[r]] - rmx);
+        rsum += rwts[r];
+    }
+    for (uint32_t r = 0; r < E; ++r) rwts[r] /= rsum;
+
     for (auto type : {GGMLType::Q4_K, GGMLType::Q6_K}) {
-        const auto raw = make_weights(type,C,E*2*F,rng,4);
-        const size_t bytes = raw.size()/(2*E);
-        std::vector<uint8_t> g(bytes*E), u(bytes*E);
+        const auto raw = make_weights(type, C, E * 2 * F, rng, 4);
+        const auto gu_cpu = deq_rows(type, raw, C, E * 2 * F);
+        const size_t bytes = raw.size() / (2 * E);
+        std::vector<uint8_t> g(bytes * E), u(bytes * E);
         for (uint32_t e = 0; e < E; ++e) {
-            std::memcpy(g.data()+e*bytes, raw.data()+2*e*bytes, bytes);
-            std::memcpy(u.data()+e*bytes, raw.data()+(2*e+1)*bytes, bytes);
+            std::memcpy(g.data() + e * bytes, raw.data() + 2 * e * bytes, bytes);
+            std::memcpy(u.data() + e * bytes, raw.data() + (2 * e + 1) * bytes, bytes);
         }
         auto gate = up_u8(g), up = up_u8(u), merged = up_u8(raw), ref = zeros(C), got = zeros(C);
+        auto ids_buf = up_bytes(order.data(), E * 4);
+        auto pair_out = zeros(E * F);
         mtl::MoeWeights w;
         w.router = router_w;
         w.gate_exps = gate;
@@ -159,15 +208,68 @@ void decode() {
         w.down_exps = down;
         w.gate_exps_type = w.up_exps_type = w.gate_up_exps_type = type;
         w.down_exps_type = GGMLType::Q6_K;
-        const mtl::MoeDims d{C,E,E,F,0};
+        const mtl::MoeDims d{C, E, E, F, 0};
+        auto fp = params(type, C, 2 * F, E, E, 1, true);
+        fp.out_dim = F;
+        const uint32_t gx = 2 * F * fp.split / kMetalMvRowsPerTG;
         std::string err;
         CHECK_MSG(g_ctx->run_batch([&] {
-            if (!mtl::moe_ffn_forward(*g_ctx,d,w,x,1,ref,&err)) return false;
+            if (!mtl::moe_ffn_forward(*g_ctx, d, w, x, 1, ref, &err)) return false;
             w.gate_up_exps = merged;
-            return mtl::moe_ffn_forward(*g_ctx,d,w,x,1,got,&err);
+            if (!mtl::moe_ffn_forward(*g_ctx, d, w, x, 1, got, &err)) return false;
+            return g_ctx->encode(std::string("pair_mv_") + metal_type_suffix(type),
+                                 {merged, x, pair_out, ids_buf, ids_buf, ids_buf}, &fp, sizeof(fp),
+                                 {gx, E, 1}, {128, 1, 1}, &err);
         }, &err), err);
-        CHECK(max_abs_err(rd_f32(ref,C),rd_f32(got,C)) <= 1e-5);
+
+        // Independent CPU FP64 gate/up + SwiGLU and full MoE FFN reference.
+        std::vector<float> cpu_h(E * F), cpu_out(C, 0.f);
+        for (uint32_t j = 0; j < E; ++j) {
+            const uint32_t e = order[j];
+            for (uint32_t r = 0; r < F; ++r) {
+                const double gv = std::inner_product(host_x.begin(), host_x.end(),
+                                                     gu_cpu.begin() + (size_t(e) * 2 * F + r) * C, 0.0);
+                const double uv = std::inner_product(host_x.begin(), host_x.end(),
+                                                     gu_cpu.begin() + (size_t(e) * 2 * F + F + r) * C, 0.0);
+                cpu_h[j * F + r] = static_cast<float>((gv / (1.0 + std::exp(-gv))) * uv);
+            }
+            for (uint32_t c = 0; c < C; ++c) {
+                double acc = 0.0;
+                for (uint32_t r = 0; r < F; ++r) {
+                    acc += double(cpu_h[j * F + r]) * double(down_cpu[(size_t(e) * C + c) * F + r]);
+                }
+                cpu_out[c] += static_cast<float>(rwts[j] * acc);
+            }
+        }
+        CHECK(max_abs_err(cpu_h, rd_f32(pair_out, E * F)) <= 1e-3);
+        CHECK(max_abs_err(cpu_out, rd_f32(got, C)) <= 1e-3);
+        CHECK(max_abs_err(rd_f32(ref, C), rd_f32(got, C)) <= 1e-5);
     }
+
+    // CPU FP64 parity for T=1 IQ4_XS threadgroup-LUT kernels (mul_mv_iq4_xs and mul_mv_id_iq4_xs).
+    const auto iq_raw = make_weights(GGMLType::IQ4_XS, C, E * F, rng, 4);
+    const auto iq_cpu = deq_rows(GGMLType::IQ4_XS, iq_raw, C, E * F);
+    auto iq_w = up_u8(iq_raw), iq_mv = zeros(F), iq_id = zeros(E * F);
+    auto iq_ids = up_bytes(order.data(), E * 4);
+    std::string err;
+    CHECK_MSG(g_ctx->run_batch([&] {
+        return mtl::mul_mat(*g_ctx, GGMLType::IQ4_XS, iq_w, C, F, x, 1, iq_mv, &err) &&
+               mtl::mul_mat_id(*g_ctx, GGMLType::IQ4_XS, iq_w, C, F, E, iq_ids, E, x, true, 1, iq_id, &err);
+    }, &err), err);
+    std::vector<float> cpu_iq_mv(F), cpu_iq_id(E * F);
+    for (uint32_t r = 0; r < F; ++r) {
+        cpu_iq_mv[r] = static_cast<float>(
+            std::inner_product(host_x.begin(), host_x.end(), iq_cpu.begin() + size_t(r) * C, 0.0));
+    }
+    for (uint32_t j = 0; j < E; ++j) {
+        const uint32_t e = order[j];
+        for (uint32_t r = 0; r < F; ++r) {
+            cpu_iq_id[j * F + r] = static_cast<float>(
+                std::inner_product(host_x.begin(), host_x.end(), iq_cpu.begin() + (size_t(e) * F + r) * C, 0.0));
+        }
+    }
+    CHECK(max_abs_err(cpu_iq_mv, rd_f32(iq_mv, F)) <= 1e-3);
+    CHECK(max_abs_err(cpu_iq_id, rd_f32(iq_id, E * F)) <= 1e-3);
 }
 
 void snapshots() {
@@ -220,7 +322,7 @@ void snapshots() {
             CHECK(same_bits(during.mtp_data,snap.mtp_data) && during.mtp_kv_bytes == snap.mtp_kv_bytes);
             CHECK_MSG(eng.forward_state(synth_prompt(7,77),&err),err);
             draft();
-            for (int bad = 0; bad < 6; ++bad) {
+            for (int bad = 0; bad < 8; ++bad) {
                 auto corrupt = snap;
                 if (bad == 0) corrupt.has_mtp = false;
                 if (bad == 1) corrupt.mtp_n = n+1;
@@ -228,6 +330,8 @@ void snapshots() {
                 if (bad == 3) corrupt.mtp_pend_h.clear();
                 if (bad == 4) corrupt.mtp_data.push_back(0);
                 if (bad == 5) corrupt.mtp_kv_bytes.push_back(0);
+                if (bad == 6) corrupt.mtp_pend_tok[0] = -1;
+                if (bad == 7) corrupt.mtp_pend_tok[0] = 999999;
                 CHECK(!eng.restore_snapshot(corrupt,&err) && eng.n_past() == n+7);
             }
             CHECK_MSG(eng.restore_snapshot(during,&err),err);

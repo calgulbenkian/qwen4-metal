@@ -57,7 +57,8 @@ def _sandbox_profile(workspace, tmp, home):
     return (f"(version 1)\n(allow default)\n(deny network*)\n(deny file-write*)\n"
             f"(allow file-write* {subpath(workspace)} {subpath(tmp)} "
             '(literal "/dev/null") (literal "/dev/zero") (literal "/dev/dtracehelper"))\n'
-            f"(deny file-read* {denied})")
+            f"(deny file-read* {denied})\n"
+            f"(deny file-write* {denied})")
 
 
 def path_parts(path):

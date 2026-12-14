@@ -66,6 +66,14 @@ class TestBroker(unittest.TestCase):
                 self.assertFalse(result["passed"], result)
                 self.assertIn("PermissionError", result["output"])
             self.assertFalse(outside.exists())
+        # Even if the workspace is the real home directory, credential dirs stay non-writable.
+        with patch("q4m_broker._sandbox_home", return_value=str(home)), \
+                WorkspaceBroker(home, sandbox=True) as hb:
+            hb.register(VerifyCommand("ssh_write", [sys.executable, "-c", "open('.ssh/pwn', 'w')"]))
+            r = hb.run_verify("ssh_write")
+            self.assertFalse(r["passed"], r)
+            self.assertIn("PermissionError", r["output"])
+            self.assertFalse((home / ".ssh/pwn").exists())
 
     def test_confined_descriptors(self):
         (self.root / "dir").mkdir()
