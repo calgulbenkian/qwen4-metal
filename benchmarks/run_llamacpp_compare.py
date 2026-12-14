@@ -83,12 +83,13 @@ def _run_llamacpp(
         "-c", str(max_ctx),
         "-n", str(n_predict),
         "--temp", "0",
+        "--ignore-eos",
         "-no-cnv",
         "--no-display-prompt",
         "-f", prompt_file,
     ]
     if no_mmap:
-        cmd.append("--no-mmap")
+        cmd.extend(["-lm", "none"])
 
     vm0 = read_vm_stats()
     t0 = time.monotonic()
