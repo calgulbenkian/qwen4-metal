@@ -58,6 +58,7 @@ struct AppTests {
         let supervisor = EngineSupervisor()
         do {
             try fm.createDirectory(at: root, withIntermediateDirectories: false)
+            try await startup(root)
             try await regressions(root)
             let prior = checks
             try await integration(root, supervisor)
@@ -80,17 +81,17 @@ struct AppTests {
         let dir = root.appendingPathComponent("workspace")
         try fm.createDirectory(at: dir, withIntermediateDirectories: false)
         var options = EngineConfiguration(executable: repo + "/build/qwen4-metal", model: gguf.path,
-                                          profile: .macbook, maxContext: 512, maxGPU: 1, minFree: 0, host: .macbook)
+                                          profile: .macbook, maxContext: 512, maxGPU: 1)
         let start = try await engine.start(options)
         check(start.authRequired && start.port > 0 && start.pid > 1 && start.maxCtx == 512, "ready")
-        check(start.minFreeRamBytes == 0 && start.lazyLoad, "CI memory settings")
+        check(start.minFreeRamBytes == UInt64(options.floor) << 30 && start.lazyLoad, "host memory settings")
         do {
             _ = try await engine.health(authenticate: false)
             check(false, "unauthorized")
         } catch FailureBanner.unauthorized { check(true, "401") }
         let snapshot = try await engine.health()
         check(!snapshot.loaded && snapshot.profile == "macbook" && snapshot.port == start.port, "authenticated health")
-        check(snapshot.maxGpuBytes == 1 << 30 && snapshot.turnSnapBytes == 0, "live telemetry")
+        check(snapshot.maxGpuBytes == 1 << 30 && snapshot.turnSnapBytes == 0 && (snapshot.turnSnapMaxTokens ?? 0) > 0, "live telemetry")
         check(try await engine.tokenize("ab") == 2, "authenticated tokenize")
         check(try await engine.start(options).pid == start.pid, "single instance")
         options.profile = .m1
@@ -104,12 +105,16 @@ struct AppTests {
         let script = repo + "/tools/q4m_agent.py"
         let plan = CompiledLocalPlan(workspace: dir.path, files: try FileRevision.capture(["example.py"], root: dir.path),
                                      verifyID: "text")
-        for cancel in [true, false] {
+        for (cancel, sandbox) in [(true, true), (true, false), (false, true)] {
             var events = [AgentEvent]()
             let task = Task {
-                try await engine.run(script: script, goal: "Synthetic canary", plan: plan, budget: Budget()) {
-                    events.append($0)
+                let receive: @MainActor (AgentEvent) -> Void = { events.append($0) }
+                if sandbox {
+                    return try await engine.run(script: script, goal: "Synthetic canary", plan: plan,
+                                                budget: Budget(), receive: receive)
                 }
+                return try await engine.run(script: script, goal: "Synthetic canary", plan: plan,
+                                            budget: Budget(), sandbox: false, receive: receive)
             }
             var pid: pid_t?
             for _ in 0..<500 {
@@ -122,10 +127,13 @@ struct AppTests {
             let outcome = try await task.value
             if cancel {
                 check(events.first?.type == "run.started" && events.first?.v == 1, "JSONL starts")
+                check(events.first?.data.sandbox == sandbox && events.last?.data.sandbox == sandbox,
+                      "agent received sandbox setting")
                 check(events.last?.type == "run.finished" && outcome == "cancelled", "control cancellation")
             } else { check(outcome == "interrupted", "unexpected EOF") }
             check(kill(pid, 0) == -1 && errno == ESRCH, "agent reaped")
         }
+        try checkSeatbelt(dir)
         // A metadata failure exercises HTTP 503 without any real model load.
         try Data("invalid".utf8).write(to: gguf)
         do {
@@ -135,6 +143,105 @@ struct AppTests {
         check(try fm.contentsOfDirectory(atPath: dir.path).isEmpty, "no workspace artifacts")
         await engine.shutdown()
         check(kill(third.pid, 0) == -1 && errno == ESRCH, "engine reaped")
+    }
+
+    static func checkSeatbelt(_ dir: URL) throws {
+        // Exercise the actual verifier launcher, without adding unsafe commands to the app.
+        let probe = """
+        import sys
+        sys.path.insert(0, "tools")
+        from q4m_broker import WorkspaceBroker, VerifyCommand
+        with WorkspaceBroker(sys.argv[1], sandbox=True) as broker:
+            for name, code in [
+                ("outside", "open('../outside', 'x')"),
+                ("network", "import socket; socket.create_connection(('127.0.0.1', 1), 0.5)")
+            ]:
+                broker.register(VerifyCommand(name, [sys.executable, "-I", "-B", "-c", code]))
+                result = broker.run_verify(name)
+                if result["passed"] or "PermissionError" not in result["output"]:
+                    sys.exit(1)
+        """
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        process.arguments = ["-I", "-B", "-c", probe, dir.path]
+        try process.run()
+        process.waitUntilExit()
+        check(process.terminationStatus == 0, "Seatbelt denies both outside writes and loopback connections")
+        check(!FileManager.default.fileExists(atPath: dir.deletingLastPathComponent().appendingPathComponent("outside").path),
+              "no outside write")
+    }
+
+    @MainActor
+    static func startup(_ root: URL) async throws {
+        let fm = FileManager.default
+        let dir = root.appendingPathComponent("models")
+        try fm.createDirectory(at: dir, withIntermediateDirectories: false)
+        func path(_ name: String) -> String { dir.appendingPathComponent(name).path }
+        let xs = "z-IQ4_XS.GGUF", q4 = "q-Q4_K_M.gguf", mtp = "a-MtP-Q4_K_M.gguf"
+        let others = ["alpha.gguf", "Beta.gguf"]
+        for name in [xs, q4, mtp, "PLE-only.gguf", "a-Ple-Q4_K_M.gguf", "b_pLe_x.gguf", "other.txt"] + others {
+            try fixture().write(to: dir.appendingPathComponent(name))
+        }
+        try fm.createDirectory(atPath: path("directory.gguf"), withIntermediateDirectories: false)
+        for (link, target) in ["alias.gguf": q4, "bad.gguf": "PLE-only.gguf", "dir.gguf": "directory.gguf",
+                               "hidden.gguf": "other.txt", "broken.gguf": "missing.gguf"] {
+            try fm.createSymbolicLink(atPath: path(link), withDestinationPath: path(target))
+        }
+        for profile in HostProfileSpec.allCases {
+            let expected = (profile == .m1 ? [xs, q4, mtp] : [q4, mtp, xs]) + others
+            let found = ModelDiscovery.discover(profile: profile, searchDirs: [dir.path, path("missing"), dir.path])
+            check(found == expected.map(path), "canonical discovery and ranking \(profile)")
+        }
+
+        check(AppPreferences.suiteName == "local.q4m.workbench.prefs", "dedicated preferences")
+        let suite = AppPreferences.suiteName + ".test." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let prefs = AppPreferences(suite: suite)
+        check(prefs.lastModelPath == nil && prefs.sandboxEnabled && prefs.appearanceTheme == .snowCountry, "defaults")
+        defaults.set("unknown", forKey: "appearanceTheme")
+        defaults.set("false", forKey: "sandboxEnabled")
+        check(prefs.appearanceTheme == .snowCountry && prefs.sandboxEnabled, "invalid preferences")
+        for name in ["other.txt", "missing.gguf", "directory.gguf", "bad.gguf"] {
+            defaults.set(path(name), forKey: "lastModelPath")
+            check(prefs.lastModelPath == nil, "invalid saved model")
+        }
+        prefs.lastModelPath = path("alias.gguf")
+        check(prefs.lastModelPath == path(q4), "canonical saved model")
+        let ui = Workbench(preferences: prefs, autoStart: false)
+        check(!ui.starting && ui.configuration.model.isEmpty, "headless startup")
+        let canary = UUID().uuidString
+        ui.request = "prompt-" + canary
+        ui.brief = BriefDocument(originalRequest: ui.request, objective: "brief-" + canary, workspacePath: "/" + canary)
+        ui.fields.question = "packet-" + canary
+        ui.incoming = "history-" + canary
+        ui.diff = "diff-" + canary
+        ui.entities = "private-" + canary
+        ui.theme = .cedarDark
+        ui.sandboxEnabled = false
+        let domain = defaults.persistentDomain(forName: suite) ?? [:]
+        check(Set(domain.keys) == ["lastModelPath", "appearanceTheme", "sandboxEnabled"] &&
+              !String(describing: domain).contains(canary), "only the three preferences survive")
+        check(domain["lastModelPath"] as? String == path(q4) && domain["sandboxEnabled"] as? Bool == false &&
+              domain["appearanceTheme"] as? String == AppAppearanceTheme.cedarDark.rawValue, "exact preference values")
+        let restored = Workbench(preferences: prefs, autoStart: false)
+        check(restored.theme == .cedarDark && !restored.sandboxEnabled && restored.request.isEmpty, "restore preferences")
+        let executable = fm.currentDirectoryPath + "/build/qwen4-metal"
+        let saved = Workbench(preferences: prefs, searchDirs: [], executable: executable)
+        check(saved.configuration.model == path(q4) && saved.starting, "saved model starts outside search dirs")
+        while saved.starting { await Task.yield() }
+        check(saved.health?.loaded == false && saved.detectedModels == [path(q4)], "lazy startup")
+        saved.setModel(path(xs))
+        while saved.starting { await Task.yield() }
+        check(saved.health?.loaded == false && prefs.lastModelPath == path(xs) && !prefs.sandboxEnabled &&
+              prefs.appearanceTheme == .cedarDark, "picker saves only model and restarts lazily")
+        await saved.engine.shutdown()
+        try fm.removeItem(atPath: path(xs))
+        check(prefs.lastModelPath == nil, "deleted model ignored")
+        let discovered = Workbench(preferences: prefs, searchDirs: [dir.path], executable: executable)
+        while discovered.starting { await Task.yield() }
+        check(discovered.configuration.model == path(q4) && discovered.health?.loaded == false, "discovery fallback")
+        await discovered.engine.shutdown()
     }
 
     static func regressions(_ root: URL) async throws {
@@ -154,6 +261,19 @@ struct AppTests {
         var calls = 0
         let valid = #"{"objective":"Build","deliverables":["one"],"assumptions":["a"],"openQuestions":["why"]}"#
         let bad = String(valid.dropLast()) + #","allowedPaths":["/"],"forbiddenActions":[],"budget":{},"shell":true}"#
+        let fenced = await PromptStructurer.refine(brief) { _ in
+            calls += 1
+            return " \r\n```json\r\n\(valid)\r\n```\n "
+        }
+        check(calls == 1 && fenced.objectiveSource == .inferred && fenced.objective == "Build", "fenced first reply")
+        let escalation = await PromptStructurer.refine(brief) { _ in "```json\n\(bad)\n```" }
+        check(escalation.objective == request && escalation.allowedPaths == brief.allowedPaths, "fenced escalation blocked")
+        for malformed in ["```json\n[]", "```js\n[]\n```", "intro\n[]", "```json\n[]\n```\nextra",
+                          "```\n[]\n```\n```\n[]\n```", "```json\n[]{}\n```", "```\n{\"x\":1,\"x\":2}\n```",
+                          String(repeating: " ", count: 262145) + "[]"] {
+            reject("ambiguous or invalid local reply") { _ = try StrictJSON.modelReply(malformed) }
+        }
+        calls = 0
         let repaired = await PromptStructurer.refine(brief) { _ in
             calls += 1
             return calls == 1 ? bad : valid
@@ -212,6 +332,25 @@ struct AppTests {
             SemanticFinding(startUTF8: 2, endUTF8: 8, category: "ENTITY", reason: "")
         ], to: nested)
         check(semantic.text == nested.text, "cannot weaken redaction")
+        let row = #"{"startUTF8":0,"endUTF8":6,"category":"ENTITY","reason":"private"}"#
+        let reviewed = try await job.compilePacket(.algorithmAnalysis, fields: PacketFields(question: "Hidden sk-abc")) { input in
+            try await SemanticFinding.review(input) { _ in "  \n```JSON\n[\(row)]\n```\n" }
+        }
+        check(reviewed.semanticReviewed && !reviewed.text.contains("Hidden") && reviewed.text.contains("REDACTED_SECRET") &&
+              ExportValidator.validateExport([reviewed], job: job).clean, "fenced review only tightens")
+        check(try await SemanticFinding.review("text") { _ in " \n[] " }.isEmpty, "empty review")
+        for invalid in [row.replacingOccurrences(of: "ENTITY", with: "remove"),
+                        row.replacingOccurrences(of: "6", with: "999"),
+                        row.replacingOccurrences(of: "0", with: "1"),
+                        row.replacingOccurrences(of: "{", with: "{\"startUTF8\":0,"),
+                        row.replacingOccurrences(of: "{", with: "{\"allow\":true,")] {
+            do {
+                _ = try await job.compilePacket(.testDesign, fields: PacketFields(question: "🧪 Test")) { input in
+                    try await SemanticFinding.review(input) { _ in "```json\n[\(invalid)]\n```" }
+                }
+                check(false, "invalid semantic review accepted")
+            } catch FailureBanner.unresolved { check(true, "invalid semantic review blocks export") }
+        }
         let filtered = try await job.compilePacket(.algorithmAnalysis, fields: PacketFields(question: "Hidden sk-abc")) { input in
             check(!input.contains("sk-abc") && input.contains("REDACTED_SECRET"), "filtered model input")
             return [SemanticFinding(startUTF8: 0, endUTF8: 6, category: "ENTITY", reason: "private")]
@@ -269,6 +408,9 @@ struct AppTests {
             reject("strict JSON") { try StrictJSON.check(Data(badJSON.utf8)) }
         }
         let validData = try response()
+        reject("no Markdown on Frontier input") {
+            _ = try parse(Data("```json\n".utf8) + validData + Data("\n```".utf8))
+        }
         reject("trailing garbage") { _ = try parse(validData + Data(" x".utf8)) }
         reject("duplicate key on valid proposal") {
             _ = try parse(Data(#"{"job_id":"bad","#.utf8) + validData.dropFirst())

@@ -5,13 +5,19 @@ import SwiftUI
 final class Workbench {
     let engine = EngineSupervisor()
     let pasteboard = PasteboardController()
-    var theme = AppAppearanceTheme.snowCountry
+    private let preferences: AppPreferences
+    private(set) var detectedModels = [String]()
+    var theme: AppAppearanceTheme {
+        didSet { preferences.appearanceTheme = theme }
+    }
+    var sandboxEnabled: Bool {
+        didSet { preferences.sandboxEnabled = sandboxEnabled }
+    }
     var inspecting = true
     var stage = WorkbenchStage.draft
     var failure: FailureBanner?
     var health: HealthSnapshot?
-    var configuration = EngineConfiguration(
-        executable: Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/qwen4-metal").path, model: "")
+    var configuration: EngineConfiguration
     var starting = false
     var processing = false
     var inFlight: Bool { stage == .running || stage == .waitingApproval }
@@ -36,6 +42,29 @@ final class Workbench {
     var advisory = ""
     var clean = false
     var copied = false
+
+    init(preferences: AppPreferences = AppPreferences(), autoStart: Bool = true,
+         searchDirs: [String] = ModelDiscovery.defaultSearchDirs,
+         executable: String = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/qwen4-metal").path) {
+        self.preferences = preferences
+        configuration = EngineConfiguration(executable: executable, model: "")
+        theme = preferences.appearanceTheme
+        sandboxEnabled = preferences.sandboxEnabled
+        guard autoStart else { return }
+        detectedModels = ModelDiscovery.discover(profile: configuration.profile, searchDirs: searchDirs)
+        if let path = preferences.lastModelPath ?? detectedModels.first {
+            setModel(path, save: false)
+        }
+    }
+
+    func setModel(_ path: String, save: Bool = true) {
+        guard !locked else { return }
+        guard let model = ModelDiscovery.canonicalModel(path) else { failure = .model; return }
+        if !detectedModels.contains(model) { detectedModels.append(model) }
+        configuration.model = model
+        if save { preferences.lastModelPath = model }
+        restart()
+    }
 
     func clearPrivateState() {
         pasteboard.clearIfOwned()
@@ -71,11 +100,10 @@ final class Workbench {
         panel.canChooseFiles = model
         panel.allowsMultipleSelection = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        guard let path = try? canonicalWorkspace(url.path) else { failure = .scope; return }
         if model {
-            configuration.model = path
-            restart()
+            setModel(url.path)
         } else {
+            guard let path = try? canonicalWorkspace(url.path) else { failure = .scope; return }
             brief.workspacePath = path
             brief.allowedPaths.removeAll()
         }
@@ -159,14 +187,7 @@ final class Workbench {
                     boundary = fresh
                 }
                 let review: (String) async throws -> [SemanticFinding] = { [engine] text in
-                    let prompt = """
-                    Report additional private UTF-8 spans. Return only a JSON array of objects with
-                    startUTF8, endUTF8 (exclusive), category (ENTITY, PERSON, SERVICE or SECRET), reason.
-                    Offsets begin at the first byte after this line.
-                    \(text)
-                    """
-                    let reply = try await engine.ask(prompt)
-                    return try JSONDecoder().decode([SemanticFinding].self, from: Data(reply.utf8))
+                    try await SemanticFinding.review(text) { try await engine.ask($0) }
                 }
                 let result = try await boundary.compilePacket(kind, fields: fields, review: semantic ? review : nil)
                 packet = result
@@ -213,7 +234,8 @@ final class Workbench {
             diff = ""
             Task {
                 do {
-                    outcome = try await engine.run(script: script, goal: brief.goal, plan: plan, budget: brief.budget) { event in
+                    outcome = try await engine.run(script: script, goal: brief.goal, plan: plan, budget: brief.budget,
+                                                   sandbox: sandboxEnabled) { event in
                         self.events.append(event)
                         if event.type == "approval.required" {
                             self.pending = event

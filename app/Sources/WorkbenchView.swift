@@ -271,7 +271,16 @@ struct WorkbenchView: View {
     private var inspector: some View {
         Form {
             Section("Local engine") {
-                Button("Choose GGUF…") { model.select(model: true) }
+                if !model.detectedModels.isEmpty {
+                    Picker("Detected models", selection: Binding(get: { model.configuration.model },
+                                                               set: { model.setModel($0) })) {
+                        ForEach(model.detectedModels, id: \.self) { path in
+                            Text((path as NSString).lastPathComponent).tag(path).help(path)
+                        }
+                    }
+                }
+                Button("Choose Model…") { model.select(model: true) }
+                Toggle("Seatbelt sandbox (no network, workspace writes only)", isOn: $model.sandboxEnabled)
                 Picker("Profile", selection: $model.configuration.profile) {
                     ForEach(HostProfileSpec.allCases, id: \.self) { Text($0.rawValue) }
                 }.onChange(of: model.configuration.profile) { _, _ in model.restart() }
@@ -302,6 +311,9 @@ struct WorkbenchView: View {
                     LabeledContent("Prefix", value: h.prefixSnapBytes.gib)
                     LabeledContent("Turn", value: h.turnSnapBytes.gib)
                     LabeledContent("Turn cap", value: h.turnSnapMaxHostBytes.gib)
+                    if let limit = h.turnSnapMaxTokens {
+                        LabeledContent("Turn token cap", value: String(limit))
+                    }
                     LabeledContent("Unload", value: h.idleUnloadSec == 0 ? "Off" : "\(h.idleUnloadSec) s")
                     LabeledContent("Decode", value: String(format: "%.1f t/s", h.lastDecodeTps))
                 }.font(.code)
