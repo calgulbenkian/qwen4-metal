@@ -7,6 +7,22 @@ struct StrictJSON {
     private var cursor = 0
     private var next: UInt8? { cursor < bytes.count ? bytes[cursor] : nil }
 
+    // Only local model responses may use a single, complete Markdown fence.
+    // Never search for a valid fragment inside malformed or multi-value output.
+    static func modelReply(_ reply: String) throws -> Data {
+        guard reply.utf8.count <= 256 * 1024 else { throw FailureBanner.invalid }
+        var text = reply.trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.hasPrefix("```") {
+            let lines = text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n")
+            guard lines.count >= 3, ["```", "```json"].contains(lines[0].lowercased()),
+                  lines.last == "```" else { throw FailureBanner.invalid }
+            text = lines.dropFirst().dropLast().joined(separator: "\n")
+        }
+        let data = Data(text.utf8)
+        try check(data)
+        return data
+    }
+
     static func check(_ data: Data) throws {
         guard data.count <= 256 * 1024, String(data: data, encoding: .utf8) != nil else { throw FailureBanner.invalid }
         var parser = Self(bytes: Array(data))

@@ -33,12 +33,17 @@ enum PromptStructurer {
         let schema = #"{"objective":"...","deliverables":[],"assumptions":[],"openQuestions":[]}"#
         for attempt in 0...1 {
             let instruction = attempt == 0 ? "Structure this request." : "Repair the schema. Use only strings and string arrays."
-            guard let text = try? await ask("\(instruction) Return only JSON matching \(schema)\n\(doc.originalRequest)") else { break }
-            let bytes = Data(text.utf8)
-            guard (try? StrictJSON.check(bytes)) != nil,
+            let prompt = """
+            \(instruction) Preserve the exact requested change and file names. Keep it concise.
+            Do not add tasks, tests or files. Use [] for absent details.
+            Return only one JSON object matching \(schema) with no Markdown or explanation.
+            Request: \(doc.originalRequest)
+            """
+            guard let text = try? await ask(prompt) else { break }
+            guard let bytes = try? StrictJSON.modelReply(text),
                   let raw = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any],
                   Set(raw.keys) == ["objective", "deliverables", "assumptions", "openQuestions"],
-                  let objective = raw["objective"] as? String, !objective.isEmpty,
+                  let objective = raw["objective"] as? String, !objective.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   let outputs = raw["deliverables"] as? [String], let assumptions = raw["assumptions"] as? [String],
                   let questions = raw["openQuestions"] as? [String] else { continue }
             var result = doc
@@ -56,6 +61,33 @@ enum PromptStructurer {
 struct SemanticFinding: Decodable {
     let startUTF8, endUTF8: Int
     let category, reason: String
+
+    static func review(_ text: String, ask: (String) async throws -> String) async throws -> [Self] {
+        let prompt = """
+        Report additional private UTF-8 spans. Return only a JSON array of objects with
+        startUTF8, endUTF8 (exclusive), category (ENTITY, PERSON, SERVICE or SECRET), reason.
+        Ignore existing ⟦…⟧ redactions. Return [] if there are no additional private spans.
+        Offsets begin at the first byte after this line.
+        \(text)
+        """
+        let reply = try await ask(prompt)
+        do {
+            let data = try StrictJSON.modelReply(reply)
+            guard let rows = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+                throw FailureBanner.invalid
+            }
+            for row in rows { try row.requireKeys(["startUTF8", "endUTF8", "category", "reason"]) }
+            let findings = try JSONDecoder().decode([Self].self, from: data)
+            let bytes = Array(text.utf8)
+            for finding in findings {
+                let a = finding.startUTF8, b = finding.endUTF8
+                guard ["ENTITY", "PERSON", "SERVICE", "SECRET"].contains(finding.category.uppercased()),
+                      a >= 0, a < b, b <= bytes.count, String(bytes: bytes[a..<b], encoding: .utf8) != nil
+                else { throw FailureBanner.invalid }
+            }
+            return findings
+        } catch { throw FailureBanner.unresolved }
+    }
 }
 
 struct PacketFields {
@@ -187,10 +219,14 @@ final class DecompileJob {
         let id = try randomHex(16)
         var filtered = fields.values.map { scanner.filter($0, map: map) }
         var reviewed = false
-        if let review = review {
+        if let review = review, !filtered.contains(where: \.unresolved) {
             // A single model call. Offsets refer to this filtered, newline-joined view.
             let input = filtered.map(\.text).joined(separator: "\n")
-            if !filtered.contains(where: \.unresolved), let findings = try? await review(input), active {
+            let findings: [SemanticFinding]?
+            do { findings = try await review(input) }
+            catch FailureBanner.unresolved { throw FailureBanner.unresolved }
+            catch { findings = nil } // Offline: retain deterministic review only.
+            if let findings = findings, active {
                 reviewed = true
                 var start = 0
                 for i in filtered.indices {

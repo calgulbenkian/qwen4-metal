@@ -9,9 +9,8 @@ struct EngineConfiguration: Equatable {
     var maxGPU: Int?
     var minFree: Int?
     var kvCache: String?
-    var host = HostProfileSpec.current
 
-    var floor: Int { profile.minimumFreeGB(minFree, host: host) }
+    var floor: Int { profile.minimumFreeGB(minFree) }
 
     var arguments: [String] {
         var args = ["--model", model, "--profile", profile.rawValue, "--port", "0", "--lazy-load",
@@ -284,7 +283,8 @@ actor EngineSupervisor {
         await stopActiveGeneration(expectedSession: current)
     }
 
-    func run(script: String, goal: String, plan: CompiledLocalPlan, budget: Budget, requireApproval: Bool = true,
+    func run(script: String, goal: String, plan: CompiledLocalPlan, budget: Budget,
+             requireApproval: Bool = true, sandbox: Bool = true,
              receive: @escaping @MainActor (AgentEvent) -> Void) async throws -> String {
         guard let endpoint = ready, engine?.running == true, script.hasPrefix("/") else { throw FailureBanner.unavailable }
         guard agent == nil, !generating else { throw FailureBanner.busy }
@@ -296,6 +296,7 @@ actor EngineSupervisor {
                     "--base-url", "http://127.0.0.1:\(endpoint.port)", "--events-jsonl", "--no-disk-artifacts",
                     "--auth-token-fd", "3", "--control-fd", "4", "--quiet", "--verify-cmd", plan.verifyID + "=" + spec,
                     "--max-steps-per-task", String(budget.maxTurns), "--cmd-timeout", String(budget.timeoutSeconds)]
+        if sandbox { args.append("--sandbox") }
         if requireApproval { args.append("--require-approval") }
         let envelope: [String: Any] = ["goal": goal, "revisions": plan.files.mapValues(\.digest),
                                        "commands": budget.maxCommands, "seconds": budget.timeoutSeconds]
