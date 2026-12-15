@@ -645,7 +645,7 @@ def exp_niah(args: argparse.Namespace) -> List[Dict[str, Any]]:
                 print(f"[niah] kv={kv} ctx={label} depth={depth}%...", flush=True)
                 r = run_q4m(args.binary, cmd, measure_mem=True, timeout_s=3600, capture_stdout=True)
                 out_txt = r.pop("_stdout_text", "")
-                matched = bool(r["status"] == "ok" and passkey in out_txt)
+                matched = bool(r["status"] == "ok" and out_txt.strip() == passkey)
                 r["experiment"] = "niah"
                 r["kv_mode"] = kv
                 r["bucket"] = label

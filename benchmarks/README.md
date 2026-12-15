@@ -139,4 +139,4 @@ python3 benchmarks/run_agent_ablation.py \
   --out benchmarks/results/agent_ablation_<host>.json
 ```
 
-All outputs record numeric telemetry, provenance hashes, and SHA-256 parity hashes only, never prompt or completion text.
+All outputs record numeric telemetry, provenance hashes, and SHA-256 parity hashes only, never user prompts or free-form completions (NIAH rows record synthetic expected passkeys and guardrail refusal diagnostics).

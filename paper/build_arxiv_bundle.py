@@ -134,12 +134,13 @@ def build_bundle(out_tar: Path, skip_fill: bool = False) -> None:
             raise SystemExit("FAIL: tectonic did not produce main.pdf")
 
         pdftotext = shutil.which("pdftotext")
-        if pdftotext:
-            txt = subprocess.check_output([pdftotext, str(pdf), "-"], text=True, errors="replace")
-            if "??" in txt:
-                raise SystemExit("FAIL: unresolved '??' found in compiled PDF text")
-            if "\u2014" in txt:
-                raise SystemExit("FAIL: em dash found in compiled PDF text")
+        if not pdftotext:
+            raise SystemExit("FAIL: pdftotext not found on PATH; cannot verify compiled PDF text")
+        txt = subprocess.check_output([pdftotext, str(pdf), "-"], text=True, errors="replace")
+        if "??" in txt:
+            raise SystemExit("FAIL: unresolved '??' found in compiled PDF text")
+        if "\u2014" in txt:
+            raise SystemExit("FAIL: em dash found in compiled PDF text")
 
         bundle_entries: List[tuple[Path, str]] = [
             (tmp_dir / "main.tex", "main.tex"),

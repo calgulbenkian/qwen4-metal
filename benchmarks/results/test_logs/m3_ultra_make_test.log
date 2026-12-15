@@ -68,7 +68,7 @@ test_app: PASS (198 checks)
 ./build/test_smoke
 test_smoke: PASS on Apple M3 Ultra (64 elements)
 ./build/test_slice1 ./build/qwen4-metal
-test_slice1 (tmp /Users/caloustemain/switchboard2-home/userdata/antigravity-tmp/ac0a3dfd6ddd/run-38Bokz/q4m_slice1_2mrdKm)
+test_slice1 (tmp <redacted-tmp>/q4m_slice1_2mrdKm)
   gguf: type traits                            ok
   gguf: valid single file + accessors          ok
   gguf: alignment                              ok

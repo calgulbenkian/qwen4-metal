@@ -12,13 +12,16 @@ Zero runtime dependency inside qwen4-metal: llama-completion is supplied only vi
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -41,7 +44,6 @@ _RE_LLAMA_EVAL = re.compile(
 _RE_PEAK_FOOTPRINT = re.compile(r"(\d+)\s+peak memory footprint")
 _RE_MAX_RSS = re.compile(r"(\d+)\s+maximum resident set size")
 _RE_LLAMA_KV_BUF = re.compile(r"MTL0 KV buffer size\s*=\s*([0-9.]+)\s*MiB")
-_RE_LLAMA_MODEL_BUF = re.compile(r"(CPU_Mapped|MTL0_Mapped|MTL0|CPU)\s+model buffer size\s*=\s*([0-9.]+)\s*MiB")
 
 
 def _check_studio_ollama_guard(profile: str) -> None:
@@ -51,16 +53,24 @@ def _check_studio_ollama_guard(profile: str) -> None:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         with opener.open("http://127.0.0.1:11434/api/ps", timeout=3) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-            if data.get("models"):
+            if not isinstance(data, dict) or not isinstance(data.get("models"), list):
+                raise SystemExit("Refusing Studio benchmark: unexpected /api/ps JSON from Ollama.")
+            if data["models"]:
                 raise SystemExit("Refusing Studio benchmark while Ollama has resident models.")
     except SystemExit:
         raise
-    except Exception:
-        pass
+    except urllib.error.URLError as exc:
+        reason = getattr(exc, "reason", None)
+        if isinstance(reason, ConnectionRefusedError) or getattr(reason, "errno", None) == errno.ECONNREFUSED:
+            pass  # Ollama service is not running on loopback
+        else:
+            raise SystemExit(f"Refusing Studio benchmark: Ollama guard probe failed ({exc}).") from exc
+    except Exception as exc:
+        raise SystemExit(f"Refusing Studio benchmark: Ollama guard probe failed ({exc}).") from exc
     vm = read_vm_stats()
     avail_gib = vm["avail_bytes"] / (1024 ** 3)
     if avail_gib < 32.0:
-        raise SystemExit(f"Refusing Studio llama.cpp run: host available RAM {avail_gib:.1f} GiB < 32.0 GiB")
+        raise SystemExit(f"Refusing Studio comparison run: host available RAM {avail_gib:.1f} GiB < 32.0 GiB")
 
 
 def _run_llamacpp(
@@ -93,19 +103,37 @@ def _run_llamacpp(
 
     vm0 = read_vm_stats()
     t0 = time.monotonic()
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
     try:
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout_s)
+        stdout_b, stderr_b = proc.communicate(timeout=timeout_s)
     except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+            proc.communicate(timeout=3)
+        except Exception:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except Exception:
+                pass
+            try:
+                proc.communicate(timeout=3)
+            except Exception:
+                pass
         return {"rc": 124, "status": "timeout", "wall_s": round(time.monotonic() - t0, 3)}
     wall_s = time.monotonic() - t0
     vm1 = read_vm_stats()
-    stderr_txt = proc.stderr.decode("utf-8", errors="replace")
+    stderr_txt = stderr_b.decode("utf-8", errors="replace")
 
     rec: Dict[str, Any] = {
         "rc": proc.returncode,
         "status": "ok" if proc.returncode == 0 else "failed",
         "wall_s": round(wall_s, 3),
-        "stdout_bytes": len(proc.stdout),
+        "stdout_bytes": len(stdout_b),
     }
 
     mf = _RE_PEAK_FOOTPRINT.search(stderr_txt)
@@ -175,6 +203,9 @@ def main() -> int:
         "128k": (124000, 131072, 32),
     }
     wanted = [p.strip() for p in args.points.split(",") if p.strip()]
+    unknown = [p for p in wanted if p not in point_specs]
+    if not wanted or unknown:
+        raise SystemExit(f"Invalid --points {args.points!r}; choose from {', '.join(point_specs)}")
     rows: List[Dict[str, Any]] = []
 
     with tempfile.TemporaryDirectory(prefix="q4m-cmp-") as tmpdir:
@@ -186,6 +217,7 @@ def main() -> int:
 
             # 1. qwen4-metal (nvfp4 and f16)
             for kv in ("nvfp4", "f16"):
+                _check_studio_ollama_guard(args.profile)
                 vm0 = read_vm_stats()
                 cmd = [
                     "--model", args.model,
@@ -248,7 +280,8 @@ def main() -> int:
             out_path.write_text(json.dumps({"host": host, "rows": rows}, indent=2) + "\n", encoding="utf-8")
 
     print(f"Wrote {args.out} ({len(rows)} rows)", flush=True)
-    return 0
+    bad = [r for r in rows if r.get("status") not in ("ok", "guardrail_refused")]
+    return 1 if bad else 0
 
 
 if __name__ == "__main__":

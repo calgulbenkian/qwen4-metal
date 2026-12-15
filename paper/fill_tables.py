@@ -48,9 +48,12 @@ def load_suite(path: Path, expected_rows: int, allowed_refused: int = 0) -> Dict
         raise SystemExit(f"FAIL-CLOSED: {path.name} recorded git_dirty={host.get('git_dirty')} (must be false)")
     if not host.get("binary_sha256") or host.get("binary_sha256") == "unknown":
         raise SystemExit(f"FAIL-CLOSED: {path.name} missing binary_sha256")
-    failed = [r for r in rows if r.get("status") == "failed"]
-    if failed:
-        raise SystemExit(f"FAIL-CLOSED: {path.name} contains {len(failed)} unexpected failed rows")
+    bad_status = [r for r in rows if r.get("status") not in ("ok", "guardrail_refused")]
+    if bad_status:
+        statuses = sorted({str(r.get("status")) for r in bad_status})
+        raise SystemExit(
+            f"FAIL-CLOSED: {path.name} contains {len(bad_status)} unexpected non-ok/non-refused rows: {statuses}"
+        )
     refused = [r for r in rows if r.get("status") == "guardrail_refused"]
     if len(refused) != allowed_refused:
         raise SystemExit(
@@ -150,9 +153,9 @@ def main() -> None:
             m[f"ctx_{prefix}_{bkey}_dec"] = f"{r['decode_tps']:.1f}"
             m[f"ctx_{prefix}_{bkey}_pre"] = f"{r['prefill_tps']:.1f}"
 
-    # Before-vs-after Slice 12A+12B deltas at 16K and 30K
+    # Before-vs-after Slice 12A-13A deltas across all 5 ctx points
     for prefix, new_rows, old_rows in [("st", st, old_st), ("m4", m4, old_m4), ("m1", m1, old_m1)]:
-        for bkey in ("short", "16k", "30k"):
+        for bkey in ("short", "1k", "4k", "16k", "30k"):
             nr = find_one(new_rows, f"new_{prefix}", experiment="ctx", kv_mode="nvfp4", bucket=bkey, status="ok")
             orow = find_one(old_rows, f"old_{prefix}", experiment="ctx", kv_mode="nvfp4", bucket=bkey, rc=0)
             m[f"gain_{prefix}_{bkey}_dec"] = pct_gain(nr["decode_tps"], orow["decode_tps"])
@@ -440,6 +443,18 @@ def main() -> None:
     all_niah = niah_st + niah_m4 + niah_m1
     niah_completed = [r for r in all_niah if r["status"] == "ok"]
     niah_refused = [r for r in all_niah if r["status"] == "guardrail_refused"]
+    if len(niah_completed) + len(niah_refused) != len(all_niah):
+        raise SystemExit(
+            f"FAIL-CLOSED: NIAH unexpected status count: ok={len(niah_completed)} refused={len(niah_refused)} total={len(all_niah)}"
+        )
+    for r in niah_completed:
+        exp_key = r.get("passkey_expected")
+        if not isinstance(exp_key, str) or not exp_key:
+            raise SystemExit(f"FAIL-CLOSED: NIAH row missing passkey_expected: {r}")
+        if r.get("stdout_bytes") != len(exp_key) + 1:
+            raise SystemExit(
+                f"FAIL-CLOSED: NIAH row stdout_bytes={r.get('stdout_bytes')} != len(passkey)+1 ({len(exp_key) + 1})"
+            )
     niah_matched = [r for r in niah_completed if r.get("exact_match") is True]
     if len(niah_matched) != len(niah_completed):
         raise SystemExit(
@@ -458,8 +473,11 @@ def main() -> None:
         for pt in pts:
             cell_rows = [r for r in sub_all if r["bucket"] == pt]
             ok_rows = [r for r in cell_rows if r["status"] == "ok"]
+            ref_rows = [r for r in cell_rows if r["status"] == "guardrail_refused"]
+            if len(ok_rows) + len(ref_rows) != len(cell_rows):
+                raise SystemExit(f"FAIL-CLOSED: NIAH {prefix}/{kv}/{pt} contains non-ok/non-refused row")
             hit_rows = [r for r in ok_rows if r.get("exact_match") is True]
-            ref_n = len(cell_rows) - len(ok_rows)
+            ref_n = len(ref_rows)
             tag = f"{len(hit_rows)}/{len(ok_rows)}" + (f" ({ref_n} ref.)" if ref_n else "")
             m[f"niah_{prefix}_{kv}_{pt}_hit"] = tag
             if ok_rows:
@@ -499,12 +517,16 @@ def main() -> None:
                     m[f"cmp_{htag}_{cfg}_{bkt}_rss_gib"] = f"{r['max_rss_mb'] / 1024.0:.2f}"
                     m[f"cmp_{htag}_{cfg}_{bkt}_peak_gib"] = f"{r['peak_footprint_mb'] / 1024.0:.2f}"
                     m[f"cmp_{htag}_{cfg}_{bkt}_swap"] = f"{int(r['swapouts_delta']):,}"
-                else:
+                elif r["status"] == "guardrail_refused":
                     m[f"cmp_{htag}_{cfg}_{bkt}_pre"] = "refused"
                     m[f"cmp_{htag}_{cfg}_{bkt}_dec"] = "refused"
                     m[f"cmp_{htag}_{cfg}_{bkt}_rss_gib"] = "refused"
                     m[f"cmp_{htag}_{cfg}_{bkt}_peak_gib"] = "refused"
-                    m[f"cmp_{htag}_{cfg}_{bkt}_swap"] = "0"
+                    m[f"cmp_{htag}_{cfg}_{bkt}_swap"] = f"{int(r.get('swapouts_delta', 0)):,}"
+                else:
+                    raise SystemExit(
+                        f"FAIL-CLOSED: unexpected compare status {r.get('status')!r} on {htag}/{cfg}/{bkt}"
+                    )
 
         # 128K decode retention % and RSS/peak savings of q4m_nvfp4 vs llamacpp_mmap_f16
         q128 = find_one(rows, f"cmp_{htag}_q128", config="q4m_nvfp4_fnocache", bucket="128k", status="ok")
@@ -515,6 +537,23 @@ def main() -> None:
         if htag == "m4":
             qf128 = find_one(rows, "cmp_m4_qf128", config="q4m_f16_fnocache", bucket="128k", status="ok")
             m["cmp_m4_128k_f16_dec_pct"] = f"{100.0 * qf128['decode_tps'] / l128['decode_tps']:.1f}\\%"
+
+    # Prefill ratios of llamacpp_mmap_f16 over q4m_nvfp4_fnocache across all lengths and 30K-128K
+    all_pre_ratios: List[float] = []
+    long_pre_ratios: List[float] = []
+    for htag, rows in [("st", cmp_st), ("m4", cmp_m4), ("m1", cmp_m1)]:
+        for bkt in ("short", "30k", "128k"):
+            qr = find_one(rows, f"cmp_pr_q_{htag}_{bkt}", config="q4m_nvfp4_fnocache", bucket=bkt, status="ok")
+            lr = find_one(rows, f"cmp_pr_l_{htag}_{bkt}", config="llamacpp_mmap_f16", bucket=bkt, status="ok")
+            ratio = lr["prefill_tps"] / qr["prefill_tps"]
+            all_pre_ratios.append(ratio)
+            if bkt in ("30k", "128k"):
+                long_pre_ratios.append(ratio)
+            m[f"cmp_{htag}_{bkt}_pre_ratio"] = f"{ratio:.2f}$\\times$"
+    m["cmp_pre_ratio_all_lo"] = f"{min(all_pre_ratios):.1f}$\\times$"
+    m["cmp_pre_ratio_all_hi"] = f"{max(all_pre_ratios):.1f}$\\times$"
+    m["cmp_pre_ratio_long_lo"] = f"{min(long_pre_ratios):.1f}$\\times$"
+    m["cmp_pre_ratio_long_hi"] = f"{max(long_pre_ratios):.1f}$\\times$"
 
     # ------------------------------------------------------------------
     # Write paper/generated_metrics.tex
@@ -631,7 +670,8 @@ def main() -> None:
             "llamacpp_compare": (
                 "python3 benchmarks/run_llamacpp_compare.py --q4m-bin ./build/qwen4-metal --llama-bin <llama-completion> "
                 "--llama-git-sha f5b4584 --model <gguf> --profile <studio|macbook|m1-32gb> "
-                "--points short,30k,128k [--include-no-mmap] --out benchmarks/results/llamacpp_comparison_<host>.json"
+                "--host-label <studio-m3ultra|macbook-m4pro|macbook-m1max> --points short,30k,128k "
+                "[--include-no-mmap on studio] --out benchmarks/results/llamacpp_comparison_<host>.json"
             ),
             "agent_ablation": (
                 "python3 benchmarks/run_agent_ablation.py --model ~/qwen4-metal/models/Qwen4-35B-A3B-OBLITERATED.i1-Q4_K_M.gguf "

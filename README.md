@@ -27,13 +27,13 @@ Hard-coding this exact graph in C++20 + fused Metal shaders gives us:
 | Host | Spec / Guardrails | Evaluated GGUF | 28.7K Prefill / Decode (`nvfp4`) | 122.9K (128K) Pre / Dec / Peak | 16K-128K NIAH Recall | 128K RAM vs `llama.cpp` |
 |---|---|---|---|---|---|---|
 | **Mac Studio (M3 Ultra)** | 60-core GPU, 96 GiB (`studio`: locked 16 GiB floor) | `i1-Q4_K_M` (33.53 GiB) + `MTP` + `Q8_0` PLE | **569.4** / **48.5** tok/s | **520.1** / **41.0** tok/s @ 22.08 GiB (0 swap) | **24/24** (`12/12` `nvfp4` + `12/12` `f16`) | **-2.12 GiB** (84.0% dec) |
-| **MacBook Pro (M4 Pro)** | 20-core GPU, 48 GiB (`macbook`: 38 GiB GPU cap) | `i1-Q4_K_M` (33.53 GiB) | **246.3** / **38.0** tok/s | **227.7** / **34.5** tok/s @ 21.83 GiB | **9/9** (`nvfp4`, 32K-128K) | **-1.88 GiB** (90.7% dec) |
-| **MacBook Pro (M1 Max)** | 32-core GPU, 32 GiB (`m1-32gb`: 19.5 GiB GPU cap) | `i1-IQ4_XS` (31.15 GiB) + `Q8_0` PLE | **148.2** / **29.5** tok/s | **93.8** / **23.3** tok/s @ 19.34 GiB | **8/8** completed (1 guardrail ref.) | **-2.12 GiB** (76.8% dec) |
+| **MacBook Pro (M4 Pro)** | 20-core GPU, 48 GiB (`macbook`: 38 GiB GPU cap) | `i1-Q4_K_M` (33.53 GiB) | **246.3** / **38.0** tok/s | **227.7** / **34.5** tok/s @ 21.83 GiB (233.7K host swap) | **9/9** (`nvfp4`, 32K-128K) | **-1.88 GiB** (90.7% dec) |
+| **MacBook Pro (M1 Max)** | 32-core GPU, 32 GiB (`m1-32gb`: 19.5 GiB GPU cap) | `i1-IQ4_XS` (31.15 GiB) + `Q8_0` PLE | **148.2** / **29.5** tok/s | **93.8** / **23.3** tok/s @ 19.34 GiB (826.5K host swap) | **8/8** completed (1 guardrail ref.) | **-2.12 GiB** (76.8% dec) |
 
 Additional verified highlights (see [`paper/main.pdf`](paper/main.pdf) and [`benchmarks/README.md`](benchmarks/README.md) for full provenance and tables):
-- **Speculative decoding:** up to **112.2 tok/s (2.03x)** Hybrid (`--spec-ngram 6 --spec-mtp 2`) and **108.0 tok/s (1.94x)** fixed N-gram on M3 Ultra code refactoring; **51/51** code-refactor non-baseline trials and **30/30** M1 Max trials match greedy baselines byte-for-byte via SHA-256.
+- **Speculative decoding:** up to **112.2 tok/s (2.03x)** Hybrid (`--spec-ngram 6 --spec-mtp 2`) and **108.0 tok/s (1.94x)** fixed N-gram on M3 Ultra code refactoring; **51/51** code-refactor non-baseline trials and **24/24** non-baseline M1 Max trials match greedy baselines byte-for-byte via SHA-256.
 - **Multi-turn `turn_snap` prefix reuse:** **4.24x** wall-time speedup on M3 Ultra and **4.43x** on M4 Pro across a 10-turn fixed coding transcript (0.4K to 16.3K tokens, **4.91x** fewer fresh prompt tokens, **10/10** exact SHA-256 within and across hosts).
-- **Controlled `llama.cpp` comparison (`f5b4584`, Metal FP16 KV):** `qwen4-metal` cuts 128K physical RAM footprint by 1.88-2.12 GiB across all three Macs while `llama.cpp` remains 2.4-4.3x faster on prefill via wider MMA batching.
+- **Controlled `llama.cpp` comparison (`f5b4584`, Metal FP16 KV):** `qwen4-metal` cuts 128K physical RAM footprint by 1.88-2.12 GiB across all three Macs while `llama.cpp` remains 2.5-4.3x faster on 30K-128K prefill (and up to 9.3x at 461 tokens) via batched Metal prefill kernels.
 
 Built-in `--profile` guardrails: `macbook` and `studio` default to `max_ctx = 32768` (`studio` locks `min_free_ram_bytes >= 16 GiB` so resident Ollama services are never starved); `m1-32gb` defaults to `max_ctx = 4096` with a strict 19.5 GiB GPU cap. An explicit `--max-ctx N` always wins, subject to pre-load working-set admission.
 
@@ -99,4 +99,4 @@ make arxiv         # validates benchmarks/results/* and builds deterministic bui
 
 ## Governance
 
-Built and governed through Calouste 2 BuilderOS (`calgulbenkian/qwen4-metal`, private sibling product repository). No runtime dependency on Calouste 2 in either direction. See [ARCHITECTURE.md](ARCHITECTURE.md) and [AGENTS.md](AGENTS.md).
+Built and governed through Calouste 2 BuilderOS (`calgulbenkian/qwen4-metal`, public sibling product repository). No runtime dependency on Calouste 2 in either direction. See [ARCHITECTURE.md](ARCHITECTURE.md) and [AGENTS.md](AGENTS.md).

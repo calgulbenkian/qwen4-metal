@@ -558,6 +558,9 @@ def make_fig6_niah_llamacpp() -> None:
     grid = np.full((len(row_specs), len(pts)), np.nan)
     labels: List[List[str]] = [["" for _ in pts] for _ in row_specs]
 
+    tot_ok = 0
+    tot_hit = 0
+    pt_tok_vals: Dict[str, List[int]] = {pt: [] for pt in pts}
     for r_i, (_, rows, kv) in enumerate(row_specs):
         for c_i, pt in enumerate(pts):
             sub = [x for x in rows if x["kv_mode"] == kv and x["bucket"] == pt]
@@ -565,8 +568,15 @@ def make_fig6_niah_llamacpp() -> None:
                 labels[r_i][c_i] = "--"
                 continue
             ok = [x for x in sub if x["status"] == "ok"]
+            ref_rows = [x for x in sub if x["status"] == "guardrail_refused"]
+            if len(ok) + len(ref_rows) != len(sub):
+                raise SystemExit(f"FAIL-CLOSED: unexpected NIAH status in fig6 at row={r_i} pt={pt}")
             hit = [x for x in ok if x.get("exact_match") is True]
-            ref = len(sub) - len(ok)
+            tot_ok += len(ok)
+            tot_hit += len(hit)
+            for x in ok:
+                pt_tok_vals[pt].append(int(x["prefill_tokens"]))
+            ref = len(ref_rows)
             grid[r_i, c_i] = len(hit) / max(1, len(ok))
             labels[r_i][c_i] = f"{len(hit)}/{len(ok)}" + (f"\n({ref} ref.)" if ref else "")
 
@@ -592,11 +602,15 @@ def make_fig6_niah_llamacpp() -> None:
     ax1.set_xlim(-0.55, len(pts) - 0.45)
     ax1.set_ylim(len(row_specs) - 0.5, -0.5)
     ax1.set_xticks(range(len(pts)))
-    ax1.set_xticklabels(["16K\n(14.4K)", "32K\n(29.1K)", "64K\n(60.5K)", "128K\n(121.4K)"], fontsize=7.0)
+    xtick_lbls = []
+    for pt in pts:
+        avg_k = (sum(pt_tok_vals[pt]) / len(pt_tok_vals[pt])) / 1000.0
+        xtick_lbls.append(f"{pt.upper()}\n({avg_k:.1f}K)")
+    ax1.set_xticklabels(xtick_lbls, fontsize=7.0)
     ax1.set_yticks(range(len(row_specs)))
     ax1.set_yticklabels([x[0] for x in row_specs], fontsize=7.3)
     ax1.set_xlabel("Context Window (Populated Prompt Tokens)")
-    ax1.set_title("(a) 16K-128K NIAH Exact Passkey Recall (41/41)")
+    ax1.set_title(f"(a) 16K-128K NIAH Exact Passkey Recall ({tot_hit}/{tot_ok})")
 
     # Panel (b): 128K Memory (Peak Footprint vs mmap RSS) & Decode Retention vs llama.cpp
     hosts_cmp = [
