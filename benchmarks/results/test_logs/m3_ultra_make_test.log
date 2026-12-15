@@ -11,6 +11,7 @@
 /usr/bin/clang++ -std=c++20 -O3 -Wall -Wextra -Werror -Isrc -ObjC++ -fobjc-arc -MMD -MP -MF build/test_slice12a.d tests/test_slice12a.mm build/dequant.o build/engram.o build/gguf.o build/json.o build/metal_shaders.o build/profiles.o build/sampler.o build/speculative.o build/tokenizer.o build/ui_html.o build/metal_ctx.o build/metal_ops.o build/qwen4_model.o build/server.o -framework Metal -framework Foundation -o build/test_slice12a
 /usr/bin/clang++ -std=c++20 -O3 -Wall -Wextra -Werror -Isrc -ObjC++ -fobjc-arc -MMD -MP -MF build/test_slice12b.d tests/test_slice12b.mm build/dequant.o build/engram.o build/gguf.o build/json.o build/metal_shaders.o build/profiles.o build/sampler.o build/speculative.o build/tokenizer.o build/ui_html.o build/metal_ctx.o build/metal_ops.o build/qwen4_model.o build/server.o -framework Metal -framework Foundation -o build/test_slice12b
 /usr/bin/clang++ -std=c++20 -O3 -Wall -Wextra -Werror -Isrc -ObjC++ -fobjc-arc -MMD -MP -MF build/test_slice12c.d tests/test_slice12c.mm build/dequant.o build/engram.o build/gguf.o build/json.o build/metal_shaders.o build/profiles.o build/sampler.o build/speculative.o build/tokenizer.o build/ui_html.o build/metal_ctx.o build/metal_ops.o build/qwen4_model.o build/server.o -framework Metal -framework Foundation -o build/test_slice12c
+/usr/bin/clang++ -std=c++20 -O3 -Wall -Wextra -Werror -Isrc -ObjC++ -fobjc-arc -MMD -MP -MF build/test_slice13a.d tests/test_slice13a.mm build/dequant.o build/engram.o build/gguf.o build/json.o build/metal_shaders.o build/profiles.o build/sampler.o build/speculative.o build/tokenizer.o build/ui_html.o build/metal_ctx.o build/metal_ops.o build/qwen4_model.o build/server.o -framework Metal -framework Foundation -o build/test_slice13a
 check-no-mmap: PASS
 check-headers: PASS
 python3 -m unittest -v tests/test_q4m_agent.py tests/test_q4m_broker.py
@@ -31,6 +32,7 @@ test_predictive_compaction_preserves_state_and_history (tests.test_q4m_agent.Tes
 test_private_cli_events_and_approval (tests.test_q4m_agent.TestController) ... ok
 test_repair_caps_and_repeat (tests.test_q4m_agent.TestController) ... ok
 test_repeated_failure_stops_repair (tests.test_q4m_agent.TestController) ... ok
+test_sandbox_events_and_report (tests.test_q4m_agent.TestController) ... ok
 test_snapshot_pressure_and_health_fallback (tests.test_q4m_agent.TestController) ... ok
 test_tokenize_legacy_only_and_cap_feedback (tests.test_q4m_agent.TestController) ... ok
 test_workbench_reviewed_plan (tests.test_q4m_agent.TestController) ... ok
@@ -46,24 +48,27 @@ test_confined_descriptors (tests.test_q4m_broker.TestBroker) ... ok
 test_fixed_argv_environment_and_evidence (tests.test_q4m_broker.TestBroker) ... ok
 test_group_timeout_and_cancel (tests.test_q4m_broker.TestBroker) ... ok
 test_kill_group_exited_unreaped_leader (tests.test_q4m_broker.TestBroker) ... ok
+test_sandbox_commands (tests.test_q4m_broker.TestBroker) ... ok
+test_sandbox_fails_closed (tests.test_q4m_broker.TestBroker) ... ok
 test_stale_and_ambiguous (tests.test_q4m_broker.TestBroker) ... ok
 test_streaming_range_and_cache (tests.test_q4m_broker.TestBroker) ... ok
 
 ----------------------------------------------------------------------
-Ran 34 tests in 16.565s
+Ran 37 tests in 19.423s
 
 OK
 ./app/build_app.sh
 build/Qwen4 Metal.app/Contents/Info.plist: OK
+build/Qwen4 Metal.app: replacing existing signature
 ./app/build_app.sh test
-Host and structurer checks 18
-Decompiler checks 117
-Live subprocess checks 18
-test_app: PASS (153 checks)
+Host and structurer checks 48
+Decompiler checks 125
+Live subprocess checks 25
+test_app: PASS (198 checks)
 ./build/test_smoke
 test_smoke: PASS on Apple M3 Ultra (64 elements)
 ./build/test_slice1 ./build/qwen4-metal
-test_slice1 (tmp /Users/caloustemain/switchboard2-home/userdata/antigravity-tmp/ac0a3dfd6ddd/run-0RDj9v/q4m_slice1_n3lIdi)
+test_slice1 (tmp <redacted-tmp>/q4m_slice1_2mrdKm)
   gguf: type traits                            ok
   gguf: valid single file + accessors          ok
   gguf: alignment                              ok
@@ -129,7 +134,7 @@ test_slice3
   qsa: dense equivalence (seq <= top_k), no indexer        ok
   qsa: real dims (16/2 heads, hd 256, rope 64)             ok
   qsa: fail-closed validation                              ok
-    full model: max |logit err| = 4.63e-07 over 16 positions x 271 vocab (max |logit| 2.02)
+    full model: max |logit err| = 4.54e-07 over 16 positions x 271 vocab (max |logit| 2.02)
   model: Metal logits vs FP64 full-model reference         ok
   model: merged layout == separate layout                  ok
   model: prefill+decode == step-by-step, ubatch            ok
@@ -190,7 +195,7 @@ test_slice7
   tools: format_chat_with_tools template                   ok
   tools: parse_assistant_output JSON/XML/malformed         ok
   profiles: macbook/studio 32768, m1 4096, explicit wins   ok
-    snapshot: 66144 floats (258.4 KiB) at n_past 12; single-chunk diff 3.28e-07
+    snapshot: 66144 floats (258.4 KiB) at n_past 12; single-chunk diff 3.87e-07
   engine: snapshot save/restore bit-exact + fail closed    ok
     parallel gather: 256 rows over 8 threads (hardware_concurrency 28)
   engram: parallel gather_rows + opt-in row cache          ok
@@ -235,26 +240,26 @@ test_slice9
   2 NaN propagation / isolation, every new kernel          ok
   2 merged == separate bits (k256, s8, mm_sg)              ok
   2 chunked 4+9+32 == single 45 launch bits                ok
-    --ple-gguf: worst |logit err| vs FP64 (external Q8_0 / F32) = 4.59e-07
+    --ple-gguf: worst |logit err| vs FP64 (external Q8_0 / F32) = 4.89e-07
   3 --ple-gguf: external Q8_0 / F32 Engram tables          ok
   4 MTP: nextn_predict_layers 5-block == 4-layer bits      ok
-    overlapped decode: max |logit err| vs FP64 = 4.63e-07, 16 overlapped steps
+    overlapped decode: max |logit err| vs FP64 = 4.54e-07, 16 overlapped steps
   5 overlapped Engram prefetch: bits + fail-closed         ok
-    --ppl: worst |nll - independent FP64 cross-entropy| = 4.26e-07 over 5 modes (60 tokens)
+    --ppl: worst |nll - independent FP64 cross-entropy| = 4.14e-07 over 5 modes (60 tokens)
     --ppl: nll 5.734763 (FP64 model 5.734763), ppl 309.4397
   6 --ppl CLI vs FP64 cross-entropy + fail-closed          ok
   6 --ple-gguf CLI / --inspect / /health                   ok
-    bench narrow-K BF16 256->8192 (T=1)          before      7.06 us  after      7.18 us  speedup  0.98x  (weights 584.3 GB/s after)
-    bench split-8 BF16 8192->260 (T=1)           before      7.75 us  after      6.47 us  speedup  1.20x  (weights 658.4 GB/s after)
-    bench split-8 Q4_K 8192->260 (T=1)           before     14.01 us  after      7.22 us  speedup  1.94x  (weights 166.0 GB/s after)
-    bench Q6_K vectorized 2048->248320 (T=1)     before    718.33 us  after    709.37 us  speedup  1.01x  (weights 588.1 GB/s after)
-    bench mm_sg Q4_K 2048->8192 (T=64)           before    650.15 us  after    231.23 us  speedup  2.81x  (weights 40.8 GB/s after)
-    bench mm_sg Q4_K 2048->8192 (T=256)          before   2575.90 us  after    770.01 us  speedup  3.35x  (weights 12.3 GB/s after)
+    bench narrow-K BF16 256->8192 (T=1)          before      6.84 us  after      6.64 us  speedup  1.03x  (weights 631.7 GB/s after)
+    bench split-8 BF16 8192->260 (T=1)           before      8.39 us  after      6.70 us  speedup  1.25x  (weights 635.4 GB/s after)
+    bench split-8 Q4_K 8192->260 (T=1)           before     15.30 us  after      8.30 us  speedup  1.84x  (weights 144.4 GB/s after)
+    bench Q6_K vectorized 2048->248320 (T=1)     before    766.16 us  after    707.57 us  speedup  1.08x  (weights 589.6 GB/s after)
+    bench mm_sg Q4_K 2048->8192 (T=64)           before    649.63 us  after    230.50 us  speedup  2.82x  (weights 40.9 GB/s after)
+    bench mm_sg Q4_K 2048->8192 (T=256)          before   2575.12 us  after    769.84 us  speedup  3.34x  (weights 12.3 GB/s after)
   bench: new kernels vs the kernels they replace           ok
 test_slice9: PASS (3126 checks)
 ./build/test_slice10 ./build/qwen4-metal
 test_slice10
-    NgramDrafter at 16K+ tokens: 0.039 us per push + draft(8), 0.002 us per push, 2.3 MB fixed
+    NgramDrafter at 16K+ tokens: 0.045 us per push + draft(8), 0.002 us per push, 2.3 MB fixed
   3 NgramDrafter: longest / recent / periodic / window / us ok
   4 spec_verify_step greedy == Sampler + fail-closed       ok
     MC delta draft (top-1)                      TV 0.00592 (N=50000)
@@ -283,7 +288,7 @@ test_slice10
     CLI --spec-ngram 4: 145 identical stdout bytes, drafted=12 accepted=3
   5 e2e greedy 0-diff --spec-ngram (engine + CLI)          ok
   6 MTP load / unload / fail-closed                        ok
-    MTP blk.4 vs FP64: step0 4.030e-07, chained step1 2.620e-07, after commit 1.828e-07 / 2.209e-07 (base hidden 1.192e-06)
+    MTP blk.4 vs FP64: step0 2.225e-07, chained step1 2.800e-07, after commit 1.819e-07 / 2.361e-07 (base hidden 7.264e-07)
   6 MTP draft step vs FP64 reference + rollback            ok
     --spec-mtp 2: drafted=16 accepted=0 rate=0.0% verify_steps=8
     hybrid --spec-ngram 4 --spec-mtp 2: drafted=18 accepted=2 rate=11.1% verify_steps=8 (ngram steps 2, mtp steps 6)
@@ -292,7 +297,7 @@ test_slice10
     /health: spec_drafted 18 (ngram) / 45 (hybrid); replies byte-identical
   7 /health spec fields + server parity                    ok
   7 --ppl out-of-vocabulary target fails closed            ok
-  report: MC TV max 0.00710 | MTP vs FP64 max 4.030e-07 | rollback a>=1 max 0.000e+00, a=0 max 0.000e+00 over 60 cases (a=0 compact KV byte diffs 0) | ngram 0.039 us
+  report: MC TV max 0.00710 | MTP vs FP64 max 2.800e-07 | rollback a>=1 max 0.000e+00, a=0 max 0.000e+00 over 60 cases (a=0 compact KV byte diffs 0) | ngram 0.045 us
 test_slice10: PASS (1551 checks)
 ./build/test_slice12a ./build/qwen4-metal
   XNU queues and Studio floor                              ok
@@ -322,4 +327,12 @@ test_slice12b: PASS (1817 checks)
   inherited authentication and readiness                   ok
   snapshot estimates                                       ok
   token counts, chat continuity and split avoidance        ok
-test_slice12c: PASS (130 checks)
+test_slice12c: PASS (133 checks)
+./build/test_slice13a ./build/qwen4-metal
+  grouped tiles and bitwise indexed matmul                 ok
+  selected softmax vs FP64                                 ok
+  merged and separate grouped MoE vs FP64                  ok
+  paired decode vs separate experts                        ok
+  MTP committed snapshot and tentative draft               ok
+  turn snapshot limits                                     ok
+test_slice13a: PASS (189890 checks)

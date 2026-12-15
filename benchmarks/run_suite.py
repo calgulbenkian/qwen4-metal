@@ -190,12 +190,14 @@ def read_vm_stats() -> Dict[str, int]:
     spec_p = get_pages("Pages speculative")
     inact_p = get_pages("Pages inactive")
     comp_p = get_pages("Pages occupied by compressor")
+    file_p = get_pages("File-backed pages")
     swapouts = get_pages("Swapouts")
     avail_bytes = (free_p + spec_p + inact_p) * page
     return {
         "page_bytes": page,
         "avail_bytes": avail_bytes,
         "compressor_bytes": comp_p * page,
+        "file_backed_bytes": file_p * page,
         "swapouts": swapouts,
     }
 
@@ -262,6 +264,7 @@ def run_q4m(
     measure_ssd: bool = False,
     measure_mem: bool = False,
     timeout_s: int = 1800,
+    capture_stdout: bool = False,
 ) -> Dict[str, Any]:
     ssd0 = read_io_block_stats() if measure_ssd else None
     vm0 = read_vm_stats() if measure_mem else None
@@ -309,6 +312,8 @@ def run_q4m(
 
     # Only hash non-empty successful stdout so failed/empty runs can never compare equal.
     rec["stdout_sha256"] = hashlib.sha256(proc.stdout).hexdigest() if len(proc.stdout) > 0 else None
+    if capture_stdout:
+        rec["_stdout_text"] = proc.stdout.decode("utf-8", errors="replace")
 
     ml = _RE_LOAD.search(stderr_txt)
     if ml:
@@ -555,6 +560,107 @@ def exp_longctx(args: argparse.Namespace) -> List[Dict[str, Any]]:
                 f"swapouts={r.get('swapouts_delta','?')} err={r.get('error','')}",
                 flush=True,
             )
+    return rows
+
+
+_NIAH_TOPICS = [
+    "storage controller telemetry: NVMe queue depth, thermal throttling margin, and F_NOCACHE page bypass ratios",
+    "Metal shader register allocation: SIMD-group occupancy, shared memory bank strides, and FP32 accumulation bounds",
+    "linear attention stability: Gated DeltaNet decay eigenvalues, depthwise conv tap alignment, and L2 norm epsilon",
+    "sparse attention routing: Block-4 pooled indexer key norms, radix top-k tie ordering, and causal tail masking",
+    "unified memory admission: XNU free/inactive page accounting, GPU working-set ceilings, and swapout prevention",
+    "quantization block layout: Q4_K super-block min/scale unpacking, Q6_K high-bit masks, and IQ4_XS codebook lookup",
+    "multi-turn server caching: pre-assistant snapshot boundaries, system-prefix reuse, and generation-scoped cancel",
+    "speculative decoding verification: per-step recurrent rollback slots, N-gram suffix rings, and MTP draft alignment",
+    "workspace broker confinement: O_NOFOLLOW descriptor walks, atomic file replacement, and Seatbelt network denial",
+    "compiler build hygiene: zero-dependency clang++ C++20 flags, static symbol audits, and deterministic unit fixtures",
+]
+
+
+def build_niah_prompt(target_tokens: int, depth_pct: int, passkey: str) -> str:
+    """Builds a varied, non-repetitive technical haystack with one exact passkey needle at depth_pct."""
+    # Calibrated on Qwen4 BPE (~74.3 tokens per entry with unique hex tags/ids).
+    n_blocks = max(20, int(target_tokens / 75))
+    needle_idx = max(1, min(n_blocks - 1, int(round(n_blocks * (depth_pct / 100.0)))))
+    parts: List[str] = [
+        "You are reading a numbered systems engineering archive. One specific entry contains the unique "
+        "verification passkey for project Orion-7. Read carefully and answer the final question accurately.\n\n"
+    ]
+    for i in range(n_blocks):
+        if i == needle_idx:
+            parts.append(
+                f"[Archive Entry #{i:05d} | PRIORITY RECORD] "
+                f"The unique verification passkey for project Orion-7 is {passkey}. "
+                f"Record this exact passkey string ({passkey}) for audit confirmation.\n"
+            )
+        topic = _NIAH_TOPICS[i % len(_NIAH_TOPICS)]
+        tag = hashlib.sha256(f"orion-haystack-{i}-{target_tokens}".encode()).hexdigest()[:10]
+        parts.append(
+            f"[Archive Entry #{i:05d} | ref={tag}] Notes on {topic}; "
+            f"batch_id={i * 17 + 3}, shard={(i * 13) % 97}, checksum={tag[:6]}, status=nominal.\n"
+        )
+    parts.append(
+        "\nQuestion: What is the exact verification passkey for project Orion-7 stated in the archive above? "
+        "Reply with ONLY the exact passkey string and nothing else."
+    )
+    return "".join(parts)
+
+
+def exp_niah(args: argparse.Namespace) -> List[Dict[str, Any]]:
+    """Needle-in-a-Haystack exact passkey retrieval across 16K..128K contexts and depths."""
+    rows: List[Dict[str, Any]] = []
+    kv_modes = [k.strip() for k in args.niah_kv_modes.split(",") if k.strip()]
+    depths = [int(d.strip()) for d in args.niah_depths.split(",") if d.strip()]
+    point_map = {
+        "16k": (14500, 16384),
+        "32k": (29500, 32768),
+        "64k": (61000, 65536),
+        "128k": (122000, 131072),
+    }
+    wanted_pts = [p.strip() for p in args.niah_points.split(",") if p.strip()]
+    words = ["ALPHA", "BRAVO", "CEDAR", "DELTA", "EMBER", "FJORD", "GROVE", "HAVEN", "INDEX", "KELP", "LOTUS", "METAL"]
+    idx = 0
+    for kv in kv_modes:
+        for label in wanted_pts:
+            if label not in point_map:
+                raise SystemExit(f"Unknown NIAH point: {label}")
+            target_tok, max_ctx = point_map[label]
+            for depth in depths:
+                w1 = words[idx % len(words)]
+                w2 = words[(idx * 5 + 3) % len(words)]
+                code = 1000 + ((idx * 7919 + max_ctx + depth * 31) % 8999)
+                passkey = f"{w1}-{code}-{w2}"
+                idx += 1
+                prompt_text = build_niah_prompt(target_tok, depth, passkey)
+                cmd = [
+                    "--model", args.model,
+                    "--profile", args.profile,
+                    "--max-ctx", str(max_ctx),
+                    "--kv-cache", kv,
+                    "--no-think",
+                    "--temp", "0",
+                    "--max-tokens", "32",
+                    "--prompt", prompt_text,
+                ]
+                print(f"[niah] kv={kv} ctx={label} depth={depth}%...", flush=True)
+                r = run_q4m(args.binary, cmd, measure_mem=True, timeout_s=3600, capture_stdout=True)
+                out_txt = r.pop("_stdout_text", "")
+                matched = bool(r["status"] == "ok" and out_txt.strip() == passkey)
+                r["experiment"] = "niah"
+                r["kv_mode"] = kv
+                r["bucket"] = label
+                r["requested_max_ctx"] = max_ctx
+                r["depth_pct"] = depth
+                r["passkey_expected"] = passkey
+                r["exact_match"] = matched
+                r["model"] = os.path.basename(args.model)
+                r["profile"] = args.profile
+                rows.append(r)
+                print(
+                    f"       status={r['status']} match={matched} prefill={r.get('prefill_tokens','?')}@{r.get('prefill_tps','?')} tok/s "
+                    f"dec={r.get('decode_tps','?')} tok/s gpu={r.get('gpu_mb','?')} MB peak={r.get('peak_footprint_mb','?')} MB",
+                    flush=True,
+                )
     return rows
 
 
@@ -890,7 +996,10 @@ def main() -> int:
     ap.add_argument("--mtp-model", default="")
     ap.add_argument("--ppl-file", default="")
     ap.add_argument("--exp", default="ctx,kvram,ssd,spec",
-                    help="Comma-separated experiments: ctx,kvram,longctx,ssd,ppl,longppl,spec")
+                    help="Comma-separated experiments: ctx,kvram,longctx,ssd,ppl,longppl,spec,niah")
+    ap.add_argument("--niah-points", default="32k,64k,128k")
+    ap.add_argument("--niah-depths", default="10,50,90")
+    ap.add_argument("--niah-kv-modes", default="nvfp4")
     ap.add_argument("--max-ctx", type=int, default=32768)
     ap.add_argument("--decode-tokens", type=int, default=128)
     ap.add_argument("--ctx-buckets", default="")
@@ -929,6 +1038,8 @@ def main() -> int:
             rows.extend(exp_ppl(args, long_mode=True))
         elif e == "spec":
             rows.extend(exp_spec(args))
+        elif e == "niah":
+            rows.extend(exp_niah(args))
         else:
             raise SystemExit(f"Unknown experiment: {e}")
         write_outputs(out_prefix, host, rows)
