@@ -2,7 +2,7 @@
 
 Single-model, zero-dependency **C++20 / Objective-C++ + Metal** inference engine built from scratch for **`Qwen4-35B-A3B`** (`qwen4exp` architecture), targeting [`OBLITERATUS/Qwen4-35B-A3B-OBLITERATED`](https://huggingface.co/OBLITERATUS/Qwen4-35B-A3B-OBLITERATED) and compatible `qwen4exp` GGUF exports (including `SC117/Qwen4-35B-A3B-abliterated-UD-GGUF` and stock `Qwen/Qwen4-35B-A3B`).
 
-No `llama.cpp`. No MLX. No Xcode.app required. The core engine (`src/`, 18,600 lines) builds with stock macOS Command Line Tools (`clang++`) and compiles `.metal` shaders at runtime via Apple's public Metal API (macOS 15+ and macOS Tahoe 26.3+). Optional layers stay zero-external-dependency as well: the autonomous workspace harness (`tools/`, 1,692 lines) uses Python 3.9+ stdlib only, and the native macOS workbench (`app/`, 2,191 lines) compiles with stock CLT `swiftc -swift-version 5`.
+No `llama.cpp`. No MLX. No Xcode.app required. The core engine (`src/`) builds with stock macOS Command Line Tools (`clang++`) and compiles `.metal` shaders at runtime via Apple's public Metal API (macOS 15+ and macOS Tahoe 26.3+). Optional layers stay zero-external-dependency as well: the autonomous workspace harness (`tools/`, 1,692 lines) uses Python 3.9+ stdlib only, and the native macOS workbench (`app/`) compiles with stock CLT `swiftc -swift-version 5`.
 
 ## Why a single-model engine?
 
@@ -43,7 +43,8 @@ Built-in `--profile` guardrails: `macbook` and `studio` default to `max_ctx = 32
 - `--ple-gguf PATH` streams the Engram table (`per_layer_token_embd.weight`, plus optional scale) from a standalone GGUF through `F_NOCACHE` + `pread()` at 0 MiB extra persistent RAM, allowing a compact `IQ4_XS` / `Q4_K_M` core to stream a `Q8_0` Engram table.
 - `--ppl FILE` runs bounded streaming FP64 cross-entropy perplexity (`--ppl-ctx`, `--ppl-stride`, `--ppl-max-tokens`) over a single reusable micro-batch logit slice without materializing full `[T, V]` logit matrices.
 - `--spec-ngram K` (0..16), `--no-adaptive-ngram`, and `--spec-mtp K` (0..8) enable hybrid speculative decoding for `--prompt`, `--chat`, and `--serve` with zero-replay `VerifyStepCache` rollback across all KV formats (`f32`/`f16`/`nvfp4`) and Leviathan rejection sampling for `temp > 0`.
-- **Metal roofline & Slice 13A kernels:** full-SIMD `k256` and Split-8 wide-`K` GEMV, hierarchical `simdgroup_float8x8` prefill GEMM with `SmallMmGuard` for `2 <= T <= 17`, GPU-side grouped MoE prefill for `T >= 64` across all 11 formats (0.0 ULP parity), single-threadgroup top-k router, fused single-token `Q4_K`/`Q6_K` gate+up+SwiGLU decode, and threadgroup-local `IQ4_XS` decode LUT (`T == 1`). Run `Q4M_BENCH_MOE=1 build/test_slice13a` or `Q4M_BENCH_IQ4XS=1 build/test_slice13a` for median GPU microbenchmarks.
+- `--dump-next-logits K` with `--prompt` prints a single JSON line containing the top 1 to 256 tokens with full-vocabulary probabilities, 64 stride probes and summary statistics. Add `--max-tokens 0` for JSON alone. No output file is created.
+- **Prefill and decode.** The Studio and MacBook profiles default to `--ubatch 512`. The M1 profile stays at 128 and enforces a 19.5 GiB GPU cap. Expert pairs are grouped at 64 tokens. Starting at 128 tokens, eligible projections use 32×16 FP32 Metal MMA tiles. The reduction order differs from scalar grouping and can change greedy continuations. Decode keeps the fused single-token gate and up projections. Run `Q4M_BENCH_PREFILL=1 build/test_slice14a build/qwen4-metal` to compare grouped kernels.
 
 ## Private server (`--serve`, 127.0.0.1 only)
 
@@ -55,7 +56,7 @@ Built-in `--profile` guardrails: `macbook` and `studio` default to `max_ctx = 32
 
 ## Native SwiftUI workbench (`Qwen4 Metal.app`)
 
-`app/` builds a self-contained macOS SwiftUI app (`build/Qwen4 Metal.app`, 2,191 lines of Swift 5, zero third-party packages, zero Xcode.app requirement) with a stock-CLT geometric `AppIcon.icns` and strict ad-hoc `codesign`:
+`app/` builds a self-contained macOS SwiftUI app (`build/Qwen4 Metal.app`, Swift 5, zero third-party packages, zero Xcode.app requirement) with a stock-CLT geometric `AppIcon.icns` and strict ad-hoc `codesign`:
 
 ```sh
 make app
@@ -63,7 +64,8 @@ make test-app
 open "build/Qwen4 Metal.app"
 ```
 
-- **Zero-friction launch:** `ModelDiscovery` auto-locates local `qwen4exp` GGUFs (filtering out standalone PLE tables) and `AppPreferences` persists only three non-sensitive settings (last model path, profile, sandbox toggle; never credentials or prompts).
+- **Local engine.** The app discovers primary GGUFs separately from external Engram tables. It defaults to NVFP4, adaptive N-gram 6, and zero persistent Engram cache. Changing the context, batch size, KV format, speculation, cache, checkpoint limit or external table restarts the lazy server. Hybrid mode falls back to N-gram when the GGUF has no MTP layer. Live context shows the active mode.
+- **Preferences.** The app saves model and table paths, engine settings, theme and sandbox choice in its own preferences domain. Prompts and credentials stay out of preferences.
 - **Private supervision:** supervises `qwen4-metal` over numeric `127.0.0.1` with inherited `--auth-token-fd` and `--ready-fd` pipes, defaulting to `--sandbox` verification isolation.
 - **Local-to-Frontier 10-Stage Decompiler:** structures engineering briefs locally with Qwen4, scrubs secrets, paths, and identifiers deterministically, runs pairwise same-packet split checks, exports anonymized packets strictly via manual copy/paste (zero outbound network sockets), and validates imported Frontier plans against bound workspace revisions.
 

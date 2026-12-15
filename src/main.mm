@@ -14,6 +14,7 @@
 #include <iostream>
 #include <sstream>
 #include <map>
+#include <numeric>
 #include <string>
 #include <vector>
 
@@ -25,6 +26,7 @@
 #include "dequant.hpp"
 #include "engram.hpp"
 #include "gguf.hpp"
+#include "json.hpp"
 #include "profiles.hpp"
 #include "qwen4_model.hpp"
 #include "sampler.hpp"
@@ -165,6 +167,7 @@ struct GenOptions {
     bool think = true;
     bool raw = false;
     uint32_t max_tokens = 4096;
+    uint32_t dump_k = 0;
     q4m::EngineOptions engine;
     q4m::SamplerParams sampling;
     // Host profile + explicit guardrail flags, resolved after parsing so an
@@ -203,16 +206,17 @@ void usage(FILE* f) {
                  "  --profile NAME      host guardrails: macbook | m1-32gb | studio (explicit flags override)\n"
                  "  --system <text>     system message (chat template)\n"
                  "  --think | --no-think  enable / disable the <think> block (default: --think)\n"
+                 "  --dump-next-logits K  print next-token JSON after --prompt (1..256, --max-tokens 0 for JSON only)\n"
                  "  --raw               feed --prompt verbatim (no chat template)\n"
                  "  --max-tokens N      tokens to generate per reply (default 4096)\n"
                  "  --max-ctx N         context capacity in tokens (default 4096)\n"
-                 "  --ubatch N          prefill micro-batch tokens (default 256)\n"
+                 "  --ubatch N          prefill micro-batch tokens (profile default)\n"
                  "  --temp F --top-p F --min-p F --top-k N --seed N\n"
                  "                      sampling (defaults 0.7 / 0.95 / 0.08 / 0; --temp 0 = greedy)\n"
-                 "  --max-gpu-gb F      cap on GPU memory (0 = uncapped)\n"
+                 "  --max-gpu-gb F      cap on GPU memory (0 = uncapped except m1-32gb, maximum 19.5 GiB)\n"
                  "  --min-free-gb F     refuse to load unless this much host RAM stays free\n"
                  "  --engram-cache-mb N opt-in RAM cache of raw Engram rows, 0..4096 MiB\n"
-                 "                      (default 0: zero-RAM Engram, every row a direct NVMe read)\n"
+                 "                      (default 0: direct NVMe reads, no rows retained between batches)\n"
                  "  --kv-cache TYPE     QSA KV cache storage: f32 | f16 | nvfp4 (default f32)\n"
                  "speculative decoding (lossless: greedy output is identical, sampling keeps the exact distribution):\n"
                  "  --spec-ngram K      draft up to K tokens from the longest repeated suffix (0..16, default 0 = off)\n"
@@ -287,6 +291,9 @@ int parse_gen_args(int argc, char** argv, GenOptions* o) {
             o->think = false;
         } else if (a == "--raw") {
             o->raw = true;
+        } else if (a == "--dump-next-logits") {
+            if (!parse_u64_arg(val(), &u) || u < 1 || u > 256) return bad("--dump-next-logits (1..256)");
+            o->dump_k = static_cast<uint32_t>(u);
         } else if (a == "--max-tokens") {
             if (!parse_u64_arg(val(), &u) || u > (1u << 24)) return bad("--max-tokens");
             o->max_tokens = static_cast<uint32_t>(u);
@@ -399,6 +406,10 @@ int parse_gen_args(int argc, char** argv, GenOptions* o) {
         std::fprintf(stderr, "qwen4-metal: --model is required\n");
         return 2;
     }
+    if (o->dump_k && (!o->have_prompt || o->chat || o->serve || o->have_ppl)) {
+        std::fprintf(stderr, "qwen4-metal: --dump-next-logits requires --prompt alone\n");
+        return 2;
+    }
     if (static_cast<int>(o->chat) + static_cast<int>(o->have_prompt) + static_cast<int>(o->serve) +
             static_cast<int>(o->have_ppl) !=
         1) {
@@ -491,6 +502,60 @@ void print_telemetry(const Telemetry& t, q4m::Qwen4Engine& eng, const q4m::SpecS
     }
 }
 
+// Keep the FP32 logits untouched. Normalize over the entire vocabulary in
+// double precision, including tokens outside the reported top K.
+bool dump_next_logits(const std::vector<float>& logits, size_t n_prompt, size_t k, std::string* err) {
+    using q4m::json::Value;
+    if (logits.size() < k || !std::all_of(logits.begin(), logits.end(), [](float x) { return std::isfinite(x); })) {
+        *err = "--dump-next-logits: K exceeds vocabulary or logits are non-finite";
+        return false;
+    }
+    std::vector<size_t> ids(logits.size());
+    std::iota(ids.begin(), ids.end(), size_t{0});
+    std::partial_sort(ids.begin(), ids.begin() + k, ids.end(), [&](size_t a, size_t b) {
+        return logits[a] == logits[b] ? a < b : logits[a] > logits[b];
+    });
+    const double mx = logits[ids.front()];
+    double sum = 0, squares = 0, z = 0, weighted = 0;
+    for (double x : logits) {
+        sum += x;
+        squares += x * x;
+        const double w = std::exp(x - mx);
+        z += w;
+        weighted += w * (mx - x);
+    }
+    Value result = Value::object(), top = Value::array(), probes = Value::array(), values = Value::array();
+    for (size_t i = 0; i < k; ++i) {
+        const size_t id = ids[i];
+        Value item = Value::object();
+        item.set("id", id);
+        item.set("logit", logits[id]);
+        item.set("prob", std::exp(logits[id] - mx) / z);
+        top.push(std::move(item));
+    }
+    for (size_t i = 0; i < 64; ++i) {
+        const size_t id = i * (logits.size() / 64);
+        probes.push(id);
+        values.push(logits[id]);
+    }
+    result.set("n_prompt", n_prompt);
+    result.set("vocab", logits.size());
+    result.set("top_k", std::move(top));
+    result.set("probe_ids", std::move(probes));
+    result.set("probe_logits", std::move(values));
+    result.set("logit_l2", std::sqrt(squares));
+    result.set("logit_mean", sum / logits.size());
+    result.set("logit_min", *std::min_element(logits.begin(), logits.end()));
+    result.set("logit_max", mx);
+    result.set("logsumexp", mx + std::log(z));
+    result.set("entropy", std::log(z) + weighted / z);
+    if (std::puts(q4m::json::serialize(result).c_str()) == EOF || std::fflush(stdout) != 0) {
+        *err = "--dump-next-logits: stdout write failed";
+        return false;
+    }
+    return true;
+}
+
 struct Generator {
     q4m::Qwen4Engine& eng;
     const q4m::Tokenizer& tok;
@@ -520,14 +585,17 @@ struct Generator {
     // Prefills `prompt` then streams up to max_tokens sampled tokens to stdout.
     // *last receives the final sampled token (a stop token, or a generated
     // token that has not been fed back yet; -1 if nothing was sampled).
-    bool run(const std::vector<int32_t>& prompt, uint32_t max_tokens, int32_t* last, std::string* err) {
-        if (spec.enabled()) return run_spec(prompt, max_tokens, last, err);
+    bool run(const std::vector<int32_t>& prompt, uint32_t max_tokens, int32_t* last, std::string* err,
+             uint32_t dump_k = 0) {
         *last = -1;
         std::vector<float> logits;
         const auto t0 = std::chrono::steady_clock::now();
         if (!eng.forward(prompt, &logits, err)) return false;
         tel.prefill_s += secs_since(t0);
         tel.prefill_tokens += prompt.size();
+        if (dump_k && !dump_next_logits(logits, prompt.size(), dump_k, err)) return false;
+        if (max_tokens == 0) return true;
+        if (spec.enabled()) return run_spec(prompt, logits, max_tokens, last, err);
         q4m::Utf8Stream utf8;
         const auto t1 = std::chrono::steady_clock::now();
         uint64_t fed = 0;
@@ -560,13 +628,8 @@ struct Generator {
     // run() with speculative decoding: the same token stream and engine
     // state as the plain loop (q4m::spec_decode), drafts from the N-gram
     // drafter (prompt + generated tokens) and / or the MTP block.
-    bool run_spec(const std::vector<int32_t>& prompt, uint32_t max_tokens, int32_t* last, std::string* err) {
-        *last = -1;
-        std::vector<float> logits;
-        const auto t0 = std::chrono::steady_clock::now();
-        if (!eng.forward(prompt, &logits, err)) return false;
-        tel.prefill_s += secs_since(t0);
-        tel.prefill_tokens += prompt.size();
+    bool run_spec(const std::vector<int32_t>& prompt, std::vector<float>& logits, uint32_t max_tokens,
+                  int32_t* last, std::string* err) {
         ng->observe(prompt);
         q4m::Utf8Stream utf8;
         const auto t1 = std::chrono::steady_clock::now();
@@ -670,6 +733,23 @@ int run_serve(const GenOptions& o) {
     so.system = o.system;
     so.spec_ngram = o.spec.ngram;
     so.spec_mtp = o.spec.mtp;
+    // Resolve the server's active mode before readiness and /health. A saved
+    // hybrid preference can outlive the model it was selected for. Leave
+    // malformed metadata and broken MTP layers to normal load validation.
+    if (so.spec_mtp) {
+        q4m::GGUFModel metadata;
+        std::string error;
+        uint32_t layers = 0;
+        bool present = false;
+        if (metadata.open(o.model, &error) &&
+            metadata.get_u32("qwen4exp.nextn_predict_layers", &layers, false, &present, &error) &&
+            (!present || layers == 0)) {
+            std::fprintf(stderr, "serve: no MTP layer, disabling --spec-mtp (N-gram %u)\n", so.spec_ngram);
+            so.spec_mtp = 0;
+            so.engine.enable_mtp = false;
+            so.engine.spec_max_draft = so.spec_ngram;
+        }
+    }
     so.spec_adaptive_ngram = o.spec.adaptive_ngram;
     so.spec_cost_adaptive = o.spec.cost_adaptive;
     q4m::Server srv(so);
@@ -828,8 +908,8 @@ int run_generate(int argc, char** argv) {
         if (!encode(text, &ids)) return gen_fail("encode: " + err);
         if (ids.empty()) return gen_fail("prompt encodes to zero tokens");
         int32_t last = -1;
-        if (!g.run(ids, o.max_tokens, &last, &err)) return gen_fail(err);
-        std::fputc('\n', stdout);
+        if (!g.run(ids, o.max_tokens, &last, &err, o.dump_k)) return gen_fail(err);
+        if (!o.dump_k || o.max_tokens) std::fputc('\n', stdout);
         print_telemetry(g.tel, eng, o.spec.enabled() ? &g.spec_stats : nullptr);
         return 0;
     }

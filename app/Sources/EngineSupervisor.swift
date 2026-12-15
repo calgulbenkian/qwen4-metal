@@ -8,7 +8,15 @@ struct EngineConfiguration: Equatable {
     var maxContext: Int?
     var maxGPU: Int?
     var minFree: Int?
-    var kvCache: String?
+    var kvCache: String? = "nvfp4"
+    var specNgram = 6
+    var specMtp = 0
+    var engramCacheMB = 0
+    var turnSnapMaxTokens: Int?
+    var pleGguf: String?
+    var ubatch: Int?
+
+    static let cacheTypes = ["nvfp4", "f16", "f32"]
 
     var floor: Int { profile.minimumFreeGB(minFree) }
 
@@ -16,8 +24,14 @@ struct EngineConfiguration: Equatable {
         var args = ["--model", model, "--profile", profile.rawValue, "--port", "0", "--lazy-load",
                     "--serve", "--ready-fd", "4", "--auth-token-fd", "3", "--min-free-gb", String(floor)]
         if let value = maxContext { args += ["--max-ctx", String(value)] }
-        if let value = maxGPU { args += ["--max-gpu-gb", String(value)] }
-        if let value = kvCache { args += ["--kv-cache", value] }
+        if let value = maxGPU, profile != .m1 || (1...19).contains(value) { args += ["--max-gpu-gb", String(value)] }
+        if let value = kvCache { args += ["--kv-cache", Self.cacheTypes.contains(value) ? value : "nvfp4"] }
+        if specNgram > 0 { args += ["--spec-ngram", String(min(16, specNgram))] }
+        if specMtp > 0 { args += ["--spec-mtp", String(min(8, specMtp))] }
+        if engramCacheMB > 0 { args += ["--engram-cache-mb", String(min(4096, engramCacheMB))] }
+        if let cap = turnSnapMaxTokens, (64...32768).contains(cap) { args += ["--turn-snap-max-tokens", String(cap)] }
+        if let path = pleGguf.flatMap(ModelDiscovery.canonicalPleModel) { args += ["--ple-gguf", path] }
+        if let n = ubatch, (1...65536).contains(n) { args += ["--ubatch", String(n)] }
         return args
     }
 }

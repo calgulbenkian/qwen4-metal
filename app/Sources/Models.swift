@@ -81,6 +81,15 @@ struct HealthSnapshot: Decodable {
     let hostAvailableRamBytes, hostFreeUnusedBytes, hostReclaimableBytes: UInt64
     let gpuResidentBytes, maxGpuBytes, minFreeRamBytes, specCacheBytes, engramCacheBytes: UInt64
     let prefixSnapBytes, prefixSnapTokens, prefixSnapHits, prefixSnapSkipsCap, prefixSnapSkipsRam: UInt64
+    let specNgram, specMtp: Int?
+    let specAdaptiveNgram: Bool?
+    var speculativeMode: String? {
+        guard specNgram != nil || specMtp != nil else { return nil }
+        var modes = [String]()
+        if let n = specNgram, n > 0 { modes.append((specAdaptiveNgram == true ? "Adaptive " : "") + "N-gram \(n)") }
+        if let m = specMtp, m > 0 { modes.append("MTP \(m)") }
+        return modes.isEmpty ? "Off" : modes.joined(separator: " + ")
+    }
     let turnSnapMaxTokens: Int?
     let turnSnapBytes, turnSnapTokens, turnSnapHits, turnSnapSkipsCap, turnSnapSkipsRam, turnSnapMaxHostBytes: UInt64
 }
@@ -140,6 +149,7 @@ enum FailureBanner: String, Error {
     case unresolved = "Unresolved export findings. Revise the selection and recheck."
     case expired = "Packet or placeholder mapping expired. Create a new packet."
     case invalid = "Invalid or unauthorized proposal. Check the schema, targets and verification IDs."
+    case ple = "Choose an existing Engram GGUF file."
     case model = "Choose an existing primary GGUF model."
     case scope = "Choose a workspace and explicit relative UTF-8 files within it."
     case clipboard = "Clipboard transfer failed. Review the packet again."

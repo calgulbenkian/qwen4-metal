@@ -676,7 +676,10 @@ struct Qwen4Engine::Impl {
         for (size_t i = 0; i < weights.size(); ++i)
             (i < base_weights ? base : next) += charge(weights[i].bytes);
         const Size K = opt.spec_max_draft;
-        const uint32_t ub = std::min(opt.max_ctx, mtp_loaded ? std::min(opt.max_ubatch, hid_cap) : opt.max_ubatch);
+        // Verify runs draft + 1 rows in one launch even with a smaller
+        // prefill override. MTP sync may also use the whole capture buffer.
+        const uint32_t prefill = mtp_loaded ? std::min(opt.max_ubatch, hid_cap) : opt.max_ubatch;
+        const uint32_t ub = std::min(opt.max_ctx, std::max(prefill, opt.spec_max_draft + 1));
         auto qsa = [&](const mtl::QsaDims& d, bool is_mtp) {
             Size& bytes = is_mtp ? next : state;
             bytes += 2 * charge(Size(d.max_ctx) * mtl::qsa_kv_row_bytes(d.kv_type, d.n_kv, d.head_dim));
@@ -1365,7 +1368,11 @@ struct Qwen4Engine::Impl {
             if (&rows == &slot) g.rows.insert(g.rows.end(), slot.begin(), slot.end());
         }
         float* dst = static_cast<float*>(g.emb.data());
-        return async ? engram.submit_gather(g.rows, dst, &g.ticket, err) : engram.gather_rows(g.rows, dst, err);
+        // Long prefills often repeat n-grams. Collapse duplicate preads in
+        // this staging buffer without retaining a row between batches.
+        const bool coalesce = tokens.size() >= 256;
+        if (async || coalesce) return engram.submit_gather(g.rows, dst, &g.ticket, err, coalesce);
+        return engram.gather_rows(g.rows, dst, err);
     }
 
     void prefetch(Gather& next, std::span<const int32_t> current, std::span<const int32_t> future) {

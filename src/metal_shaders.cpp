@@ -750,10 +750,11 @@ kernel void kernel_mul_rows_id(device const uchar* W [[buffer(0)]],
 }
 
 #define MOE_GRP_TT 8
-struct MoeTileDesc { uint expert, start, count, _pad; };
+struct MoeTileDesc { uint expert, start, count, offset; };
 
-// One owner per bucket scans pairs in input order. No sorting atomics, CPU
-// readback or ordering dependence between threadgroups.
+// Large Qwen batches use private histograms for consecutive input ranges.
+// Each range scatters in order into its own slice of each expert bucket.
+// The general path below still supports up to 1024 experts.
 kernel void kernel_moe_group_pairs(device const uint* ids [[buffer(0)]],
                                    device uint* pairs [[buffer(1)]],
                                    device MoeTileDesc* tiles [[buffer(2)]],
@@ -762,9 +763,29 @@ kernel void kernel_moe_group_pairs(device const uint* ids [[buffer(0)]],
                                    uint tid [[thread_index_in_threadgroup]]) {
     threadgroup uint counts[1025], starts[1025], first[1025];
     const uint n = p.x, experts = p.y;
+    constexpr uint parts = 16, stride = 257;
+    threadgroup uint hist[parts * stride];
+    const bool partition = n >= 2048 && experts < stride;
+    const uint lo = uint(ulong(n) * tid / parts), hi = uint(ulong(n) * (tid + 1) / parts);
+    if (partition) {
+        for (uint i = tid; i < parts * stride; i += 256) hist[i] = 0;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < parts) {
+            for (uint i = lo; i < hi; ++i) ++hist[tid * stride + min(ids[i], experts)];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     for (uint e = tid; e <= experts; e += 256) {
         uint count = 0;
-        for (uint i = 0; i < n; ++i) count += uint(min(ids[i], experts) == e);
+        if (partition) {
+            for (uint i = 0; i < parts; ++i) {
+                const uint off = i * stride + e, size = hist[off];
+                hist[off] = count;
+                count += size;
+            }
+        } else {
+            for (uint i = 0; i < n; ++i) count += uint(min(ids[i], experts) == e);
+        }
         counts[e] = count;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -779,15 +800,23 @@ kernel void kernel_moe_group_pairs(device const uint* ids [[buffer(0)]],
         meta[0] = tile;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (partition && tid < parts) {
+        for (uint i = lo; i < hi; ++i) {
+            const uint e = min(ids[i], experts);
+            pairs[starts[e] + hist[tid * stride + e]++] = i;
+        }
+    }
     for (uint e = tid; e <= experts; e += 256) {
         if (!counts[e]) continue;
-        uint dst = starts[e];
-        for (uint i = 0; i < n; ++i) {
-            if (min(ids[i], experts) == e) pairs[dst++] = i;
+        if (!partition) {
+            uint dst = starts[e];
+            for (uint i = 0; i < n; ++i) {
+                if (min(ids[i], experts) == e) pairs[dst++] = i;
+            }
         }
         for (ulong j = 0; j < counts[e]; j += MOE_GRP_TT) {
             tiles[first[e] + j / MOE_GRP_TT] = MoeTileDesc{
-                e == experts ? 0xFFFFFFFFu : e, starts[e] + uint(j), min(uint(MOE_GRP_TT), counts[e] - uint(j)), 0u};
+                e == experts ? 0xFFFFFFFFu : e, starts[e] + uint(j), min(uint(MOE_GRP_TT), counts[e] - uint(j)), uint(j)};
         }
     }
 }
@@ -2450,15 +2479,10 @@ kernel void kernel_mul_mv_s8(device const uchar* W [[buffer(0)]],
 }
 
 // ---- simdgroup_float8x8 tiled prefill GEMM (T > 1) -------------------------
-// One threadgroup = SG_BM rows x SG_BN tokens; 4 SIMD-groups in a 2 x 2
-// grid, each owning a 16 x 16 output sub-tile as 2 x 2 FP32 8x8 tiles. Every
-// K step stages two 16-weight units: threads 0..63 decode one (row, unit)
-// each into sm_w[row][16 du + j] and threads 64..127 copy the SAME elements
-// of x (unit_x offsets xa.., xb.., identical for all rows and tokens) into
-// sm_x[16 du + j][token], so column j of sm_w and row j of sm_x always hold
-// the same K index -- exact for every format, including the non-contiguous
-// K-quant / IQ4_XS units. Rows >= out_dim and tokens >= n_tok are
-// zero-filled (never read out of range, never stored).
+// Each SIMD-group owns a 16 x 16 output sub-tile as 2 x 2 FP32 8x8 tiles.
+// Stage matching 16-wide units of W and x using the same K permutation,
+// including the non-contiguous K-quant and IQ4_XS units. Both paths pad
+// partial tiles with zeros and use the same reduction tree.
 //
 // Accumulation is hierarchical FP32 (the MMA chains its 8 products onto its
 // accumulator, so a single accumulator over K would be a K-long FMA chain):
@@ -2471,46 +2495,39 @@ kernel void kernel_mul_mv_s8(device const uchar* W [[buffer(0)]],
 // so chunked prefill and merged / separate matrices agree bit for bit.
 // The simdgroup matrices are named variables (never arrays indexed in loops,
 // which spill them out of registers).
-// Grid: (ceil(out_dim / SG_BM), ceil(n_tok / SG_BN)), 128 threads.
 #define SG_TILE(I, J, MID)                                                                        \
     {                                                                                             \
         threadgroup const float* wa = sm_w + (sr * 16u + 8u * (I)) * SG_BK;                       \
         threadgroup const float* xs = sm_x + st * 16u + 8u * (J);                                 \
         simdgroup_float8x8 a, b, q0, q1, q2, q3;                                                  \
         simdgroup_load(a, wa + 0, SG_BK);                                                         \
-        simdgroup_load(b, xs + 0 * SG_BN, SG_BN);                                                 \
+        simdgroup_load(b, xs + 0 * BN, BN);                                                       \
         simdgroup_multiply(q0, a, b);                                                             \
         simdgroup_load(a, wa + 8, SG_BK);                                                         \
-        simdgroup_load(b, xs + 8 * SG_BN, SG_BN);                                                 \
+        simdgroup_load(b, xs + 8 * BN, BN);                                                       \
         simdgroup_multiply(q1, a, b);                                                             \
         simdgroup_load(a, wa + 16, SG_BK);                                                        \
-        simdgroup_load(b, xs + 16 * SG_BN, SG_BN);                                                \
+        simdgroup_load(b, xs + 16 * BN, BN);                                                      \
         simdgroup_multiply(q2, a, b);                                                             \
         simdgroup_load(a, wa + 24, SG_BK);                                                        \
-        simdgroup_load(b, xs + 24 * SG_BN, SG_BN);                                                \
+        simdgroup_load(b, xs + 24 * BN, BN);                                                      \
         simdgroup_multiply(q3, a, b);                                                             \
         MID.thread_elements() +=                                                                  \
             (q0.thread_elements() + q1.thread_elements()) + (q2.thread_elements() + q3.thread_elements()); \
     }
 
-template <int FMT>
-kernel void kernel_mul_mm_sg(device const uchar* W [[buffer(0)]],
-                             device const float* x [[buffer(1)]],
-                             device float* y [[buffer(2)]],
-                             constant MulMatParams& p [[buffer(3)]],
-                             uint2 tgid [[threadgroup_position_in_grid]],
-                             ushort tid [[thread_index_in_threadgroup]],
-                             ushort sgid [[simdgroup_index_in_threadgroup]]) {
-    threadgroup float sm_w[SG_BM * SG_BK];  // [row][k]
-    threadgroup float sm_x[SG_BK * SG_BN];  // [k][token]
-    const uint r0 = tgid.x * SG_BM, t0 = tgid.y * SG_BN;
-    const uint sr = uint(sgid) >> 1, st = uint(sgid) & 1u;
+template <int FMT, uint BM, uint BN, bool Indexed>
+inline void mma_tile(device const uchar* W, device const float* x, device float* y,
+                     constant MulMatParams& p, uint r0, uint t0, uint nt, device const uint* pairs,
+                     threadgroup float* sm_w, threadgroup float* sm_x, ushort tid, ushort sgid) {
+    constexpr uint threads = (BM / 16) * (BN / 16) * SIMD_W;
+    const uint sr = sgid / (BN / 16), st = sgid % (BN / 16);
     const simdgroup_float8x8 zero = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     simdgroup_float8x8 c00 = zero, c01 = zero, c10 = zero, c11 = zero;  // totals
     simdgroup_float8x8 m00 = zero, m01 = zero, m10 = zero, m11 = zero;  // mid-level partials
     const uint n_steps = p.n_chunks / 2u;  // in_dim % 32 == 0
     for (uint ks = 0; ks < n_steps; ++ks) {
-        if (tid < 64) {
+        if (tid < 2 * BM) {
             const uint r = uint(tid) >> 1, du = uint(tid) & 1u, row = r0 + r;
             threadgroup float* dst = sm_w + r * SG_BK + du * 16u;
             if (row < p.out_dim) {
@@ -2520,20 +2537,26 @@ kernel void kernel_mul_mm_sg(device const uchar* W [[buffer(0)]],
             } else {
                 for (uint j = 0; j < CHUNK; ++j) dst[j] = 0.0f;
             }
-        } else {
-            const uint q = uint(tid) - 64u, du = q >> 5, t = q & 31u;
-            threadgroup float* dst = sm_x + (du * 16u) * SG_BN + t;
-            if (t0 + t < p.n_tok) {
+        }
+        // Dense uses the second 64 threads for x. The 64-thread expert
+        // tile reuses its first SIMD-group to gather up to 16 pairs.
+        const uint q = Indexed ? uint(tid) : uint(tid) - 2 * BM;
+        if (q < 2 * BN) {
+            const uint du = q / BN, t = q % BN;
+            threadgroup float* dst = sm_x + (du * 16u) * BN + t;
+            if (t < nt) {
                 uint xa, xb;
                 unit_x<FMT>(2u * ks + du, xa, xb);
-                device const float* xt = x + ulong(t0 + t) * p.in_dim;
+                const uint pair = Indexed ? pairs[t] : t0 + t;
+                const uint xi = Indexed && p.broadcast_x ? pair / p.k : pair;
+                device const float* xt = x + ulong(xi) * p.in_dim;
                 const float4 v0 = ld4(xt + xa), v1 = ld4(xt + xa + 4), v2 = ld4(xt + xb), v3 = ld4(xt + xb + 4);
-                dst[0 * SG_BN] = v0.x; dst[1 * SG_BN] = v0.y; dst[2 * SG_BN] = v0.z; dst[3 * SG_BN] = v0.w;
-                dst[4 * SG_BN] = v1.x; dst[5 * SG_BN] = v1.y; dst[6 * SG_BN] = v1.z; dst[7 * SG_BN] = v1.w;
-                dst[8 * SG_BN] = v2.x; dst[9 * SG_BN] = v2.y; dst[10 * SG_BN] = v2.z; dst[11 * SG_BN] = v2.w;
-                dst[12 * SG_BN] = v3.x; dst[13 * SG_BN] = v3.y; dst[14 * SG_BN] = v3.z; dst[15 * SG_BN] = v3.w;
+                dst[0 * BN] = v0.x; dst[1 * BN] = v0.y; dst[2 * BN] = v0.z; dst[3 * BN] = v0.w;
+                dst[4 * BN] = v1.x; dst[5 * BN] = v1.y; dst[6 * BN] = v1.z; dst[7 * BN] = v1.w;
+                dst[8 * BN] = v2.x; dst[9 * BN] = v2.y; dst[10 * BN] = v2.z; dst[11 * BN] = v2.w;
+                dst[12 * BN] = v3.x; dst[13 * BN] = v3.y; dst[14 * BN] = v3.z; dst[15 * BN] = v3.w;
             } else {
-                for (uint j = 0; j < CHUNK; ++j) dst[j * SG_BN] = 0.0f;
+                for (uint j = 0; j < CHUNK; ++j) dst[j * BN] = 0.0f;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2553,20 +2576,71 @@ kernel void kernel_mul_mm_sg(device const uchar* W [[buffer(0)]],
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    // Stage the 32 x 32 result transposed ([token][row]) in sm_w, then write
-    // y[t * out_dim + r] with consecutive threads on consecutive rows.
+    // Reuse sm_w for the transposed result. Adjacent threads write adjacent rows.
     threadgroup float* cs = sm_w;
-    simdgroup_store(c00, cs + (st * 16u + 0u) * SG_BM + sr * 16u + 0u, SG_BM, ulong2(0, 0), true);
-    simdgroup_store(c01, cs + (st * 16u + 8u) * SG_BM + sr * 16u + 0u, SG_BM, ulong2(0, 0), true);
-    simdgroup_store(c10, cs + (st * 16u + 0u) * SG_BM + sr * 16u + 8u, SG_BM, ulong2(0, 0), true);
-    simdgroup_store(c11, cs + (st * 16u + 8u) * SG_BM + sr * 16u + 8u, SG_BM, ulong2(0, 0), true);
+    simdgroup_store(c00, cs + (st * 16u + 0u) * BM + sr * 16u + 0u, BM, ulong2(0, 0), true);
+    simdgroup_store(c01, cs + (st * 16u + 8u) * BM + sr * 16u + 0u, BM, ulong2(0, 0), true);
+    simdgroup_store(c10, cs + (st * 16u + 0u) * BM + sr * 16u + 8u, BM, ulong2(0, 0), true);
+    simdgroup_store(c11, cs + (st * 16u + 8u) * BM + sr * 16u + 8u, BM, ulong2(0, 0), true);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint i = uint(tid); i < SG_BM * SG_BN; i += 128u) {
-        const uint t = i / SG_BM, r = i % SG_BM;
-        if (r0 + r < p.out_dim && t0 + t < p.n_tok) y[ulong(t0 + t) * p.out_dim + r0 + r] = cs[t * SG_BM + r];
+    for (uint i = uint(tid); i < BM * BN; i += threads) {
+        const uint t = i / BM, r = i % BM;
+        if (r0 + r < p.out_dim && t < nt) {
+            const uint pair = Indexed ? pairs[t] : t0 + t;
+            y[ulong(pair) * p.out_dim + r0 + r] = cs[i];
+        }
     }
 }
 
+template <int FMT>
+kernel void kernel_mul_mm_sg(device const uchar* W [[buffer(0)]],
+                             device const float* x [[buffer(1)]],
+                             device float* y [[buffer(2)]],
+                             constant MulMatParams& p [[buffer(3)]],
+                             uint2 tgid [[threadgroup_position_in_grid]],
+                             ushort tid [[thread_index_in_threadgroup]],
+                             ushort sgid [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float sm_w[SG_BM * SG_BK];  // [row][k]
+    threadgroup float sm_x[SG_BK * SG_BN];  // [k][token]
+    const uint t0 = tgid.y * SG_BN;
+    if (t0 >= p.n_tok) return;
+    mma_tile<FMT, SG_BM, SG_BN, false>(W, x, y, p, tgid.x * SG_BM, t0, min(uint(SG_BN), p.n_tok - t0),
+                                         nullptr, sm_w, sm_x, tid, sgid);
+}
+
+// A group is stored once as 8-pair descriptors so a scalar projection and
+// an MMA projection can share the same stable permutation.
+template <int FMT>
+kernel void kernel_mul_mm_id_sg(device const uchar* W [[buffer(0)]],
+                                device const float* x [[buffer(1)]],
+                                device float* y [[buffer(2)]],
+                                device const uint* pairs [[buffer(3)]],
+                                device const MoeTileDesc* tiles [[buffer(4)]],
+                                device const uint* meta [[buffer(5)]],
+                                constant MulMatParams& p [[buffer(6)]],
+                                uint2 tgid [[threadgroup_position_in_grid]],
+                                ushort tid [[thread_index_in_threadgroup]],
+                                ushort sgid [[simdgroup_index_in_threadgroup]]) {
+    if (tgid.y >= meta[0]) return;
+    const MoeTileDesc tile = tiles[tgid.y];
+    constexpr uint BM = 32, BN = 16;
+    if (tile.offset % BN) return;
+    uint nt = tile.count;
+    if (tgid.y + 1 < meta[0] && tiles[tgid.y + 1].expert == tile.expert)
+        nt += tiles[tgid.y + 1].count;
+    const uint r0 = tgid.x * BM;
+    pairs += tile.start;
+    if (tile.expert >= p.n_expert) {
+        if (tid < BM && r0 + tid < p.out_dim)
+            for (uint t = 0; t < nt; ++t) y[ulong(pairs[t]) * p.out_dim + r0 + tid] = NAN;
+        return;
+    }
+    threadgroup float sm_w[BM * SG_BK], sm_x[SG_BK * BN];
+    mma_tile<FMT, BM, BN, true>(W + ulong(tile.expert) * p.expert_bytes, x, y, p, r0, 0, nt,
+                                  pairs, sm_w, sm_x, tid, sgid);
+}
+
+typedef decltype(kernel_mul_mm_id_sg<FMT_F32>) mul_id_sg_t;
 typedef decltype(kernel_mul_mv_k256<FMT_F32>) mul_k256_mv_t;
 typedef decltype(kernel_mul_mm_k256<FMT_F32>) mul_k256_mm_t;
 typedef decltype(kernel_mul_mv_s8<FMT_F32>) mul_s8_t;
@@ -2576,7 +2650,9 @@ typedef decltype(kernel_mul_mm_sg<FMT_F32>) mul_sg_t;
     template [[host_name("mul_mv_k256_" #SFX)]] kernel mul_k256_mv_t kernel_mul_mv_k256<FMT>;    \
     template [[host_name("mul_mm_k256_" #SFX)]] kernel mul_k256_mm_t kernel_mul_mm_k256<FMT>;
 #define Q4M_INST_S8(SFX, FMT) template [[host_name("mul_mv_s8_" #SFX)]] kernel mul_s8_t kernel_mul_mv_s8<FMT>;
-#define Q4M_INST_SG(SFX, FMT) template [[host_name("mul_mm_sg_" #SFX)]] kernel mul_sg_t kernel_mul_mm_sg<FMT>;
+#define Q4M_INST_SG(SFX, FMT) \
+    template [[host_name("mul_mm_id_sg_" #SFX)]] kernel mul_id_sg_t kernel_mul_mm_id_sg<FMT>; \
+    template [[host_name("mul_mm_sg_" #SFX)]] kernel mul_sg_t kernel_mul_mm_sg<FMT>;
 
 Q4M_INST_K256(f32, FMT_F32)
 Q4M_INST_K256(f16, FMT_F16)
@@ -2758,6 +2834,16 @@ const char* metal_type_suffix(GGMLType type) {
         case GGMLType::IQ4_XS: return "iq4_xs";
         default: return nullptr;
     }
+}
+
+const std::vector<std::string>& metal_s14a_kernel_names() {
+    static const std::vector<std::string> names = [] {
+        std::vector<std::string> v;
+        for (const char* sfx : {"f32", "f16", "bf16", "q8_0", "q4_k", "q5_k", "q6_k", "iq4_xs"})
+            v.push_back(std::string("mul_mm_id_sg_") + sfx);
+        return v;
+    }();
+    return names;
 }
 
 const std::vector<std::string>& metal_s13a_kernel_names() {

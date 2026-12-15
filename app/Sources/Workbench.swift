@@ -47,7 +47,11 @@ final class Workbench {
          searchDirs: [String] = ModelDiscovery.defaultSearchDirs,
          executable: String = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/qwen4-metal").path) {
         self.preferences = preferences
-        configuration = EngineConfiguration(executable: executable, model: "")
+        configuration = EngineConfiguration(executable: executable, model: "", maxContext: preferences.maxContext,
+                                            kvCache: preferences.kvCache, specNgram: preferences.specNgram,
+                                            specMtp: preferences.specMtp, engramCacheMB: preferences.engramCacheMB,
+                                            turnSnapMaxTokens: preferences.turnSnapMaxTokens,
+                                            pleGguf: preferences.pleGgufPath, ubatch: preferences.ubatch)
         theme = preferences.appearanceTheme
         sandboxEnabled = preferences.sandboxEnabled
         guard autoStart else { return }
@@ -64,6 +68,32 @@ final class Workbench {
         configuration.model = model
         if save { preferences.lastModelPath = model }
         restart()
+    }
+
+    // Apply a preset in one transaction so hybrid mode only restarts once.
+    func updateEngine(_ change: (inout EngineConfiguration) -> Void) {
+        guard !locked else { return }
+        var next = configuration
+        change(&next)
+        guard next != configuration else { return }
+        preferences.kvCache = next.kvCache ?? "nvfp4"
+        preferences.specNgram = next.specNgram
+        preferences.specMtp = next.specMtp
+        preferences.engramCacheMB = next.engramCacheMB
+        preferences.turnSnapMaxTokens = next.turnSnapMaxTokens
+        preferences.maxContext = next.maxContext
+        preferences.pleGgufPath = next.pleGguf
+        preferences.ubatch = next.ubatch
+        configuration = next
+        restart()
+    }
+
+    func choosePle() {
+        guard !locked else { return }
+        let panel = NSOpenPanel()
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard let path = ModelDiscovery.canonicalPleModel(url.path) else { failure = .ple; return }
+        updateEngine { $0.pleGguf = path }
     }
 
     func clearPrivateState() {

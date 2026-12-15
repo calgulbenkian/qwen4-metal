@@ -19,6 +19,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <concepts>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -41,12 +42,13 @@ public:
     Value(std::nullptr_t) {}
     Value(bool b) : type_(Type::Bool), bool_(b) {}
     Value(double d);
-    Value(int v) : Value(static_cast<int64_t>(v)) {}
-    Value(unsigned v) : Value(static_cast<uint64_t>(v)) {}
     Value(int64_t v);
     Value(uint64_t v);
-    Value(long v) : Value(static_cast<int64_t>(v)) {}
-    Value(unsigned long v) : Value(static_cast<uint64_t>(v)) {}
+    // LP64 uses long for int64_t on Linux and long long on Darwin.
+    template <std::signed_integral T>
+    Value(T v) : Value(static_cast<int64_t>(v)) {}
+    template <std::unsigned_integral T>
+    Value(T v) : Value(static_cast<uint64_t>(v)) {}
     Value(const char* s) : type_(Type::String), str_(s ? s : "") {}
     Value(std::string s) : type_(Type::String), str_(std::move(s)) {}
     Value(std::string_view s) : type_(Type::String), str_(s) {}

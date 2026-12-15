@@ -114,7 +114,10 @@ public:
     // Single producer, one outstanding job. Keep rows and dst alive until
     // wait_gather or close (which drains the job before closing the file).
     struct GatherTicket { uint64_t id = 0; };
-    bool submit_gather(std::span<const uint32_t> rows, float* dst, GatherTicket* ticket, std::string* err);
+    // Coalescing reads each distinct row once within this request only.
+    // Duplicate destinations copy from the caller's output after workers join.
+    bool submit_gather(std::span<const uint32_t> rows, float* dst, GatherTicket* ticket, std::string* err,
+                       bool coalesce = false);
     bool wait_gather(GatherTicket ticket, std::string* err);
     bool check_extent(std::string* err) const;
 

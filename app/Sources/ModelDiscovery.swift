@@ -19,7 +19,13 @@ enum ModelDiscovery {
             return name.hasSuffix(".gguf") && !name.hasPrefix("ple-") &&
                 !name.contains("-ple-") && !name.contains("_ple_")
         }
-        guard primary(path), let resolved = try? canonicalWorkspace(path), primary(resolved) else { return nil }
+        guard primary(path), let resolved = canonicalPleModel(path), primary(resolved) else { return nil }
+        return resolved
+    }
+
+    static func canonicalPleModel(_ path: String) -> String? {
+        guard path.lowercased().hasSuffix(".gguf"), let resolved = try? canonicalWorkspace(path),
+              resolved.lowercased().hasSuffix(".gguf") else { return nil }
         var info = stat()
         guard lstat(resolved, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return nil }
         return resolved
@@ -74,6 +80,60 @@ struct AppPreferences {
                 defaults.removeObject(forKey: "lastModelPath")
             }
         }
+    }
+
+    private func integer(_ key: String) -> Int? {
+        guard let value = saved[key] as? NSNumber, CFGetTypeID(value) != CFBooleanGetTypeID() else { return nil }
+        return value as? Int
+    }
+
+    private func valid(_ value: Int?, _ range: ClosedRange<Int>) -> Int? {
+        value.flatMap { range.contains($0) ? $0 : nil }
+    }
+
+    private func cacheType(_ value: String?) -> String {
+        guard let value, EngineConfiguration.cacheTypes.contains(value) else { return "nvfp4" }
+        return value
+    }
+
+    var kvCache: String {
+        get { cacheType(saved["kvCache"] as? String) }
+        nonmutating set { defaults.set(cacheType(newValue), forKey: "kvCache") }
+    }
+
+    var specNgram: Int {
+        get { min(16, max(0, integer("specNgram") ?? 6)) }
+        nonmutating set { defaults.set(min(16, max(0, newValue)), forKey: "specNgram") }
+    }
+
+    var specMtp: Int {
+        get { min(8, max(0, integer("specMtp") ?? 0)) }
+        nonmutating set { defaults.set(min(8, max(0, newValue)), forKey: "specMtp") }
+    }
+
+    var engramCacheMB: Int {
+        get { min(4096, max(0, integer("engramCacheMB") ?? 0)) }
+        nonmutating set { defaults.set(min(4096, max(0, newValue)), forKey: "engramCacheMB") }
+    }
+
+    var turnSnapMaxTokens: Int? {
+        get { valid(integer("turnSnapMaxTokens"), 64...32768) }
+        nonmutating set { defaults.set(valid(newValue, 64...32768), forKey: "turnSnapMaxTokens") }
+    }
+
+    var maxContext: Int? {
+        get { valid(integer("maxContext"), 4096...131072) }
+        nonmutating set { defaults.set(valid(newValue, 4096...131072), forKey: "maxContext") }
+    }
+
+    var ubatch: Int? {
+        get { valid(integer("ubatch"), 1...65536) }
+        nonmutating set { defaults.set(valid(newValue, 1...65536), forKey: "ubatch") }
+    }
+
+    var pleGgufPath: String? {
+        get { (saved["pleGgufPath"] as? String).flatMap(ModelDiscovery.canonicalPleModel) }
+        nonmutating set { defaults.set(newValue.flatMap(ModelDiscovery.canonicalPleModel), forKey: "pleGgufPath") }
     }
 
     var appearanceTheme: AppAppearanceTheme {

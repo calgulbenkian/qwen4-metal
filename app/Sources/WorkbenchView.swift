@@ -268,6 +268,77 @@ struct WorkbenchView: View {
         }
     }
 
+    private func setting<T>(_ key: WritableKeyPath<EngineConfiguration, T>) -> Binding<T> {
+        Binding(get: { model.configuration[keyPath: key] },
+                set: { value in model.updateEngine { $0[keyPath: key] = value } })
+    }
+
+    private func tokenPicker(_ label: String, _ key: WritableKeyPath<EngineConfiguration, Int?>,
+                             _ values: [Int], fallback: String = "Profile default") -> some View {
+        Picker(label, selection: setting(key)) {
+            Text(fallback).tag(Int?.none)
+            ForEach(values, id: \.self) { n in
+                Text(n % 1024 == 0 ? "\(n / 1024)K" : String(n)).tag(Optional(n))
+            }
+            if let n = model.configuration[keyPath: key], !values.contains(n) {
+                Text(String(n)).tag(Optional(n))
+            }
+        }
+    }
+
+    private struct DraftMode: Hashable {
+        let ngram, mtp: Int
+        static let off = DraftMode(ngram: 0, mtp: 0)
+        static let adaptive = DraftMode(ngram: 6, mtp: 0)
+        static let hybrid = DraftMode(ngram: 6, mtp: 2)
+    }
+
+    @ViewBuilder private var inferenceControls: some View {
+        Picker("KV cache", selection: setting(\.kvCache)) {
+            Text("4-bit NVFP4").tag(Optional("nvfp4"))
+            Text("FP16").tag(Optional("f16"))
+            Text("FP32").tag(Optional("f32"))
+        }
+        tokenPicker("Context window", \.maxContext, [32768, 65536, 131072])
+        tokenPicker("Prefill batch", \.ubatch, [128, 256, 512, 1024])
+        let selected = DraftMode(ngram: model.configuration.specNgram, mtp: model.configuration.specMtp)
+        Picker("Speculative decode", selection: Binding(get: { selected }, set: { mode in
+            model.updateEngine {
+                $0.specNgram = mode.ngram
+                $0.specMtp = mode.mtp
+            }
+        })) {
+            Text("Off").tag(DraftMode.off)
+            Text("Adaptive N-gram (6)").tag(DraftMode.adaptive)
+            Text("Hybrid N-gram 6 + MTP 2").tag(DraftMode.hybrid)
+            if ![DraftMode.off, .adaptive, .hybrid].contains(selected) {
+                Text("N-gram \(selected.ngram) + MTP \(selected.mtp)").tag(selected)
+            }
+        }
+        if model.configuration.specMtp > 0 {
+            Text("MTP is disabled when the GGUF has no MTP layer.").font(.caption)
+        }
+        Picker("Engram SSD cache", selection: setting(\.engramCacheMB)) {
+            Text("0 MiB (Zero-RAM)").tag(0)
+            Text("64 MiB").tag(64)
+            Text("256 MiB").tag(256)
+            if ![0, 64, 256].contains(model.configuration.engramCacheMB) {
+                Text("\(model.configuration.engramCacheMB) MiB").tag(model.configuration.engramCacheMB)
+            }
+        }
+        tokenPicker("Turn checkpoint cap", \.turnSnapMaxTokens, [8192, 32768], fallback: "Default (16K)")
+        VStack(alignment: .leading) {
+            Text("External Engram GGUF")
+            Text(model.configuration.pleGguf.map { ($0 as NSString).lastPathComponent } ?? "Model built-in")
+                .lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
+            HStack {
+                Button("Choose…", action: model.choosePle)
+                Button("Clear") { model.updateEngine { $0.pleGguf = nil } }
+                    .disabled(model.configuration.pleGguf == nil)
+            }
+        }
+    }
+
     private var inspector: some View {
         Form {
             Section("Local engine") {
@@ -283,11 +354,15 @@ struct WorkbenchView: View {
                 Toggle("Seatbelt sandbox (no network, workspace writes only)", isOn: $model.sandboxEnabled)
                 Picker("Profile", selection: $model.configuration.profile) {
                     ForEach(HostProfileSpec.allCases, id: \.self) { Text($0.rawValue) }
-                }.onChange(of: model.configuration.profile) { _, _ in model.restart() }
+                }.onChange(of: model.configuration.profile) { _, profile in
+                    if profile == .m1 && (model.configuration.maxGPU ?? 0) > 19 { model.configuration.maxGPU = nil }
+                    model.restart()
+                }
                 Picker("GPU limit", selection: $model.configuration.maxGPU) {
                     Text("Profile default").tag(Int?.none)
-                    ForEach([8, 16, 24, 32, 38], id: \.self) { Text("\($0) GiB").tag(Optional($0)) }
+                    ForEach(model.configuration.profile == .m1 ? [8, 16] : [8, 16, 24, 32, 38], id: \.self) { Text("\($0) GiB").tag(Optional($0)) }
                 }.onChange(of: model.configuration.maxGPU) { _, _ in model.restart() }
+                inferenceControls
                 if model.health != nil {
                     Button("Unload") {
                         Task {
@@ -308,6 +383,7 @@ struct WorkbenchView: View {
                 }.font(.code)
                 Section("Live context") {
                     LabeledContent("KV", value: h.kvCache)
+                    if let mode = h.speculativeMode { LabeledContent("Speculative", value: mode) }
                     LabeledContent("Prefix", value: h.prefixSnapBytes.gib)
                     LabeledContent("Turn", value: h.turnSnapBytes.gib)
                     LabeledContent("Turn cap", value: h.turnSnapMaxHostBytes.gib)
