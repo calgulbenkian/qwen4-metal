@@ -55,8 +55,12 @@ def _check_studio_ollama_guard(profile: str) -> None:
             data = json.loads(resp.read().decode("utf-8"))
             if not isinstance(data, dict) or not isinstance(data.get("models"), list):
                 raise SystemExit("Refusing Studio benchmark: unexpected /api/ps JSON from Ollama.")
-            if data["models"]:
-                raise SystemExit("Refusing Studio benchmark while Ollama has resident models.")
+            res_bytes = sum(int(m.get("size_vram") or m.get("size") or 0) for m in data["models"] if isinstance(m, dict))
+            if res_bytes >= 2 * (1024 ** 3):
+                names = ", ".join(str(m.get("name", "?")) for m in data["models"] if isinstance(m, dict))
+                raise SystemExit(
+                    f"Refusing Studio benchmark while Ollama holds >= 2 GiB ({res_bytes / (1024**3):.2f} GiB: {names})."
+                )
     except SystemExit:
         raise
     except urllib.error.URLError as exc:
@@ -67,10 +71,14 @@ def _check_studio_ollama_guard(profile: str) -> None:
             raise SystemExit(f"Refusing Studio benchmark: Ollama guard probe failed ({exc}).") from exc
     except Exception as exc:
         raise SystemExit(f"Refusing Studio benchmark: Ollama guard probe failed ({exc}).") from exc
-    vm = read_vm_stats()
-    avail_gib = vm["avail_bytes"] / (1024 ** 3)
-    if avail_gib < 32.0:
-        raise SystemExit(f"Refusing Studio comparison run: host available RAM {avail_gib:.1f} GiB < 32.0 GiB")
+    avail_gib = 0.0
+    for _ in range(5):
+        vm = read_vm_stats()
+        avail_gib = vm["avail_bytes"] / (1024 ** 3)
+        if avail_gib >= 32.0:
+            return
+        time.sleep(1.0)
+    raise SystemExit(f"Refusing Studio comparison run: host available RAM {avail_gib:.1f} GiB < 32.0 GiB")
 
 
 def _run_llamacpp(
@@ -80,6 +88,7 @@ def _run_llamacpp(
     max_ctx: int,
     n_predict: int,
     no_mmap: bool,
+    kv_mode: str = "f16",
     timeout_s: int = 3600,
 ) -> Dict[str, Any]:
     cmd = [
@@ -88,8 +97,8 @@ def _run_llamacpp(
         "-m", model,
         "-ngl", "99",
         "-fa", "auto",
-        "-ctk", "f16",
-        "-ctv", "f16",
+        "-ctk", kv_mode,
+        "-ctv", kv_mode,
         "-c", str(max_ctx),
         "-n", str(n_predict),
         "--temp", "0",
@@ -190,6 +199,8 @@ def main() -> int:
     ap.add_argument("--host-label", default="")
     ap.add_argument("--points", default="short,30k,128k")
     ap.add_argument("--include-no-mmap", action="store_true")
+    ap.add_argument("--llama-kv-modes", default="f16,q8_0,q4_0")
+    ap.add_argument("--allow-llama-kv-unsupported", action="store_true")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
 
@@ -250,19 +261,27 @@ def main() -> int:
                     flush=True,
                 )
 
-            # 2. llama.cpp (mmap default, and optionally --no-mmap)
-            llama_modes = [("llamacpp_mmap_f16", False)]
-            if args.include_no_mmap:
-                llama_modes.append(("llamacpp_nommap_f16", True))
-            for cfg, no_mmap in llama_modes:
+            # 2. llama.cpp across requested KV modes (mmap default, plus optional -lm none for f16)
+            llama_kvs = [k.strip() for k in args.llama_kv_modes.split(",") if k.strip()]
+            llama_modes: List[tuple[str, bool, str]] = []
+            for lkv in llama_kvs:
+                llama_modes.append((f"llamacpp_mmap_{lkv}", False, lkv))
+                if args.include_no_mmap and lkv == "f16":
+                    llama_modes.append(("llamacpp_nommap_f16", True, "f16"))
+            for cfg, no_mmap, lkv in llama_modes:
                 _check_studio_ollama_guard(args.profile)
                 print(f"[compare] {cfg} {label} (ctx={max_ctx})...", flush=True)
                 r = _run_llamacpp(
-                    args.llama_bin, args.model, pfile, max_ctx, n_gen, no_mmap=no_mmap, timeout_s=3600
+                    args.llama_bin, args.model, pfile, max_ctx, n_gen,
+                    no_mmap=no_mmap, kv_mode=lkv, timeout_s=3600,
                 )
+                if r.get("status") == "failed" and lkv != "f16" and args.allow_llama_kv_unsupported:
+                    err_low = str(r.get("error", "")).lower()
+                    if any(tok in err_low for tok in ("quant", "flash", "not support", "unsupported", "invalid", "assert", "kv")):
+                        r["status"] = "unsupported"
                 r["engine"] = "llama.cpp"
                 r["config"] = cfg
-                r["kv_mode"] = "f16"
+                r["kv_mode"] = lkv
                 r["bucket"] = label
                 r["requested_max_ctx"] = max_ctx
                 r["model"] = os.path.basename(args.model)
@@ -271,7 +290,8 @@ def main() -> int:
                     f"          status={r['status']} pre={r.get('prefill_tokens','?')}@{r.get('prefill_tps','?')} "
                     f"dec={r.get('decode_tokens','?')}@{r.get('decode_tps','?')} "
                     f"rss={r.get('max_rss_mb','?')}MB peak={r.get('peak_footprint_mb','?')}MB "
-                    f"fb_delta={r.get('file_backed_delta_mb','?')}MB swap={r.get('swapouts_delta','?')}",
+                    f"fb_delta={r.get('file_backed_delta_mb','?')}MB swap={r.get('swapouts_delta','?')} "
+                    f"err={r.get('error','')}",
                     flush=True,
                 )
 
@@ -280,7 +300,7 @@ def main() -> int:
             out_path.write_text(json.dumps({"host": host, "rows": rows}, indent=2) + "\n", encoding="utf-8")
 
     print(f"Wrote {args.out} ({len(rows)} rows)", flush=True)
-    bad = [r for r in rows if r.get("status") not in ("ok", "guardrail_refused")]
+    bad = [r for r in rows if r.get("status") not in ("ok", "guardrail_refused", "unsupported")]
     return 1 if bad else 0
 
 

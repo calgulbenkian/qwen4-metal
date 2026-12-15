@@ -62,6 +62,53 @@ def parse_records(lines):
 
 Return only the refactored Python function."""
 
+CODE_CPP_BOUNDS_PROMPT = """Add overflow-safe bounds checks to the following C++20 buffer slice helper while keeping the exact signature and behavior for valid ranges:
+
+struct SliceView {
+    const uint8_t* data;
+    size_t size;
+};
+
+SliceView take_slice(SliceView view, size_t offset, size_t length) {
+    if (offset + length > view.size) {
+        return {nullptr, 0};
+    }
+    return {view.data + offset, length};
+}
+
+Return only the updated C++20 struct and function."""
+
+CODE_SWIFT_CONFIG_PROMPT = """Extend the following Swift struct to support an optional maxTokens limit (clamped to 64...32768) and emit --max-tokens in arguments while preserving existing flag order:
+
+struct LaunchConfig: Equatable {
+    var modelPath: String
+    var kvCache: String = "nvfp4"
+    var specNgram: Int = 6
+
+    var arguments: [String] {
+        var args = ["--model", modelPath, "--kv-cache", kvCache]
+        if specNgram > 0 { args += ["--spec-ngram", String(specNgram)] }
+        return args
+    }
+}
+
+Return only the updated Swift struct."""
+
+CODE_JSON_SCHEMA_PROMPT = """Update the following Python configuration validator to reject negative retry counts and normalize timeout_ms to an integer while keeping all other checks identical:
+
+def validate_service_config(cfg: dict) -> dict:
+    name = str(cfg.get("name", "")).strip()
+    if not name:
+        raise ValueError("missing name")
+    port = int(cfg.get("port", 8080))
+    if port < 1 or port > 65535:
+        raise ValueError("invalid port")
+    retries = int(cfg.get("retries", 0))
+    timeout_ms = cfg.get("timeout_ms", 5000)
+    return {"name": name, "port": port, "retries": retries, "timeout_ms": timeout_ms}
+
+Return only the updated Python function."""
+
 PROSE_SYSTEMS_PROMPT = (
     "Explain in clear technical prose why single-token autoregressive decoding of a "
     "mixture-of-experts transformer on unified-memory Apple Silicon is memory-bandwidth "
@@ -860,6 +907,12 @@ def exp_spec(args: argparse.Namespace) -> List[Dict[str, Any]]:
         ("code_refactor", CODE_REFACTOR_PROMPT),
         ("tech_prose", PROSE_SYSTEMS_PROMPT),
     ]
+    if args.spec_extra_code:
+        workloads.extend([
+            ("code_cpp_bounds", CODE_CPP_BOUNDS_PROMPT),
+            ("code_swift_config", CODE_SWIFT_CONFIG_PROMPT),
+            ("code_json_schema", CODE_JSON_SCHEMA_PROMPT),
+        ])
     primary_modes: List[Tuple[str, List[str]]] = [
         ("baseline", []),
         ("ngram_4", ["--spec-ngram", "4"]),
@@ -1013,6 +1066,8 @@ def main() -> int:
     ap.add_argument("--longppl-ctxs", default="4096,8192")
     ap.add_argument("--longppl-max-tokens", type=int, default=8192)
     ap.add_argument("--spec-tokens", type=int, default=128)
+    ap.add_argument("--spec-extra-code", action="store_true",
+                    help="Include 3 additional code-edit workloads (C++, Swift, Python schema) in spec")
     ap.add_argument("--repeats", type=int, default=3)
     ap.add_argument("--allow-failures", action="store_true")
     ap.add_argument("--out", required=True, help="Output path prefix (writes .json and .csv)")

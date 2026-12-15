@@ -12,6 +12,7 @@
 /usr/bin/clang++ -std=c++20 -O3 -Wall -Wextra -Werror -Isrc -ObjC++ -fobjc-arc -MMD -MP -MF build/test_slice12b.d tests/test_slice12b.mm build/dequant.o build/engram.o build/gguf.o build/json.o build/metal_shaders.o build/profiles.o build/sampler.o build/speculative.o build/tokenizer.o build/ui_html.o build/metal_ctx.o build/metal_ops.o build/qwen4_model.o build/server.o -framework Metal -framework Foundation -o build/test_slice12b
 /usr/bin/clang++ -std=c++20 -O3 -Wall -Wextra -Werror -Isrc -ObjC++ -fobjc-arc -MMD -MP -MF build/test_slice12c.d tests/test_slice12c.mm build/dequant.o build/engram.o build/gguf.o build/json.o build/metal_shaders.o build/profiles.o build/sampler.o build/speculative.o build/tokenizer.o build/ui_html.o build/metal_ctx.o build/metal_ops.o build/qwen4_model.o build/server.o -framework Metal -framework Foundation -o build/test_slice12c
 /usr/bin/clang++ -std=c++20 -O3 -Wall -Wextra -Werror -Isrc -ObjC++ -fobjc-arc -MMD -MP -MF build/test_slice13a.d tests/test_slice13a.mm build/dequant.o build/engram.o build/gguf.o build/json.o build/metal_shaders.o build/profiles.o build/sampler.o build/speculative.o build/tokenizer.o build/ui_html.o build/metal_ctx.o build/metal_ops.o build/qwen4_model.o build/server.o -framework Metal -framework Foundation -o build/test_slice13a
+/usr/bin/clang++ -std=c++20 -O3 -Wall -Wextra -Werror -Isrc -ObjC++ -fobjc-arc -MMD -MP -MF build/test_slice14a.d tests/test_slice14a.mm build/dequant.o build/engram.o build/gguf.o build/json.o build/metal_shaders.o build/profiles.o build/sampler.o build/speculative.o build/tokenizer.o build/ui_html.o build/metal_ctx.o build/metal_ops.o build/qwen4_model.o -framework Metal -framework Foundation -o build/test_slice14a
 check-no-mmap: PASS
 check-headers: PASS
 python3 -m unittest -v tests/test_q4m_agent.py tests/test_q4m_broker.py
@@ -54,21 +55,21 @@ test_stale_and_ambiguous (tests.test_q4m_broker.TestBroker) ... ok
 test_streaming_range_and_cache (tests.test_q4m_broker.TestBroker) ... ok
 
 ----------------------------------------------------------------------
-Ran 37 tests in 16.689s
+Ran 37 tests in 16.531s
 
 OK
 ./app/build_app.sh
 build/Qwen4 Metal.app/Contents/Info.plist: OK
 build/Qwen4 Metal.app: replacing existing signature
 ./app/build_app.sh test
-Host and structurer checks 48
+Host and structurer checks 75
 Decompiler checks 125
-Live subprocess checks 25
-test_app: PASS (198 checks)
+Live subprocess checks 29
+test_app: PASS (229 checks)
 ./build/test_smoke
 test_smoke: PASS on Apple M4 Pro (64 elements)
 ./build/test_slice1 ./build/qwen4-metal
-test_slice1 (tmp /var/folders/rk/0nrcksn14pj5ny15jhgj2c600000gn/T//q4m_slice1_NF00yb)
+test_slice1 (tmp /var/folders/rk/0nrcksn14pj5ny15jhgj2c600000gn/T//q4m_slice1_wf0ZnF)
   gguf: type traits                            ok
   gguf: valid single file + accessors          ok
   gguf: alignment                              ok
@@ -249,17 +250,17 @@ test_slice9
     --ppl: nll 5.734763 (FP64 model 5.734763), ppl 309.4397
   6 --ppl CLI vs FP64 cross-entropy + fail-closed          ok
   6 --ple-gguf CLI / --inspect / /health                   ok
-    bench narrow-K BF16 256->8192 (T=1)          before      8.64 us  after      7.62 us  speedup  1.13x  (weights 550.1 GB/s after)
-    bench split-8 BF16 8192->260 (T=1)           before      7.28 us  after      6.48 us  speedup  1.12x  (weights 657.4 GB/s after)
-    bench split-8 Q4_K 8192->260 (T=1)           before     15.01 us  after      9.57 us  speedup  1.57x  (weights 125.2 GB/s after)
-    bench Q6_K vectorized 2048->248320 (T=1)     before   1866.34 us  after   1839.97 us  speedup  1.01x  (weights 226.7 GB/s after)
-    bench mm_sg Q4_K 2048->8192 (T=64)           before   1649.00 us  after    490.73 us  speedup  3.36x  (weights 19.2 GB/s after)
-    bench mm_sg Q4_K 2048->8192 (T=256)          before   6523.80 us  after   1860.01 us  speedup  3.51x  (weights 5.1 GB/s after)
+    bench narrow-K BF16 256->8192 (T=1)          before      9.91 us  after      7.58 us  speedup  1.31x  (weights 553.4 GB/s after)
+    bench split-8 BF16 8192->260 (T=1)           before      6.99 us  after      6.18 us  speedup  1.13x  (weights 689.5 GB/s after)
+    bench split-8 Q4_K 8192->260 (T=1)           before     11.79 us  after      9.20 us  speedup  1.28x  (weights 130.3 GB/s after)
+    bench Q6_K vectorized 2048->248320 (T=1)     before   1879.64 us  after   1923.43 us  speedup  0.98x  (weights 216.9 GB/s after)
+    bench mm_sg Q4_K 2048->8192 (T=64)           before   1646.91 us  after    487.48 us  speedup  3.38x  (weights 19.4 GB/s after)
+    bench mm_sg Q4_K 2048->8192 (T=256)          before   6524.52 us  after   1849.40 us  speedup  3.53x  (weights 5.1 GB/s after)
   bench: new kernels vs the kernels they replace           ok
 test_slice9: PASS (3126 checks)
 ./build/test_slice10 ./build/qwen4-metal
 test_slice10
-    NgramDrafter at 16K+ tokens: 0.162 us per push + draft(8), 0.008 us per push, 2.3 MB fixed
+    NgramDrafter at 16K+ tokens: 0.093 us per push + draft(8), 0.004 us per push, 2.3 MB fixed
   3 NgramDrafter: longest / recent / periodic / window / us ok
   4 spec_verify_step greedy == Sampler + fail-closed       ok
     MC delta draft (top-1)                      TV 0.00592 (N=50000)
@@ -297,7 +298,7 @@ test_slice10
     /health: spec_drafted 18 (ngram) / 45 (hybrid); replies byte-identical
   7 /health spec fields + server parity                    ok
   7 --ppl out-of-vocabulary target fails closed            ok
-  report: MC TV max 0.00710 | MTP vs FP64 max 2.800e-07 | rollback a>=1 max 0.000e+00, a=0 max 0.000e+00 over 60 cases (a=0 compact KV byte diffs 0) | ngram 0.162 us
+  report: MC TV max 0.00710 | MTP vs FP64 max 2.800e-07 | rollback a>=1 max 0.000e+00, a=0 max 0.000e+00 over 60 cases (a=0 compact KV byte diffs 0) | ngram 0.093 us
 test_slice10: PASS (1551 checks)
 ./build/test_slice12a ./build/qwen4-metal
   XNU queues and Studio floor                              ok
@@ -336,3 +337,10 @@ test_slice12c: PASS (133 checks)
   MTP committed snapshot and tentative draft               ok
   turn snapshot limits                                     ok
 test_slice13a: PASS (189890 checks)
+./build/test_slice14a ./build/qwen4-metal
+  grouped expert MMA vs FP64                               ok
+  stable partitioned grouping                              ok
+  coalesced Engram reads without a cache                   ok
+  profile arena and peak admission                         ok
+  stdout fidelity probe vs engine                          ok
+test_slice14a: PASS (3070 checks)
