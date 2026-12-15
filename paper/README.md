@@ -1,31 +1,35 @@
 # qwen4-metal Technical Paper (`paper/`)
 
-This directory contains the LaTeX source, fail-closed metric validator, BibTeX bibliography, figure generator, and compiled PDF for:
+This directory contains the LaTeX source, fail-closed metric validator, BibTeX bibliography, figure generator, arXiv source bundler, and compiled PDF for:
 
 > **Zero-Dependency Local Inference and Autonomous Execution for Hybrid Recurrent-Attention MoE Models on Unified-Memory Apple Silicon**  
 > Mike McCormick
 
 ## Contents
 
-- `main.tex`: arXiv-ready LaTeX manuscript (two-column preprint format; injects all benchmark values via `generated_metrics.tex`)
-- `fill_tables.py`: fail-closed validator that checks provenance, row cardinality, non-zero `gpu_resident_bytes`, and SHA-256 greedy parity across `../benchmarks/results/*.json`, generating `generated_metrics.tex` and `../benchmarks/results/manifest.json`
+- `main.tex`: arXiv-ready LaTeX manuscript (two-column preprint format; injects all 1,004 benchmark values via `generated_metrics.tex`)
+- `fill_tables.py`: fail-closed validator that checks provenance, row cardinality, non-zero `gpu_resident_bytes`, NIAH recall, `llama.cpp` comparison rows, and SHA-256 parity across `../benchmarks/results/*.json`, generating `generated_metrics.tex` and `../benchmarks/results/manifest.json`
 - `generated_metrics.tex`: auto-generated compile-time checked metric macros (`\qval{...}`)
 - `references.bib`: verified BibTeX bibliography
-- `generate_figures.py`: fail-closed Matplotlib figure generator reading from `../benchmarks/results/*.json`
-- `figures/`: vector PDF figures (`fig1_architecture.pdf` through `fig5_agent_turnsnap.pdf`)
+- `generate_figures.py`: fail-closed Matplotlib figure generator reading from `../benchmarks/results/*.json` (writes vector PDFs by default; pass `--png` for preview PNGs)
+- `figures/`: vector PDF figures (`fig1_architecture.pdf` through `fig6_niah_llamacpp.pdf`)
+- `build_arxiv_bundle.py`: fail-closed arXiv source tarball builder (`make arxiv`) that runs `fill_tables.py`, verifies `pdflatex` compatibility, zero `??`, zero em dashes, zero exclamation marks, and zero overfull boxes, generates `main.bbl`, and writes deterministic `../build/qwen4-metal-arxiv.tar.gz`
 - `main.pdf`: compiled PDF built with Tectonic
 
-## Reproducing Metrics, Figures, and PDF
+## Reproducing Metrics, Figures, PDF, and arXiv Tarball
 
 ```sh
 # 1. Validate benchmark artifacts and regenerate generated_metrics.tex + manifest.json
 python3 paper/fill_tables.py
 
-# 2. Regenerate all vector figures from verified benchmarks/results/*.json
+# 2. Regenerate all vector PDF figures from verified benchmarks/results/*.json
 uv run --no-project --with matplotlib --with numpy python3 paper/generate_figures.py
 
 # 3. Compile paper/main.pdf with Tectonic
 tectonic paper/main.tex
+
+# 4. Build and verify deterministic arXiv upload tarball (build/qwen4-metal-arxiv.tar.gz)
+make arxiv
 ```
 
 ## Reproducing Raw Benchmarks

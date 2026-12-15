@@ -1,12 +1,18 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "historical_archive": "benchmarks/results/archive_c16aab2/",
   "parity_summary": {
     "speculative_modes": 42,
     "speculative_non_baseline_modes": 34,
     "speculative_total_trials": 126,
     "speculative_non_baseline_trials": 102,
-    "all_speculative_greedy_exact_match": true,
+    "speculative_exact_non_baseline_modes": 25,
+    "speculative_code_refactor_all_exact": true,
+    "speculative_m1max_all_exact": true,
+    "niah_completed_cells": 41,
+    "niah_exact_match_cells": 41,
+    "niah_guardrail_refused_cells": 1,
+    "llamacpp_git_sha": "f5b4584",
     "fixed_transcript_hosts_exact_sha": [
       "studio-m3ultra",
       "macbook-m4pro"
@@ -14,101 +20,231 @@
   },
   "reproduction_commands": {
     "studio_m3ultra": "python3 benchmarks/run_suite.py --model ~/qwen4-metal/models/Qwen4-35B-A3B-OBLITERATED.i1-Q4_K_M.gguf --ple-gguf ~/qwen4-benchmarks/qwen4-obliterated-ple-Q8_0.gguf --mtp-model ~/qwen4-benchmarks/Qwen4-35B-A3B-OBLITERATED-MTP-Q4_K_M.gguf --ppl-file ~/qwen4-benchmarks/wikitext2_test.txt --profile studio --host-label studio-m3ultra --ctx-kv-modes nvfp4,f32 --exp ctx,kvram,longctx,ssd,ppl,longppl,spec --longctx-points 32k,64k,96k,128k --longctx-decode-tokens 32 --longppl-ctxs 4096,8192 --longppl-max-tokens 8192 --repeats 3 --out benchmarks/results/studio_m3ultra",
+    "studio_m3ultra_niah": "python3 benchmarks/run_suite.py --model ~/qwen4-metal/models/Qwen4-35B-A3B-OBLITERATED.i1-Q4_K_M.gguf --profile studio --host-label studio-m3ultra --exp niah --niah-points 16k,32k,64k,128k --niah-depths 10,50,90 --niah-kv-modes nvfp4,f16 --out benchmarks/results/studio_m3ultra_niah",
     "macbook_m4pro": "python3 benchmarks/run_suite.py --model ~/qwen4-metal/models/Qwen4-35B-A3B-OBLITERATED.i1-Q4_K_M.gguf --profile macbook --host-label macbook-m4pro --exp ctx,kvram,longctx,ssd,spec --longctx-points 32k,64k,96k,128k --longctx-decode-tokens 32 --repeats 3 --out benchmarks/results/macbook_m4pro",
+    "macbook_m4pro_niah": "python3 benchmarks/run_suite.py --model ~/qwen4-metal/models/Qwen4-35B-A3B-OBLITERATED.i1-Q4_K_M.gguf --profile macbook --host-label macbook-m4pro --exp niah --niah-points 32k,64k,128k --niah-depths 10,50,90 --niah-kv-modes nvfp4 --out benchmarks/results/macbook_m4pro_niah",
     "macbook_m1max": "python3 benchmarks/run_suite.py --model ~/qwen4-metal/models/Qwen4-35B-A3B-OBLITERATED.i1-IQ4_XS.gguf --ple-gguf ~/qwen4-benchmarks/qwen4-obliterated-ple-Q8_0.gguf --profile m1-32gb --host-label macbook-m1max --max-ctx 32768 --exp ctx,kvram,longctx,ssd,spec --longctx-points 32k,64k,96k,128k --longctx-decode-tokens 32 --repeats 3 --out benchmarks/results/macbook_m1max",
     "macbook_m1max_ppl": "python3 benchmarks/run_suite.py --model ~/qwen4-metal/models/Qwen4-35B-A3B-OBLITERATED.i1-IQ4_XS.gguf --ple-gguf ~/qwen4-benchmarks/qwen4-obliterated-ple-Q8_0.gguf --ppl-file ~/qwen4-benchmarks/wikitext2_test.txt --profile m1-32gb --host-label macbook-m1max --max-ctx 8192 --exp ppl,longppl --ppl-ctx 2048 --ppl-max-tokens 4096 --longppl-ctxs 4096,8192 --longppl-max-tokens 8192 --out benchmarks/results/macbook_m1max_ppl",
+    "macbook_m1max_niah": "python3 benchmarks/run_suite.py --model ~/qwen4-metal/models/Qwen4-35B-A3B-OBLITERATED.i1-IQ4_XS.gguf --profile m1-32gb --host-label macbook-m1max --exp niah --niah-points 32k,64k,128k --niah-depths 10,50,90 --niah-kv-modes nvfp4 --out benchmarks/results/macbook_m1max_niah",
+    "llamacpp_compare": "python3 benchmarks/run_llamacpp_compare.py --q4m-bin ./build/qwen4-metal --llama-bin <llama-completion> --llama-git-sha f5b4584 --model <gguf> --profile <studio|macbook|m1-32gb> --points short,30k,128k [--include-no-mmap] --out benchmarks/results/llamacpp_comparison_<host>.json",
     "agent_ablation": "python3 benchmarks/run_agent_ablation.py --model ~/qwen4-metal/models/Qwen4-35B-A3B-OBLITERATED.i1-Q4_K_M.gguf --profile <studio|macbook> --host-label <studio-m3ultra|macbook-m4pro> --turns 10 --out benchmarks/results/agent_ablation_<host>.json"
   },
   "artifacts": {
     "studio_m3ultra.json": {
-      "sha256": "bf6993a3c3fe1346779d0f04c0c57b87054a65ffb24b3d41d4b5a677d8aad792",
-      "bytes": 71761,
+      "sha256": "6691ef24c50cf864391beaee53d430aecbd8ee926b00c53f04bd36b9dc65a8fb",
+      "bytes": 72842,
       "host": {
         "host_label": "studio-m3ultra",
-        "git_sha": "2577f61",
+        "git_sha": "be41ec5",
         "git_dirty": false,
-        "runner_sha256": "46e31d43a298c7cc",
-        "binary_sha256": "62adbc07d21eca0a",
+        "runner_sha256": "85504c6f541ba4ee",
+        "binary_sha256": "22b5cac2db9c1b0f",
         "clang_version": "Apple clang version 21.0.0 (clang-2100.4.1.1)",
         "chip": "Apple M3 Ultra",
         "gpu_cores": 60,
         "ram_gib": 96.0,
         "macos_version": "26.6.2",
-        "timestamp_utc": "2026-12-12T23:01:52+00:00"
+        "timestamp_utc": "2026-12-14T20:49:09+00:00"
       },
       "row_count": 72
     },
     "studio_m3ultra.csv": {
-      "sha256": "aca5a2196acf2f03b92432a7f9a8d6ea7257334056673aa2e355ee613fb73b71",
-      "bytes": 23262
+      "sha256": "5254cfdca95c4243f9c192aadbc06155e3469f8962beaa19382b9dc8319efe85",
+      "bytes": 23499
+    },
+    "studio_m3ultra_niah.json": {
+      "sha256": "edc145475aad004bc8d37198e9a1e420bcaed463dd9fb4d49001aa5aec684d63",
+      "bytes": 26753,
+      "host": {
+        "host_label": "studio-m3ultra",
+        "git_sha": "be41ec5",
+        "git_dirty": false,
+        "runner_sha256": "85504c6f541ba4ee",
+        "binary_sha256": "22b5cac2db9c1b0f",
+        "clang_version": "Apple clang version 21.0.0 (clang-2100.4.1.1)",
+        "chip": "Apple M3 Ultra",
+        "gpu_cores": 60,
+        "ram_gib": 96.0,
+        "macos_version": "26.6.2",
+        "timestamp_utc": "2026-12-14T21:15:52+00:00"
+      },
+      "row_count": 24
+    },
+    "studio_m3ultra_niah.csv": {
+      "sha256": "cf0dd6bce9e3642d8e98ea4dd4b5256c3c72072f6d8a6f7e762192561692b8ec",
+      "bytes": 7846
     },
     "macbook_m4pro.json": {
-      "sha256": "e9d6de1cc79ddc3325a08f9e595997fec6001321881eac6fc781e4845f24a1b1",
-      "bytes": 38816,
+      "sha256": "50bdfcf505068dec647f36e7c71112cc410d5544426edd9cd820ef159f3054d6",
+      "bytes": 39319,
       "host": {
         "host_label": "macbook-m4pro",
-        "git_sha": "5454ca0",
+        "git_sha": "be41ec5",
         "git_dirty": false,
-        "runner_sha256": "a617d1e68e9c3ad3",
-        "binary_sha256": "e9c3a3fcdd7e1ebe",
+        "runner_sha256": "85504c6f541ba4ee",
+        "binary_sha256": "d60717a79714d80e",
         "clang_version": "Apple clang version 21.0.0 (clang-2100.3.34.2)",
         "chip": "Apple M4 Pro",
         "gpu_cores": 20,
         "ram_gib": 48.0,
         "macos_version": "26.6.2",
-        "timestamp_utc": "2026-12-12T22:59:02+00:00"
+        "timestamp_utc": "2026-12-14T20:49:14+00:00"
       },
       "row_count": 38
     },
     "macbook_m4pro.csv": {
-      "sha256": "666f83aa00991894a31d118db11c14dafcb76795472bd4cb1c3de76212f518d0",
-      "bytes": 12427
+      "sha256": "07e9cdfea4f837b1805348155827691567d84121ef3e036fe4b52737bc58f43c",
+      "bytes": 12570
+    },
+    "macbook_m4pro_niah.json": {
+      "sha256": "09669bebafdd3abed97e0128beabd7db87c7b6e2a1187af5253231ee0c7157b5",
+      "bytes": 10383,
+      "host": {
+        "host_label": "macbook-m4pro",
+        "git_sha": "be41ec5",
+        "git_dirty": false,
+        "runner_sha256": "85504c6f541ba4ee",
+        "binary_sha256": "d60717a79714d80e",
+        "clang_version": "Apple clang version 21.0.0 (clang-2100.3.34.2)",
+        "chip": "Apple M4 Pro",
+        "gpu_cores": 20,
+        "ram_gib": 48.0,
+        "macos_version": "26.6.2",
+        "timestamp_utc": "2026-12-14T21:26:07+00:00"
+      },
+      "row_count": 9
+    },
+    "macbook_m4pro_niah.csv": {
+      "sha256": "f3a799353ed9cf3bdab16446b169a6b0a71b4fc1f925c627950b2d7b0ba09e57",
+      "bytes": 3283
     },
     "macbook_m1max.json": {
-      "sha256": "ee678614bd277d59c5aec887e711bf92afe83a59eed122888385eb465808bd33",
-      "bytes": 40315,
+      "sha256": "cdcb007d85a64b21c7f0b99263c36ebd52010ec7b070a7d68d62cb801a590f3e",
+      "bytes": 40849,
       "host": {
         "host_label": "macbook-m1max",
-        "git_sha": "5454ca0",
+        "git_sha": "be41ec5",
         "git_dirty": false,
-        "runner_sha256": "a617d1e68e9c3ad3",
-        "binary_sha256": "9931fb977880672b",
+        "runner_sha256": "85504c6f541ba4ee",
+        "binary_sha256": "413ef937275a81e7",
         "clang_version": "Apple clang version 17.0.0 (clang-1700.6.4.2)",
         "chip": "Apple M1 Max",
         "gpu_cores": 32,
         "ram_gib": 32.0,
         "macos_version": "26.3",
-        "timestamp_utc": "2026-12-12T22:59:35+00:00",
-        "kvram_git_sha": "ccc9d74",
-        "kvram_timestamp_utc": "2026-12-13T00:15:14+00:00"
+        "timestamp_utc": "2026-12-14T20:49:19+00:00",
+        "longctx_128k_git_sha": "1e2d87a",
+        "longctx_128k_timestamp_utc": "2026-12-15T00:26:59+00:00"
       },
       "row_count": 42
     },
     "macbook_m1max.csv": {
-      "sha256": "ea074bbdd041e5777063f0853a5dd358be587f70d80385806e6dc39e7f655f0f",
-      "bytes": 13385
+      "sha256": "e10ac5230c4b4a23381026857570af17f73f483ad95fd6c711f03cf295361b87",
+      "bytes": 13553
     },
     "macbook_m1max_ppl.json": {
-      "sha256": "e79a184f904c6c3d018ca72ef8f86ff2da706170c75c802c65cf2d51c7f8c202",
-      "bytes": 9425,
+      "sha256": "02fe351209f29b1137dd6d0321ad0f50263ca62202f8eb338cb7ccb49d52a3f8",
+      "bytes": 9413,
       "host": {
         "host_label": "macbook-m1max",
-        "git_sha": "ccc9d74",
+        "git_sha": "be41ec5",
         "git_dirty": false,
-        "runner_sha256": "46e31d43a298c7cc",
-        "binary_sha256": "9931fb977880672b",
+        "runner_sha256": "85504c6f541ba4ee",
+        "binary_sha256": "413ef937275a81e7",
         "clang_version": "Apple clang version 17.0.0 (clang-1700.6.4.2)",
         "chip": "Apple M1 Max",
         "gpu_cores": 32,
         "ram_gib": 32.0,
         "macos_version": "26.3",
-        "timestamp_utc": "2026-12-13T00:16:52+00:00"
+        "timestamp_utc": "2026-12-14T21:38:45+00:00"
       },
       "row_count": 11
     },
     "macbook_m1max_ppl.csv": {
-      "sha256": "a58915aad6deb8cb84282163cd315141df281892e1fd56a6fdebfbd858f0cfe4",
-      "bytes": 3113
+      "sha256": "e1360baf5431cda14eb7c0ba340428321b7108ef92fd95ae12e9efa29bed712f",
+      "bytes": 3101
+    },
+    "macbook_m1max_niah.json": {
+      "sha256": "e593fb28a0f8fdf9b4789173f4615e5eba7bfc737eab75b78cc06fd182d9a18d",
+      "bytes": 10166,
+      "host": {
+        "host_label": "macbook-m1max",
+        "git_sha": "be41ec5",
+        "git_dirty": false,
+        "runner_sha256": "85504c6f541ba4ee",
+        "binary_sha256": "413ef937275a81e7",
+        "clang_version": "Apple clang version 17.0.0 (clang-1700.6.4.2)",
+        "chip": "Apple M1 Max",
+        "gpu_cores": 32,
+        "ram_gib": 32.0,
+        "macos_version": "26.3",
+        "timestamp_utc": "2026-12-14T21:48:57+00:00"
+      },
+      "row_count": 9
+    },
+    "macbook_m1max_niah.csv": {
+      "sha256": "60a42c16213c9d698805cad0917d538626e21a9ed140568f752b09a057725da9",
+      "bytes": 3392
+    },
+    "llamacpp_comparison_studio.json": {
+      "sha256": "d7b2ad49a2e3dbaa6a28ec4dfe1538787eb9ef5ba46f1b71bd565cfeb3b07c55",
+      "bytes": 12201,
+      "host": {
+        "host_label": "studio-m3ultra",
+        "git_sha": "1e2d87a",
+        "git_dirty": false,
+        "runner_sha256": "29d4f94771919d3b",
+        "binary_sha256": "22b5cac2db9c1b0f",
+        "clang_version": "Apple clang version 21.0.0 (clang-2100.4.1.1)",
+        "chip": "Apple M3 Ultra",
+        "gpu_cores": 60,
+        "ram_gib": 96.0,
+        "macos_version": "26.6.2",
+        "timestamp_utc": "2026-12-14T22:06:46+00:00",
+        "llama_git_sha": "f5b4584",
+        "model": "Qwen4-35B-A3B-OBLITERATED.i1-Q4_K_M.gguf"
+      },
+      "row_count": 12
+    },
+    "llamacpp_comparison_m4pro.json": {
+      "sha256": "3b2bd40b9f173cb719851ca6420d0c4321d52ba82852b23d97a8ff44a4f6ec0f",
+      "bytes": 9764,
+      "host": {
+        "host_label": "macbook-m4pro",
+        "git_sha": "1e2d87a",
+        "git_dirty": false,
+        "runner_sha256": "29d4f94771919d3b",
+        "binary_sha256": "d60717a79714d80e",
+        "clang_version": "Apple clang version 21.0.0 (clang-2100.3.34.2)",
+        "chip": "Apple M4 Pro",
+        "gpu_cores": 20,
+        "ram_gib": 48.0,
+        "macos_version": "26.6.2",
+        "timestamp_utc": "2026-12-14T22:44:39+00:00",
+        "llama_git_sha": "f5b4584",
+        "model": "Qwen4-35B-A3B-OBLITERATED.i1-Q4_K_M.gguf"
+      },
+      "row_count": 9
+    },
+    "llamacpp_comparison_m1max.json": {
+      "sha256": "34fbca62fa27ca6f410c65fa874a6c25d2651635485447697fd3ecd70ca44e1e",
+      "bytes": 9395,
+      "host": {
+        "host_label": "macbook-m1max",
+        "git_sha": "1e2d87a",
+        "git_dirty": false,
+        "runner_sha256": "29d4f94771919d3b",
+        "binary_sha256": "413ef937275a81e7",
+        "clang_version": "Apple clang version 17.0.0 (clang-1700.6.4.2)",
+        "chip": "Apple M1 Max",
+        "gpu_cores": 32,
+        "ram_gib": 32.0,
+        "macos_version": "26.3",
+        "timestamp_utc": "2026-12-14T23:53:18+00:00",
+        "llama_git_sha": "f5b4584",
+        "model": "Qwen4-35B-A3B-OBLITERATED.i1-IQ4_XS.gguf"
+      },
+      "row_count": 9
     },
     "agent_ablation_studio.json": {
       "sha256": "b2d396ac5391b1308e3720cda0d6cf7aa9faa7bed66d72ee51623908db668b1b",

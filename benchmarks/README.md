@@ -1,16 +1,16 @@
 # qwen4-metal Reproducible Benchmark Suite (`benchmarks/`)
 
-Stdlib-only Python 3.9+ benchmark runners (`run_suite.py`, `run_agent_ablation.py`) and verified hardware telemetry (`results/`, indexed by `results/manifest.json`) collected across three physical Apple Silicon hosts after Slices 12A through 12D:
+Stdlib-only Python 3.9+ benchmark runners (`run_suite.py`, `run_llamacpp_compare.py`, `run_agent_ablation.py`) and verified hardware telemetry (`results/`, indexed by `results/manifest.json`) collected across three physical Apple Silicon hosts after Slices 12A through 13C (163 core suite rows + 42 NIAH rows + 30 `llama.cpp` comparison rows + 2 controlled agent ablations):
 
 1. **Mac Studio M3 Ultra** (60-core GPU, 96 GiB RAM, macOS 26.6.2): `--profile studio` (locked 16 GiB free-RAM floor; production Ollama undisturbed)
 2. **MacBook Pro M4 Pro** (20-core GPU, 48 GiB RAM, macOS 26.6.2): `--profile macbook` (38 GiB GPU cap, 2 GiB free-RAM floor)
 3. **MacBook Pro M1 Max** (32-core GPU, 32 GiB RAM, macOS 26.3): `--profile m1-32gb` (strict 19.5 GiB GPU cap, 2 GiB free-RAM floor)
 
-Historical `c16aab2` and `377e035` baselines are archived separately under `results/archive_c16aab2/` so before/after deltas remain reproducible without mixing revisions.
+Historical `c16aab2` and `377e035` baselines are archived separately under `results/archive_c16aab2/` so before/after deltas remain reproducible without mixing revisions. Per-host `make test` logs (206,492-206,493 C++ checks + `test_smoke`, 198 Swift checks, 37 Python tests) are archived in `results/test_logs/`.
 
 ## Exact Reproduction Commands
 
-### Mac Studio M3 Ultra (72 rows)
+### Mac Studio M3 Ultra (72 suite rows + 24 NIAH rows)
 
 ```sh
 python3 benchmarks/run_suite.py \
@@ -29,9 +29,20 @@ python3 benchmarks/run_suite.py \
   --longppl-max-tokens 8192 \
   --repeats 3 \
   --out benchmarks/results/studio_m3ultra
+
+python3 benchmarks/run_suite.py \
+  --binary ./build/qwen4-metal \
+  --model ~/qwen4-metal/models/Qwen4-35B-A3B-OBLITERATED.i1-Q4_K_M.gguf \
+  --profile studio \
+  --host-label studio-m3ultra \
+  --exp niah \
+  --niah-points 16k,32k,64k,128k \
+  --niah-depths 10,50,90 \
+  --niah-kv-modes nvfp4,f16 \
+  --out benchmarks/results/studio_m3ultra_niah
 ```
 
-### MacBook Pro M4 Pro (38 rows)
+### MacBook Pro M4 Pro (38 suite rows + 9 NIAH rows)
 
 ```sh
 python3 benchmarks/run_suite.py \
@@ -44,9 +55,20 @@ python3 benchmarks/run_suite.py \
   --longctx-decode-tokens 32 \
   --repeats 3 \
   --out benchmarks/results/macbook_m4pro
+
+python3 benchmarks/run_suite.py \
+  --binary ./build/qwen4-metal \
+  --model ~/qwen4-metal/models/Qwen4-35B-A3B-OBLITERATED.i1-Q4_K_M.gguf \
+  --profile macbook \
+  --host-label macbook-m4pro \
+  --exp niah \
+  --niah-points 32k,64k,128k \
+  --niah-depths 10,50,90 \
+  --niah-kv-modes nvfp4 \
+  --out benchmarks/results/macbook_m4pro_niah
 ```
 
-### MacBook Pro M1 Max (42 main rows + 11 PPL rows)
+### MacBook Pro M1 Max (42 main rows + 11 PPL rows + 9 NIAH rows)
 
 ```sh
 python3 benchmarks/run_suite.py \
@@ -76,6 +98,33 @@ python3 benchmarks/run_suite.py \
   --longppl-ctxs 4096,8192 \
   --longppl-max-tokens 8192 \
   --out benchmarks/results/macbook_m1max_ppl
+
+python3 benchmarks/run_suite.py \
+  --binary ./build/qwen4-metal \
+  --model ~/qwen4-metal/models/Qwen4-35B-A3B-OBLITERATED.i1-IQ4_XS.gguf \
+  --profile m1-32gb \
+  --host-label macbook-m1max \
+  --exp niah \
+  --niah-points 32k,64k,128k \
+  --niah-depths 10,50,90 \
+  --niah-kv-modes nvfp4 \
+  --out benchmarks/results/macbook_m1max_niah
+```
+
+### Controlled Head-to-Head Comparison vs Upstream `llama.cpp` (30 rows across 3 Macs)
+
+Build upstream `llama.cpp` (`f5b4584`) in a scratch directory outside this repository (`-DBUILD_SHARED_LIBS=OFF -DGGML_METAL_EMBED_LIBRARY=ON -DGGML_NATIVE=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_CURL=OFF`), then invoke `run_llamacpp_compare.py` (add `--include-no-mmap` on Studio):
+
+```sh
+python3 benchmarks/run_llamacpp_compare.py \
+  --q4m-bin ./build/qwen4-metal \
+  --llama-bin /path/to/scratch/llama-completion \
+  --llama-git-sha f5b4584 \
+  --model <gguf> \
+  --profile <studio|macbook|m1-32gb> \
+  --host-label <studio-m3ultra|macbook-m4pro|macbook-m1max> \
+  --points short,30k,128k \
+  --out benchmarks/results/llamacpp_comparison_<host>.json
 ```
 
 ### Controlled Agent and `turn_snap` Ablation (M3 Ultra and M4 Pro)
