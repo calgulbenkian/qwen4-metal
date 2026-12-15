@@ -13,7 +13,7 @@ This directory contains the LaTeX source, fail-closed metric validator, BibTeX b
 - `references.bib`: verified BibTeX bibliography
 - `generate_figures.py`: fail-closed Matplotlib figure generator reading from `../benchmarks/results/*.json` (writes vector PDFs by default; pass `--png` for preview PNGs)
 - `figures/`: vector PDF figures (`fig1_architecture.pdf` through `fig6_niah_llamacpp.pdf`)
-- `build_arxiv_bundle.py`: fail-closed arXiv source tarball builder (`make arxiv`) that runs `fill_tables.py`, checks a `pdflatex`-incompatible package denylist plus `[T1]{fontenc}` and `[utf8]{inputenc}`, compiles with Tectonic and checks extracted PDF text for zero unresolved reference markers, zero em dashes, zero exclamation marks, and zero overfull boxes, packages `main.bbl`, and writes deterministic `../build/qwen4-metal-arxiv.tar.gz`
+- `build_arxiv_bundle.py`: fail-closed arXiv source tarball builder (`make arxiv`) that runs `fill_tables.py`, checks a `pdflatex`-incompatible package denylist plus `[T1]{fontenc}`, `[utf8]{inputenc}`, and zero em dashes or exclamation marks in `main.tex`, compiles with Tectonic and checks the build log for zero overfull boxes and extracted PDF text for zero unresolved reference markers or em dashes, packages `main.bbl`, and writes deterministic `../build/qwen4-metal-arxiv.tar.gz`
 - `main.pdf`: compiled PDF built with Tectonic
 
 ## Reproducing Metrics, Figures, PDF, and arXiv Tarball

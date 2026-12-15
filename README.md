@@ -33,7 +33,7 @@ Hard-coding this exact graph in C++20 + fused Metal shaders gives us:
 Additional verified highlights (see [`paper/main.pdf`](paper/main.pdf) and [`benchmarks/README.md`](benchmarks/README.md) for full provenance and tables):
 - **Speculative decoding:** up to **112.2 tok/s (2.03x)** Hybrid (`--spec-ngram 6 --spec-mtp 2`) and **108.0 tok/s (1.94x)** fixed N-gram on M3 Ultra code refactoring; **51/51** code-refactor non-baseline trials and **24/24** non-baseline M1 Max trials match greedy baselines byte-for-byte via SHA-256.
 - **Multi-turn `turn_snap` prefix reuse:** **4.24x** wall-time speedup on M3 Ultra and **4.43x** on M4 Pro across a 10-turn fixed coding transcript (0.4K to 16.3K tokens, **4.91x** fewer fresh prompt tokens, **10/10** exact SHA-256 within and across hosts).
-- **Controlled `llama.cpp` comparison (`f5b4584`, Metal FP16 KV):** `qwen4-metal` cuts 128K physical RAM footprint by 1.88-2.12 GiB across all three Macs while `llama.cpp` remains 2.5-4.3x faster on 30K-128K prefill (and up to 9.3x at 461 tokens) via batched Metal prefill kernels.
+- **Controlled `llama.cpp` comparison (`f5b4584`, Metal FP16 KV):** `qwen4-metal` cuts 128K physical RAM footprint by 1.88-2.12 GiB across all three Macs while `llama.cpp` remains 2.46-4.28x faster on 30K-128K prefill (and up to 9.31x at 461 tokens) via batched Metal prefill kernels.
 
 Built-in `--profile` guardrails: `macbook` and `studio` default to `max_ctx = 32768` (`studio` locks `min_free_ram_bytes >= 16 GiB` so resident Ollama services are never starved); `m1-32gb` defaults to `max_ctx = 4096` with a strict 19.5 GiB GPU cap. An explicit `--max-ctx N` always wins, subject to pre-load working-set admission.
 
