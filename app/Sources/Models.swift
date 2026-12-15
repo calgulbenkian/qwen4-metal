@@ -131,6 +131,74 @@ enum AppAppearanceTheme: String, CaseIterable {
     case snowCountry = "Snow Country", cedarDark = "Cedar Dark", tottoriSlate = "Tottori Slate"
 }
 
+enum GenkanMode: String, CaseIterable {
+    case inside = "Work Inside"
+    case threshold = "Cloud Threshold"
+}
+
+enum GenkanMarkState: Equatable {
+    case sealed, asleep, passthrough
+}
+
+struct ChatMessage: Identifiable, Equatable {
+    enum Role: String { case user, assistant }
+    let id: UUID
+    let role: Role
+    let text: String
+    let timestamp: Date
+    let folderLabel: String?
+
+    init(id: UUID = UUID(), role: Role, text: String, timestamp: Date = Date(), folderLabel: String? = nil) {
+        self.id = id
+        self.role = role
+        self.text = text
+        self.timestamp = timestamp
+        self.folderLabel = folderLabel
+    }
+}
+
+struct ThresholdReceipt: Equatable {
+    let paths: Int
+    let hosts: Int
+    let people: Int
+    let companies: Int
+    let emails: Int
+    let secrets: Int
+
+    var total: Int { paths + hosts + people + companies + emails + secrets }
+
+    func summary(semanticReviewed: Bool) -> String {
+        var parts = [String]()
+        if paths > 0 { parts.append("\(paths) \(paths == 1 ? "path" : "paths")") }
+        if hosts > 0 { parts.append("\(hosts) \(hosts == 1 ? "host" : "hosts")") }
+        if people > 0 { parts.append("\(people) \(people == 1 ? "person" : "people")") }
+        if companies > 0 { parts.append("\(companies) \(companies == 1 ? "company" : "companies")") }
+        if emails > 0 { parts.append("\(emails) \(emails == 1 ? "email" : "emails")") }
+        let items = parts.isEmpty ? "0 private names" : parts.joined(separator: ", ")
+        let secretPart = secrets > 0
+            ? "\(secrets) \(secrets == 1 ? "secret" : "secrets") stripped"
+            : "0 secrets"
+        let mode = semanticReviewed ? "Deterministic + local Qwen4" : "Deterministic"
+        return "Left at the step: \(items) · \(secretPart) · \(mode)"
+    }
+}
+
+extension HealthSnapshot {
+    var profileDisplay: String {
+        switch profile {
+        case "m1-32gb": return "32 GB Mac"
+        case "macbook": return "MacBook Pro"
+        case "studio": return "Mac Studio"
+        default: return profile
+        }
+    }
+}
+
+extension UInt64 {
+    var gib: String { String(format: "%.2f GiB", Double(self) / 1073741824) }
+    var gbClean: String { String(format: "%.1f GB", Double(self) / 1073741824) }
+}
+
 enum WorkbenchStage: String {
     case draft = "Draft", ready = "Ready", running = "Running", waitingApproval = "Waiting for approval"
     case reviewing = "Reviewing", exporting = "Exporting", importing = "Importing", complete = "Complete", error = "Error"

@@ -13,15 +13,25 @@ final class Workbench {
     var sandboxEnabled: Bool {
         didSet { preferences.sandboxEnabled = sandboxEnabled }
     }
-    var inspecting = true
+    var inspecting = false
+    var mode = GenkanMode.inside
     var stage = WorkbenchStage.draft
     var failure: FailureBanner?
     var health: HealthSnapshot?
     var configuration: EngineConfiguration
     var starting = false
+    var waking = false
     var processing = false
-    var inFlight: Bool { stage == .running || stage == .waitingApproval }
-    var locked: Bool { inFlight || processing || starting }
+    var chatBusy = false
+    var inFlight: Bool { stage == .running || stage == .waitingApproval || chatBusy }
+    var locked: Bool { inFlight || processing || starting || waking }
+
+    // Work Inside — calm private chat + collapsible structured folder brief
+    var messages = [ChatMessage]()
+    var chatDraft = ""
+    var showStructuredBrief = false
+
+    // Structured local folder brief & Seatbelt execution state
     var request = ""
     var brief = BriefDocument(originalRequest: "", objective: "", workspacePath: "")
     var refine = false
@@ -30,6 +40,8 @@ final class Workbench {
     var plan: CompiledLocalPlan?
     var diff = ""
     var outcome = ""
+
+    // Cloud Threshold — two-pane scrubber & safe round-trip import
     var job: DecompileJob?
     var packet: Packet?
     var kind = PacketKind.implementationProposal
@@ -42,6 +54,8 @@ final class Workbench {
     var advisory = ""
     var clean = false
     var copied = false
+    var selectedToken: String?
+    var clipboardNotice: String?
 
     init(preferences: AppPreferences = AppPreferences(), autoStart: Bool = true,
          searchDirs: [String] = ModelDiscovery.defaultSearchDirs,
@@ -58,6 +72,130 @@ final class Workbench {
         detectedModels = ModelDiscovery.discover(profile: configuration.profile, searchDirs: searchDirs)
         if let path = preferences.lastModelPath ?? detectedModels.first {
             setModel(path, save: false)
+        }
+    }
+
+    // MARK: - Derived Genkan Presentation State
+
+    var markState: GenkanMarkState {
+        guard let h = health, h.loaded else { return .asleep }
+        if mode == .threshold, clean, packet != nil { return .passthrough }
+        return .sealed
+    }
+
+    var workspaceShortPath: String {
+        guard !brief.workspacePath.isEmpty else { return "" }
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        if brief.workspacePath == home { return "~" }
+        if brief.workspacePath.hasPrefix(home + "/") {
+            return "~" + brief.workspacePath.dropFirst(home.count)
+        }
+        return brief.workspacePath
+    }
+
+    var sealedPillText: String {
+        if brief.workspacePath.isEmpty {
+            return "Quiet chat · No folder open"
+        }
+        return sandboxEnabled
+            ? "\(workspaceShortPath) · Sealed · No outside network"
+            : "\(workspaceShortPath) · Seatbelt OFF"
+    }
+
+    var footerMemorySummary: String {
+        if starting { return "Starting local engine…" }
+        if waking { return "Waking Qwen4 inside your Mac…" }
+        guard let h = health else {
+            return configuration.model.isEmpty
+                ? "No local GGUF model selected"
+                : "Engine resting · 0 GB RAM"
+        }
+        if !h.loaded {
+            return "\(h.profileDisplay) · Model resting · 0 GB RAM · Wakes on next message"
+        }
+        let lookup = h.engramCacheBytes == 0 ? "0 GB lookup" : "\(h.engramCacheBytes.gbClean) lookup"
+        let saved = h.turnSnapBytes > 0 ? " · State saved" : ""
+        return "\(h.profileDisplay) · Qwen4 ready · \(h.gpuResidentBytes.gbClean) RAM (\(lookup))\(saved)"
+    }
+
+    var menuBarLabel: String {
+        if starting { return "Starting…" }
+        if waking { return "Waking…" }
+        guard let h = health, h.loaded else { return "0 GB" }
+        return h.gpuResidentBytes.gbClean
+    }
+
+    var activeTokens: [String] {
+        guard let packet = packet else { return [] }
+        let regex = try! NSRegularExpression(pattern: #"⟦[^⟦⟧]+⟧"#)
+        let source = packet.fields.joined(separator: "\n")
+        var seen = Set<String>()
+        var ordered = [String]()
+        for match in regex.matches(in: source, range: NSRange(source.startIndex..., in: source)) {
+            if let r = Range(match.range, in: source) {
+                let tok = String(source[r])
+                if seen.insert(tok).inserted { ordered.append(tok) }
+            }
+        }
+        return ordered
+    }
+
+    var thresholdReceipt: ThresholdReceipt {
+        guard let job = job else {
+            return ThresholdReceipt(paths: 0, hosts: 0, people: 0, companies: 0, emails: 0, secrets: 0)
+        }
+        let keys = activeTokens.isEmpty ? Array(job.map.entries.keys) : activeTokens
+        var paths = 0, hostsCount = 0, peopleCount = 0, companiesCount = 0, emailsCount = 0, secretsCount = 0
+        for key in keys {
+            guard let entry = job.map.entries[key] else { continue }
+            switch entry.kind {
+            case .file, .workspace: paths += 1
+            case .service: hostsCount += 1
+            case .person: peopleCount += 1
+            case .entity: companiesCount += 1
+            case .email: emailsCount += 1
+            case .secret: secretsCount += 1
+            }
+        }
+        return ThresholdReceipt(paths: paths, hosts: hostsCount, people: peopleCount,
+                                companies: companiesCount, emails: emailsCount, secrets: secretsCount)
+    }
+
+    func inspectToken(_ alias: String) -> (kind: String, detail: String)? {
+        guard let entry = job?.map.entries[alias] else { return nil }
+        switch entry.kind {
+        case .file: return ("Local file", entry.originalValue ?? "(stays inside)")
+        case .workspace: return ("Folder path", entry.originalValue ?? "(stays inside)")
+        case .service: return ("Internal host", entry.originalValue ?? "(stays inside)")
+        case .person: return ("Person name", entry.originalValue ?? "(stays inside)")
+        case .entity: return ("Company / project", entry.originalValue ?? "(stays inside)")
+        case .email: return ("Email address", entry.originalValue ?? "(stays inside)")
+        case .secret: return ("Secret stripped", "Never stored in reverse map")
+        }
+    }
+
+    // MARK: - Mode Switching & Model Control
+
+    func switchMode(_ next: GenkanMode) {
+        guard !inFlight else { return }
+        mode = next
+        if next == .threshold {
+            if fields.question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if !brief.objective.isEmpty {
+                    fields.question = brief.objective
+                } else if !request.isEmpty {
+                    fields.question = request
+                } else if let lastUser = messages.last(where: { $0.role == .user }) {
+                    fields.question = lastUser.text
+                }
+            }
+            if fields.acceptanceCriteria.isEmpty && !brief.acceptanceCriteria.isEmpty {
+                fields.acceptanceCriteria = brief.acceptanceCriteria.joined(separator: "\n")
+            }
+            if !brief.exportPolicy.contains(kind),
+               let first = PacketKind.allCases.first(where: brief.exportPolicy.contains) {
+                kind = first
+            }
         }
     }
 
@@ -96,6 +234,38 @@ final class Workbench {
         updateEngine { $0.pleGguf = path }
     }
 
+    func restModel() {
+        guard !locked, health != nil else { return }
+        Task {
+            do {
+                try await engine.unload()
+                await refresh()
+            } catch {
+                failure = error as? FailureBanner ?? .unavailable
+            }
+        }
+    }
+
+    func wakeModel() {
+        guard !locked else { return }
+        if health == nil {
+            restart()
+            return
+        }
+        guard health?.loaded == false else { return }
+        waking = true
+        failure = nil
+        Task {
+            defer { waking = false }
+            do {
+                try await engine.wake()
+                await refresh()
+            } catch {
+                failure = error as? FailureBanner ?? .unavailable
+            }
+        }
+    }
+
     func clearPrivateState() {
         pasteboard.clearIfOwned()
         job?.end()
@@ -106,12 +276,18 @@ final class Workbench {
         incoming = ""
         advisory = ""
         plan = nil
+        selectedToken = nil
+        clipboardNotice = nil
     }
 
     func reset() {
         clearPrivateState()
         stage = .draft
+        mode = .inside
         failure = nil
+        messages = []
+        chatDraft = ""
+        showStructuredBrief = false
         request = ""
         fields = PacketFields(question: "")
         brief = BriefDocument(originalRequest: "", objective: "", workspacePath: "")
@@ -122,6 +298,15 @@ final class Workbench {
         people = ""
         entities = ""
         hosts = ""
+    }
+
+    func detachFolder() {
+        guard !locked else { return }
+        clearPrivateState()
+        brief.workspacePath = ""
+        brief.allowedPaths = []
+        stage = .draft
+        showStructuredBrief = false
     }
 
     func select(model: Bool) {
@@ -164,6 +349,48 @@ final class Workbench {
         }
     }
 
+    // MARK: - Work Inside: Direct Local Chat
+
+    func sendChat() {
+        let text = chatDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, !locked else { return }
+        guard health != nil else { failure = .unavailable; return }
+        let label = brief.workspacePath.isEmpty ? "Inside Mac" : workspaceShortPath
+        messages.append(ChatMessage(role: .user, text: text, folderLabel: label))
+        chatDraft = ""
+        failure = nil
+        chatBusy = true
+        let system = brief.workspacePath.isEmpty
+            ? "You are Genkan, a private local AI running completely offline on the user's Mac via qwen4-metal. Answer clearly, concisely, and honestly."
+            : "You are Genkan, a private local AI running completely offline on the user's Mac via qwen4-metal. The user has attached folder \(workspaceShortPath). Answer clearly; if they want verified file edits inside Seatbelt, remind them they can open Structured Brief and run a Step Check."
+        let history = [(role: "system", content: system)] + messages.suffix(12).map {
+            (role: $0.role == .user ? "user" : "assistant", content: $0.text)
+        }
+        Task {
+            defer { chatBusy = false }
+            do {
+                let reply = try await engine.chat(messages: history)
+                messages.append(ChatMessage(role: .assistant, text: reply.trimmingCharacters(in: .whitespacesAndNewlines),
+                                            folderLabel: "Local Qwen4"))
+                await refresh()
+            } catch {
+                failure = error as? FailureBanner ?? .unavailable
+            }
+        }
+    }
+
+    func prepareFolderTask(from prompt: String? = nil) {
+        let seed = (prompt ?? chatDraft).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !seed.isEmpty { request = seed }
+        else if request.isEmpty, let last = messages.last(where: { $0.role == .user }) { request = last.text }
+        showStructuredBrief = true
+        if !request.isEmpty, !brief.workspacePath.isEmpty {
+            structure()
+        }
+    }
+
+    // MARK: - Structured Brief, Cloud Threshold & Seatbelt Agent
+
     func structure() {
         let doc = PromptStructurer.manual(request, workspace: brief.workspacePath)
         brief = doc
@@ -184,6 +411,7 @@ final class Workbench {
             kind = first
         }
         stage = .exporting
+        mode = .threshold
         fields = PacketFields(question: brief.objective, acceptanceCriteria: brief.acceptanceCriteria.joined(separator: "\n"))
         failure = nil
     }
@@ -196,6 +424,8 @@ final class Workbench {
         packet = nil
         clean = false
         copied = false
+        selectedToken = nil
+        clipboardNotice = nil
         failure = nil
         processing = true
         Task {
@@ -232,7 +462,14 @@ final class Workbench {
         do {
             try pasteboard.copy([packet], job: job)
             copied = true
+            clipboardNotice = "Copied transient clean prompt"
         } catch { failure = error as? FailureBanner ?? .clipboard }
+    }
+
+    func clearClipboard() {
+        pasteboard.clearIfOwned()
+        copied = false
+        clipboardNotice = "Clipboard cleared"
     }
 
     func reviewImport() {
@@ -243,6 +480,8 @@ final class Workbench {
             advisory = proposal.comments
             failure = nil
             stage = .ready
+            mode = .inside
+            showStructuredBrief = true
         } catch { failure = error as? FailureBanner ?? .invalid }
     }
 
@@ -258,6 +497,7 @@ final class Workbench {
                 throw FailureBanner.unavailable
             }
             try plan.checkCurrent()
+            mode = .inside
             stage = .running
             events = []
             outcome = ""
@@ -326,7 +566,7 @@ final class Workbench {
 
     func stop() {
         pending = nil
-        stage = .running
+        if stage == .waitingApproval { stage = .running }
         Task { await engine.stop() }
     }
 }

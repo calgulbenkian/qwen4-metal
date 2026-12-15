@@ -258,21 +258,37 @@ actor EngineSupervisor {
         _ = try await request(.unload, [:])
     }
 
+    private struct ChatResponse: Decodable {
+        struct Choice: Decodable {
+            struct Message: Decodable { let content: String }
+            let message: Message
+        }
+        let choices: [Choice]
+    }
+
     func ask(_ prompt: String) async throws -> String {
+        try await complete(messages: [["role": "user", "content": prompt]], maxTokens: 1024, temperature: 0)
+    }
+
+    func chat(messages: [(role: String, content: String)]) async throws -> String {
+        let payload = messages.map { ["role": $0.role, "content": $0.content] }
+        return try await complete(messages: payload, maxTokens: 1024, temperature: 0.2)
+    }
+
+    func wake() async throws {
+        _ = try await complete(messages: [["role": "user", "content": "."]], maxTokens: 1, temperature: 0)
+    }
+
+    private func complete(messages: [[String: String]], maxTokens: Int, temperature: Double) async throws -> String {
         guard !generating, agent == nil else { throw FailureBanner.busy }
         generating = true
         let current = session
         defer { if current === session { generating = false } }
-        let bytes = try await request(.chat, ["messages": [["role": "user", "content": prompt]],
-                                              "stream": false, "think": false, "max_tokens": 1024, "temperature": 0])
-        struct Response: Decodable {
-            struct Choice: Decodable {
-                struct Message: Decodable { let content: String }
-                let message: Message
-            }
-            let choices: [Choice]
+        let bytes = try await request(.chat, ["messages": messages, "stream": false, "think": false,
+                                              "max_tokens": maxTokens, "temperature": temperature])
+        guard let reply = try JSONDecoder().decode(ChatResponse.self, from: bytes).choices.first else {
+            throw FailureBanner.invalid
         }
-        guard let reply = try JSONDecoder().decode(Response.self, from: bytes).choices.first else { throw FailureBanner.invalid }
         return reply.message.content
     }
 

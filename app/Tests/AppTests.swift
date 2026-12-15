@@ -64,6 +64,7 @@ struct AppTests {
             try fm.createDirectory(at: root, withIntermediateDirectories: false)
             try await startup(root)
             try await regressions(root)
+            try await genkanUX(root)
             let prior = checks
             try await integration(root, supervisor)
             print("Live subprocess checks \(checks - prior)")
@@ -560,5 +561,88 @@ struct AppTests {
         check(job.map.entries.isEmpty && !job.active, "drop map")
         reject("expired job") { _ = try parse(validData) }
         print("Decompiler checks \(checks - prior)")
+    }
+
+    @MainActor
+    static func genkanUX(_ root: URL) async throws {
+        let prior = checks
+        let suite = AppPreferences.suiteName + ".genkan." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let prefs = AppPreferences(suite: suite)
+        let ui = Workbench(preferences: prefs, autoStart: false)
+
+        // Calm defaults: Work Inside mode, collapsed Inspector, resting mark
+        check(ui.mode == .inside && !ui.inspecting && ui.markState == .asleep, "Genkan calm launch defaults")
+        check(ui.sealedPillText == "Quiet chat · No folder open", "no-folder pill copy")
+        check(ui.menuBarLabel == "0 GB", "unloaded menu bar label")
+
+        // Attaching folder updates sealed pill and shortens home-relative path
+        let ws = root.appendingPathComponent("genkan-ws")
+        try FileManager.default.createDirectory(at: ws, withIntermediateDirectories: false)
+        let sample = ws.appendingPathComponent("server.py")
+        try Data("print('ok')\n".utf8).write(to: sample)
+        ui.brief.workspacePath = ws.path
+        check(ui.sealedPillText.contains("Sealed · No outside network"), "Seatbelt ON pill copy")
+        ui.sandboxEnabled = false
+        check(ui.sealedPillText.contains("Seatbelt OFF"), "Seatbelt OFF pill copy")
+        ui.sandboxEnabled = true
+
+        // Chat message seeds Cloud Threshold question cleanly without persisting canary to UserDefaults
+        let canary = "GENKAN_PRIVATE_" + UUID().uuidString
+        ui.messages.append(ChatMessage(role: .user, text: "Audit server.py for \(canary) on internal.meridian.local"))
+        ui.switchMode(.threshold)
+        check(ui.mode == .threshold && ui.fields.question.contains(canary), "threshold inherits latest chat draft")
+
+        // Real DecompileJob preview populates activeTokens, ThresholdReceipt, and safe inspectToken
+        ui.brief.allowedPaths = ["server.py"]
+        ui.people = "Elena Vance"
+        ui.entities = "Meridian Rail"
+        ui.hosts = "internal.meridian.local"
+        ui.fields.question = "Audit server.py on internal.meridian.local for Elena Vance at Meridian Rail using sk-live1234567890"
+        ui.preview()
+        while ui.processing { await Task.yield() }
+        check(ui.clean && ui.packet != nil, "Cloud Threshold compiles clean packet")
+        let tokens = ui.activeTokens
+        check(tokens.count >= 5, "extracted unique active tokens")
+        let receipt = ui.thresholdReceipt
+        check(receipt.paths == 1 && receipt.hosts == 1 && receipt.people == 1 && receipt.companies == 1 && receipt.secrets == 1,
+              "exact threshold receipt counts")
+        let summary = receipt.summary(semanticReviewed: false)
+        check(summary.contains("Left at the step:") && summary.contains("1 path") && summary.contains("1 secret stripped"),
+              "plain-English receipt summary")
+        if let personTok = tokens.first(where: { $0.contains("PERSON_") }), let info = ui.inspectToken(personTok) {
+            check(info.kind == "Person name" && info.detail == "Elena Vance", "reversible token inspection")
+        } else {
+            check(false, "missing person token")
+        }
+        if let secretTok = tokens.first(where: { $0.contains("REDACTED_SECRET_") }), let info = ui.inspectToken(secretTok) {
+            check(info.kind == "Secret stripped" && !info.detail.contains("sk-live"), "secret never recovered on inspect")
+        } else {
+            check(false, "missing secret token")
+        }
+
+        // Reset and detachFolder wipe transient state and never leak canaries to preferences
+        ui.reset()
+        check(ui.messages.isEmpty && ui.mode == .inside && ui.selectedToken == nil && ui.packet == nil && ui.job == nil,
+              "reset wipes private chat and threshold state")
+        let domain = defaults.persistentDomain(forName: suite) ?? [:]
+        check(!String(describing: domain).contains(canary) && !String(describing: domain).contains("Elena Vance"),
+              "no Genkan chat or threshold canary leaked to UserDefaults")
+
+        // Verify built Genkan.app bundle resources when present
+        let bundlePath = FileManager.default.currentDirectoryPath + "/build/Genkan.app/Contents"
+        if FileManager.default.fileExists(atPath: bundlePath + "/Info.plist") {
+            let plistData = try Data(contentsOf: URL(fileURLWithPath: bundlePath + "/Info.plist"))
+            let plist = try PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any]
+            check(plist?["CFBundleName"] as? String == "Genkan" &&
+                  plist?["CFBundleDisplayName"] as? String == "Genkan" &&
+                  plist?["ATSApplicationFontsPath"] as? String == "Fonts", "Genkan.app Info.plist metadata")
+            for font in ["GenkanKamachi-Bold.ttf", "GenkanKamachi-Regular.ttf", "GenkanKamachi-Light.ttf", "GenkanKamachi-Kigumi.ttf"] {
+                check(FileManager.default.fileExists(atPath: bundlePath + "/Resources/Fonts/" + font), "bundled font \(font)")
+            }
+            check(FileManager.default.fileExists(atPath: bundlePath + "/Resources/AppIcon.icns"), "bundled AppIcon.icns")
+        }
+        print("Genkan UX checks \(checks - prior)")
     }
 }

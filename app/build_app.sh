@@ -8,24 +8,30 @@ if [[ "${1:-app}" == test ]]; then
         app/Tests/AppTests.swift -o build/test_app
     exec build/test_app
 fi
-bundle="build/Qwen4 Metal.app/Contents"
-mkdir -p "$bundle/MacOS" "$bundle/Resources"
-"${swift[@]}" app/Sources/*.swift -o "$bundle/MacOS/Qwen4Metal"
+bundle="build/Genkan.app/Contents"
+rm -rf "${bundle%/Contents}"
+mkdir -p "$bundle/MacOS" "$bundle/Resources/Fonts"
+"${swift[@]}" app/Sources/*.swift -o "$bundle/MacOS/Genkan"
 cp build/qwen4-metal "$bundle/MacOS/"
 cp tools/q4m_{agent,broker}.py "$bundle/Resources/"
+if compgen -G "app/Resources/Fonts/*.ttf" > /dev/null; then
+    cp app/Resources/Fonts/*.ttf "$bundle/Resources/Fonts/"
+fi
 "${swift[@]}" app/make_icon.swift -o build/make_icon
 build/make_icon "$bundle/Resources/AppIcon.icns"
 cat > "$bundle/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-<key>CFBundleIdentifier</key><string>local.q4m.workbench</string>
-<key>CFBundleName</key><string>Qwen4 Metal</string>
-<key>CFBundleExecutable</key><string>Qwen4Metal</string>
+<key>ATSApplicationFontsPath</key><string>Fonts</string>
+<key>CFBundleDisplayName</key><string>Genkan</string>
+<key>CFBundleExecutable</key><string>Genkan</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
+<key>CFBundleIdentifier</key><string>local.q4m.workbench</string>
+<key>CFBundleName</key><string>Genkan</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleVersion</key><string>1</string>
 <key>CFBundleShortVersionString</key><string>1.0</string>
+<key>CFBundleVersion</key><string>1</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>NSPrincipalClass</key><string>NSApplication</string>

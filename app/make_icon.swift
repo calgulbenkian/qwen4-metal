@@ -2,70 +2,129 @@ import CoreGraphics
 import Foundation
 import ImageIO
 
+// Programmatic macOS .icns generator for Genkan (玄関).
+// Stepped Agari-Kamachi (上がり框) architecture: elevated left inner floor + air-gap threshold
+// beam + sunken right entryway on an Aizome Tide (#1B3B48) tile.
+// Zero third-party dependencies; compiles with stock macOS CLT swiftc -swift-version 5.
+
 enum IconError: Error { case render, encode, convert }
 
-func drawIcon(pixels: Int, to url: URL) throws {
-    let space = CGColorSpace(name: CGColorSpace.sRGB)!
-    guard let context = CGContext(data: nil, width: pixels, height: pixels, bitsPerComponent: 8,
-                                  bytesPerRow: 0, space: space,
-                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { throw IconError.render }
-    func color(_ rgb: Int) -> CGColor {
-        let channels = [16, 8, 0].map { CGFloat((rgb >> $0) & 255) / 255 }
-        return CGColor(colorSpace: space, components: channels + [1])!
-    }
-    let snow = color(0xF4F2EE), kelp = color(0x1F5E5B), tide = color(0x4E6E75), ink = color(0x182226)
-    let scale = CGFloat(pixels) / 1024
-    context.scaleBy(x: scale, y: scale)
-    context.setFillColor(snow)
-    context.addPath(CGPath(roundedRect: CGRect(x: 100, y: 100, width: 824, height: 824),
-                           cornerWidth: 185, cornerHeight: 185, transform: nil))
-    context.fillPath()
+private func makeColor(_ space: CGColorSpace, _ hex: UInt32, alpha: CGFloat = 1.0) -> CGColor {
+    CGColor(colorSpace: space, components: [
+        CGFloat((hex >> 16) & 0xFF) / 255.0,
+        CGFloat((hex >> 8) & 0xFF) / 255.0,
+        CGFloat(hex & 0xFF) / 255.0,
+        alpha
+    ])!
+}
 
-    // Three chamfered planes separated by narrow bands of the tile color.
-    context.setStrokeColor(snow)
-    context.setLineWidth(pixels <= 32 ? 38 : 26)
-    context.setLineJoin(.round)
-    for (index, fill) in [ink, tide, kelp].enumerated() {
-        let center = CGFloat(358 + 154 * index)
-        let vertices: [(CGFloat, CGFloat)] = [
-            (-310, -23), (-310, 23), (-36, 154), (36, 154),
-            (310, 23), (310, -23), (36, -154), (-36, -154)
-        ]
-        context.setFillColor(fill)
-        context.addLines(between: vertices.map { CGPoint(x: 512 + $0.0, y: center + $0.1) })
-        context.closePath()
-        context.drawPath(using: .fillStroke)
+private func chamberPath(x: CGFloat, y: CGFloat, w: CGFloat, h: CGFloat,
+                         tl: CGFloat, tr: CGFloat, br: CGFloat, bl: CGFloat) -> CGPath {
+    let p = CGMutablePath()
+    let x2 = x + w, y2 = y + h
+    p.move(to: CGPoint(x: x + tl, y: y))
+    p.addLine(to: CGPoint(x: x2 - tr, y: y))
+    p.addQuadCurve(to: CGPoint(x: x2, y: y + tr), control: CGPoint(x: x2, y: y))
+    p.addLine(to: CGPoint(x: x2, y: y2 - br))
+    p.addQuadCurve(to: CGPoint(x: x2 - br, y: y2), control: CGPoint(x: x2, y: y2))
+    p.addLine(to: CGPoint(x: x + bl, y: y2))
+    p.addQuadCurve(to: CGPoint(x: x, y: y2 - bl), control: CGPoint(x: x, y: y2))
+    p.addLine(to: CGPoint(x: x, y: y + tl))
+    p.addQuadCurve(to: CGPoint(x: x + tl, y: y), control: CGPoint(x: x, y: y))
+    p.closeSubpath()
+    return p
+}
+
+private func drawAppIcon(pixels: Int, to url: URL) throws {
+    let space = CGColorSpace(name: CGColorSpace.sRGB)!
+    guard let ctx = CGContext(
+        data: nil, width: pixels, height: pixels, bitsPerComponent: 8,
+        bytesPerRow: 0, space: space,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    ) else { throw IconError.render }
+
+    let scale = CGFloat(pixels) / 1000.0
+    ctx.translateBy(x: 0, y: CGFloat(pixels))
+    ctx.scaleBy(x: scale, y: -scale)
+
+    // Flagship Aizome Tide Dock tile with Washi Bone mark and Seiji Glass beam
+    let tileTop = makeColor(space, 0x204756)
+    let tileBot = makeColor(space, 0x142F3A)
+    let tileBorder = makeColor(space, 0x2D5F6E)
+    let fg = makeColor(space, 0xF3F1EB)
+    let accent = makeColor(space, 0x86BAC0)
+
+    let tileRect = CGRect(x: 96, y: 96, width: 808, height: 808)
+    let tilePath = CGPath(roundedRect: tileRect, cornerWidth: 181, cornerHeight: 181, transform: nil)
+    ctx.saveGState()
+    ctx.addPath(tilePath)
+    ctx.clip()
+    if let grad = CGGradient(colorsSpace: space, colors: [tileTop, tileBot] as CFArray, locations: [0.0, 1.0]) {
+        ctx.drawLinearGradient(grad, start: CGPoint(x: 500, y: 96), end: CGPoint(x: 500, y: 904), options: [])
     }
-    // Vault keyhole on the top plane.
-    context.setFillColor(snow)
-    context.fillEllipse(in: CGRect(x: 454, y: 637, width: 116, height: 116))
-    context.addLines(between: [CGPoint(x: 485, y: 667), CGPoint(x: 539, y: 667),
-                               CGPoint(x: 554, y: 586), CGPoint(x: 470, y: 586)])
-    context.fillPath()
-    guard let image = context.makeImage(),
+    ctx.restoreGState()
+
+    ctx.setStrokeColor(tileBorder)
+    ctx.setLineWidth(pixels <= 32 ? 22 : 10)
+    ctx.addPath(CGPath(roundedRect: tileRect.insetBy(dx: 5, dy: 5), cornerWidth: 176, cornerHeight: 176, transform: nil))
+    ctx.strokePath()
+
+    ctx.saveGState()
+    ctx.translateBy(x: 142, y: 142)
+    ctx.scaleBy(x: 0.716, y: 0.716)
+
+    let sw: CGFloat = pixels <= 32 ? 88 : 64
+    let half = sw / 2.0
+
+    // Elevated left inner floor (y = 126..758)
+    ctx.setFillColor(fg)
+    ctx.addPath(chamberPath(x: 104, y: 126, w: 328, h: 632, tl: 88, tr: 16, br: 16, bl: 88))
+    ctx.fillPath()
+
+    // Sunken right entryway (stepped down 116 units: y = 242..874)
+    ctx.setStrokeColor(fg)
+    ctx.setLineWidth(sw)
+    ctx.setLineJoin(.round)
+    ctx.addPath(chamberPath(x: 568 + half, y: 242 + half, w: 328 - sw, h: 632 - sw, tl: 14, tr: 60, br: 60, bl: 14))
+    ctx.strokePath()
+
+    // Center Agari-Kamachi threshold seal beam
+    let boltW: CGFloat = pixels <= 32 ? 72 : 56
+    ctx.setFillColor(accent)
+    ctx.addPath(CGPath(roundedRect: CGRect(x: 500 - boltW / 2.0, y: 214, width: boltW, height: 572),
+                       cornerWidth: 14, cornerHeight: 14, transform: nil))
+    ctx.fillPath()
+
+    ctx.restoreGState()
+
+    guard let image = ctx.makeImage(),
           let dest = CGImageDestinationCreateWithURL(url as CFURL, "public.png" as CFString, 1, nil)
     else { throw IconError.encode }
     CGImageDestinationAddImage(dest, image, nil)
     guard CGImageDestinationFinalize(dest) else { throw IconError.encode }
 }
 
-func makeIcon(output: String) throws {
+func run() throws {
+    guard CommandLine.arguments.count == 2 else { exit(2) }
+    let output = URL(fileURLWithPath: CommandLine.arguments[1])
     let fm = FileManager.default
-    let set = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".iconset")
-    try fm.createDirectory(at: set, withIntermediateDirectories: false)
-    defer { try? fm.removeItem(at: set) }
+    let iconset = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".iconset")
+    try fm.createDirectory(at: iconset, withIntermediateDirectories: false)
+    defer { try? fm.removeItem(at: iconset) }
+
     for size in [16, 32, 128, 256, 512] {
-        for scale in [1, 2] {
-            let filename = "icon_\(size)x\(size)" + (scale == 2 ? "@2x" : "") + ".png"
-            try drawIcon(pixels: size * scale, to: set.appendingPathComponent(filename))
+        for mult in [1, 2] {
+            let name = "icon_\(size)x\(size)" + (mult == 2 ? "@2x" : "") + ".png"
+            try drawAppIcon(pixels: size * mult, to: iconset.appendingPathComponent(name))
         }
     }
+
     let tool = Process()
     tool.executableURL = URL(fileURLWithPath: "/usr/bin/iconutil")
-    tool.arguments = ["-c", "icns", set.path, "-o", output]
+    tool.arguments = ["-c", "icns", iconset.path, "-o", output.path]
     try tool.run()
     tool.waitUntilExit()
     guard tool.terminationStatus == 0 else { throw IconError.convert }
 }
 
-try makeIcon(output: CommandLine.arguments[1])
+try run()
