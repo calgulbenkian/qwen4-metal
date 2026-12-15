@@ -732,11 +732,11 @@ static void test_profiles() {
     CHECK(mb && m1 && st);
     if (!mb || !m1 || !st) return;
     CHECK(mb->max_gpu_bytes == 38 * GiB && mb->min_free_ram_bytes == 2 * GiB && mb->max_ctx == 32768 &&
-          mb->max_ubatch == 256 && mb->idle_unload_sec == 0);
+          mb->max_ubatch == 512 && mb->idle_unload_sec == 0);
     CHECK(m1->max_gpu_bytes == 20937965568ull && m1->min_free_ram_bytes == 2 * GiB && m1->max_ctx == 4096 &&
           m1->max_ubatch == 128 && m1->idle_unload_sec == 300);
     CHECK(st->max_gpu_bytes == 38 * GiB && st->min_free_ram_bytes == 16 * GiB && st->max_ctx == 32768 &&
-          st->max_ubatch == 256 && st->idle_unload_sec == 120);
+          st->max_ubatch == 512 && st->idle_unload_sec == 120);
     // Unknown / near-miss names fail closed.
     for (const char* bad : {"Studio", "STUDIO", "studio ", " studio", "m1", "m1-32GB", "mac", "laptop", "default"}) {
         CHECK_MSG(find_host_profile(bad) == nullptr, bad);
@@ -805,9 +805,9 @@ static void test_cli_flags() {
     const std::string bin = "'" + g_bin + "' --model '" + g_tmpdir + "/missing.gguf'";
     std::string out, err;
     int rc = run_cmd(bin + " --prompt hi --max-ctx 2048 --profile studio", &out, &err);
-    CHECK_MSG(rc == 1 && contains(err, "profile: studio (max_gpu 38.00 GiB, min_free 16.00 GiB, max_ctx 2048, ubatch 256"), err);
+    CHECK_MSG(rc == 1 && contains(err, "profile: studio (max_gpu 38.00 GiB, min_free 16.00 GiB, max_ctx 2048, ubatch 512"), err);
     rc = run_cmd(bin + " --profile studio --max-ctx 2048 --prompt hi", &out, &err);
-    CHECK_MSG(rc == 1 && contains(err, "max_ctx 2048, ubatch 256"), err);
+    CHECK_MSG(rc == 1 && contains(err, "max_ctx 2048, ubatch 512"), err);
     rc = run_cmd(bin + " --ubatch 32 --min-free-gb 2 --max-gpu-gb 1.5 --profile m1-32gb --chat", &out, &err);
     CHECK_MSG(rc == 1 && contains(err, "profile: m1-32gb (max_gpu 1.50 GiB, min_free 2.00 GiB, max_ctx 4096, ubatch 32"),
               err);
@@ -815,7 +815,7 @@ static void test_cli_flags() {
     CHECK_MSG(rc == 1 && contains(err, "max_gpu 19.50 GiB") && contains(err, "idle_unload 7 s"), err);
     // (Eager load so the missing model ends the process; --lazy-load is exercised in test_cli_serve.)
     rc = run_cmd(bin + " --idle-unload-sec 9 --serve --profile macbook --port 0", &out, &err);
-    CHECK_MSG(rc == 1 && contains(err, "ubatch 256, idle_unload 9 s"), err);
+    CHECK_MSG(rc == 1 && contains(err, "ubatch 512, idle_unload 9 s"), err);
     // Fail closed / usage errors (exit 2).
     rc = run_cmd(bin + " --prompt hi --profile laptop", &out, &err);
     CHECK_MSG(rc == 2 && contains(err, "unknown profile 'laptop'"), err);

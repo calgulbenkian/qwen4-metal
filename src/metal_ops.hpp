@@ -37,7 +37,11 @@ bool mul_mat(MetalContext& ctx, GGMLType wtype, MetalBinding W, uint32_t in_dim,
 // First measured win for gate/up + down including grouping on M3 Ultra.
 inline constexpr uint32_t kMoeGroupMinT = 64;
 inline constexpr uint32_t kMoeGroupTile = 8;
-struct MoeTileDesc { uint32_t expert, start, count, _pad; };
+// At T=64 scalar grouping still wins. MMA amortizes padding by T=128.
+inline constexpr uint32_t kMoeSgMinT = 128;
+inline constexpr uint32_t kMoeSgRows = 32;
+inline constexpr uint32_t kMoeSgThreads = 64;
+struct MoeTileDesc { uint32_t expert, start, count, offset; };
 static_assert(sizeof(MoeTileDesc) == 16);
 inline uint64_t moe_max_tiles(uint64_t pairs, uint64_t experts) {
     const auto bound = (pairs + (experts + 1) * (kMoeGroupTile - 1)) / kMoeGroupTile;

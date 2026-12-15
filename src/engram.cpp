@@ -155,7 +155,7 @@ struct EngramTable::Pool {
     std::vector<std::thread> workers;
     uint64_t generation = 0;
     unsigned active = 0, remaining = 0;
-    bool stop = false, pending = false;
+    bool stop = false, pending = false, indexed = false;
     std::span<const uint32_t> rows;
     float* dst = nullptr;
     std::vector<size_t> jobs;
@@ -172,14 +172,14 @@ struct EngramTable::Pool {
             if (stop) return;
             seen = generation;
             if (id >= active) continue;
-            const size_t n = table.cache_sets_ ? jobs.size() : rows.size();
+            const size_t n = indexed ? jobs.size() : rows.size();
             const size_t begin = n * id / active, end = n * (id + 1) / active;
             lock.unlock();
             uint64_t count = 0;
             std::string error;
             try {
                 for (size_t k = begin; k < end && !failed.load(std::memory_order_relaxed); ++k) {
-                    const size_t i = table.cache_sets_ ? jobs[k] : k;
+                    const size_t i = indexed ? jobs[k] : k;
                     if (!table.read_row(rows[i], raw.data(), dst + i * table.row_elems_, &error)) {
                         if (!failed.exchange(true)) first_err = std::move(error);
                         break;
@@ -475,7 +475,8 @@ bool EngramTable::gather_rows(std::span<const uint32_t> rows, float* dst, std::s
     return submit_gather(rows, dst, &ticket, err) && wait_gather(ticket, err);
 }
 
-bool EngramTable::submit_gather(std::span<const uint32_t> rows, float* dst, GatherTicket* ticket, std::string* err) {
+bool EngramTable::submit_gather(std::span<const uint32_t> rows, float* dst, GatherTicket* ticket, std::string* err,
+                                bool coalesce) {
     if (!ticket || fd_ < 0 || (!dst && !rows.empty()) || (pool_ && pool_->pending)) {
         set_err(err, "EngramTable: invalid or overlapping gather");
         return false;
@@ -489,11 +490,12 @@ bool EngramTable::submit_gather(std::span<const uint32_t> rows, float* dst, Gath
     dups.clear();
     const bool cache_on = cache_sets_ > 0;
     // Cache lookups and ordered insertion are confined to the producer.
-    if (cache_on) {
+    p.indexed = cache_on || coalesce;
+    if (p.indexed) {
         std::unordered_map<uint32_t, size_t> first_miss;
         for (size_t i = 0; i < rows.size(); ++i) {
             const uint32_t row = rows[i];
-            if (const uint8_t* raw = cache_lookup(row)) {
+            if (const uint8_t* raw = cache_on ? cache_lookup(row) : nullptr) {
                 if (!decode_row(raw, dst + i * row_elems_, err)) return false;
                 ++cache_hits_;
                 continue;
@@ -501,15 +503,15 @@ bool EngramTable::submit_gather(std::span<const uint32_t> rows, float* dst, Gath
             const auto [it, inserted] = first_miss.emplace(row, i);
             if (inserted) {
                 jobs.push_back(i);
-                ++cache_misses_;
+                if (cache_on) ++cache_misses_;
             } else {
                 dups.emplace_back(i, it->second);
-                ++cache_hits_;
+                if (cache_on) ++cache_hits_;
             }
         }
-        p.staging.resize(jobs.size() * row_bytes_);
+        if (cache_on) p.staging.resize(jobs.size() * row_bytes_);
     }
-    const size_t n = cache_on ? jobs.size() : rows.size();
+    const size_t n = p.indexed ? jobs.size() : rows.size();
     const unsigned workers = io_.thread_safe && n >= kEngramParallelMinRows
         ? std::min(kEngramMaxGatherThreads, std::max(1u, std::thread::hardware_concurrency())) : 1u;
     {
@@ -549,11 +551,13 @@ bool EngramTable::wait_gather(GatherTicket ticket, std::string* err) {
     bytes_read_ += p.completed * row_bytes_;
     if (p.failed) {
         set_err(err, p.first_err.empty() ? std::string("EngramTable::gather_rows: worker failed") : p.first_err);
-    } else if (cache_sets_) {
+    } else if (p.indexed) {
         for (const auto& [i, src] : p.dups)
             std::memcpy(p.dst + i * row_elems_, p.dst + src * row_elems_, row_elems_ * sizeof(float));
-        for (size_t k = 0; k < p.jobs.size(); ++k)
-            cache_insert(p.rows[p.jobs[k]], p.staging.data() + k * row_bytes_);
+        if (cache_sets_) {
+            for (size_t k = 0; k < p.jobs.size(); ++k)
+                cache_insert(p.rows[p.jobs[k]], p.staging.data() + k * row_bytes_);
+        }
     }
     std::vector<uint8_t>().swap(p.staging);
     p.rows = {};

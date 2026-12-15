@@ -84,9 +84,9 @@ static void test_s7_profiles() {
     if (!mb || !m1 || !st) return;
     // max_ctx raised on the 48 GB MacBook and the Studio; every other field unchanged.
     CHECK(mb->max_ctx == 32768 && st->max_ctx == 32768 && m1->max_ctx == 4096);
-    CHECK(mb->max_gpu_bytes == 38 * GiB && mb->min_free_ram_bytes == 2 * GiB && mb->max_ubatch == 256 &&
+    CHECK(mb->max_gpu_bytes == 38 * GiB && mb->min_free_ram_bytes == 2 * GiB && mb->max_ubatch == 512 &&
           mb->idle_unload_sec == 0);
-    CHECK(st->max_gpu_bytes == 38 * GiB && st->min_free_ram_bytes == 16 * GiB && st->max_ubatch == 256 &&
+    CHECK(st->max_gpu_bytes == 38 * GiB && st->min_free_ram_bytes == 16 * GiB && st->max_ubatch == 512 &&
           st->idle_unload_sec == 120);
     CHECK(m1->max_gpu_bytes == 20937965568ull && m1->min_free_ram_bytes == 2 * GiB && m1->max_ubatch == 128 &&
           m1->idle_unload_sec == 300);

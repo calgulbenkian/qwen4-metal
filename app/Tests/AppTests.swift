@@ -17,7 +17,7 @@ private func reject(_ label: String, _ block: () throws -> Void) {
 }
 
 // Minimal GGUF v3 vocabulary. /api/tokenize only loads metadata.
-private func fixture() -> Data {
+private func fixture(mtp: Bool = false) -> Data {
     var bytes = Data("GGUF".utf8)
     func put<T: FixedWidthInteger>(_ n: T) {
         withUnsafeBytes(of: n.littleEndian) { bytes.append(contentsOf: $0) }
@@ -30,7 +30,11 @@ private func fixture() -> Data {
         string("tokenizer.ggml." + name)
         put(UInt32(9)); put(type); put(count)
     }
-    put(UInt32(3)); put(UInt64(0)); put(UInt64(5))
+    put(UInt32(3)); put(UInt64(0)); put(UInt64(mtp ? 6 : 5))
+    if mtp {
+        string("qwen4exp.nextn_predict_layers")
+        put(UInt32(4)); put(UInt32(1))
+    }
     for (key, value) in [("model", "gpt2"), ("pre", "qwen2")] {
         string("tokenizer.ggml." + key)
         put(UInt32(8)); string(value)
@@ -92,15 +96,28 @@ struct AppTests {
         let snapshot = try await engine.health()
         check(!snapshot.loaded && snapshot.profile == "macbook" && snapshot.port == start.port, "authenticated health")
         check(snapshot.maxGpuBytes == 1 << 30 && snapshot.turnSnapBytes == 0 && (snapshot.turnSnapMaxTokens ?? 0) > 0, "live telemetry")
+        check(snapshot.kvCache == "nvfp4" && snapshot.specNgram == 6 && snapshot.specMtp == 0 &&
+              snapshot.specAdaptiveNgram == true && snapshot.speculativeMode == "Adaptive N-gram 6", "live defaults")
         check(try await engine.tokenize("ab") == 2, "authenticated tokenize")
         check(try await engine.start(options).pid == start.pid, "single instance")
+        options.specMtp = 2
+        options.kvCache = "f16"
+        options.ubatch = 128
+        options.turnSnapMaxTokens = 8192
         options.profile = .m1
         let second = try await engine.start(options)
         check(second.pid != start.pid && kill(start.pid, 0) == -1 && errno == ESRCH, "old profile reaped")
         check(try await engine.health().profile == "m1-32gb", "new profile")
+        let fallback = try await engine.health()
+        check(fallback.specMtp == 0 && fallback.specNgram == 6 && fallback.kvCache == "f16" &&
+              fallback.turnSnapMaxTokens == 8192, "non-MTP metadata falls back to N-gram")
+        check(try await engine.tokenize("ab") == 2, "fallback stays usable")
+        options.specMtp = 0
+        options.specNgram = 0
         options.maxGPU = 2
         let third = try await engine.start(options)
         check(third.pid != second.pid && kill(second.pid, 0) == -1 && errno == ESRCH, "cap change reaped")
+        check(try await engine.health().speculativeMode == "Off", "disable both drafters")
         try await engine.unload()
         let script = repo + "/tools/q4m_agent.py"
         let plan = CompiledLocalPlan(workspace: dir.path, files: try FileRevision.capture(["example.py"], root: dir.path),
@@ -180,7 +197,7 @@ struct AppTests {
         let xs = "z-IQ4_XS.GGUF", q4 = "q-Q4_K_M.gguf", mtp = "a-MtP-Q4_K_M.gguf"
         let others = ["alpha.gguf", "Beta.gguf"]
         for name in [xs, q4, mtp, "PLE-only.gguf", "a-Ple-Q4_K_M.gguf", "b_pLe_x.gguf", "other.txt"] + others {
-            try fixture().write(to: dir.appendingPathComponent(name))
+            try fixture(mtp: name == mtp).write(to: dir.appendingPathComponent(name))
         }
         try fm.createDirectory(atPath: path("directory.gguf"), withIntermediateDirectories: false)
         for (link, target) in ["alias.gguf": q4, "bad.gguf": "PLE-only.gguf", "dir.gguf": "directory.gguf",
@@ -227,13 +244,75 @@ struct AppTests {
         let restored = Workbench(preferences: prefs, autoStart: false)
         check(restored.theme == .cedarDark && !restored.sandboxEnabled && restored.request.isEmpty, "restore preferences")
         let executable = fm.currentDirectoryPath + "/build/qwen4-metal"
+        for name in ["PLE-only.gguf", "a-Ple-Q4_K_M.gguf", "b_pLe_x.gguf"] {
+            check(ModelDiscovery.canonicalPleModel(path(name)) == path(name), "valid external PLE")
+        }
+        for name in ["other.txt", "directory.gguf", "dir.gguf", "hidden.gguf", "broken.gguf"] {
+            check(ModelDiscovery.canonicalPleModel(path(name)) == nil, "invalid external PLE")
+        }
+        defaults.register(defaults: ["kvCache": "f32", "specNgram": 12, "ubatch": 1024])
+        check(prefs.kvCache == "nvfp4" && prefs.specNgram == 6 && prefs.specMtp == 0 &&
+              prefs.engramCacheMB == 0 && prefs.ubatch == nil && prefs.turnSnapMaxTokens == nil &&
+              prefs.maxContext == nil && prefs.pleGgufPath == nil, "engine defaults ignore registration domain")
+        defaults.set(true, forKey: "specNgram")
+        defaults.set("wrong", forKey: "kvCache")
+        defaults.set(-3, forKey: "specMtp")
+        defaults.set(4097, forKey: "engramCacheMB")
+        check(prefs.specNgram == 6 && prefs.kvCache == "nvfp4" && prefs.specMtp == 0 &&
+              prefs.engramCacheMB == 4096, "invalid saved values")
+        prefs.specNgram = 17
+        prefs.specMtp = 9
+        prefs.engramCacheMB = -1
+        prefs.turnSnapMaxTokens = 63
+        prefs.maxContext = 131073
+        prefs.ubatch = 0
+        prefs.pleGgufPath = path("other.txt")
+        check(prefs.specNgram == 16 && prefs.specMtp == 8 && prefs.engramCacheMB == 0 &&
+              prefs.turnSnapMaxTokens == nil && prefs.maxContext == nil && prefs.ubatch == nil &&
+              prefs.pleGgufPath == nil, "engine ranges")
+        var config = ui.configuration
+        config.kvCache = nil
+        config.specNgram = 0
+        check(["--kv-cache", "--spec-ngram", "--spec-mtp", "--engram-cache-mb", "--turn-snap-max-tokens",
+               "--max-ctx", "--ubatch", "--ple-gguf"].allSatisfy { !config.arguments.contains($0) }, "omit overrides")
+        ui.processing = true
+        ui.updateEngine { $0.specMtp = 2 }
+        check(ui.configuration.specMtp == 0 && prefs.specMtp == 8, "locked changes ignored")
+        ui.processing = false
+        ui.updateEngine {
+            $0.kvCache = "f32"
+            $0.specNgram = 6
+            $0.specMtp = 2
+            $0.engramCacheMB = 256
+            $0.turnSnapMaxTokens = 32768
+            $0.maxContext = 65536
+            $0.ubatch = 512
+            $0.pleGguf = path("bad.gguf")
+        }
+        let replay = Workbench(preferences: prefs, autoStart: false)
+        let args = replay.configuration.arguments
+        for (flag, value) in ["--kv-cache": "f32", "--spec-ngram": "6", "--spec-mtp": "2",
+                              "--engram-cache-mb": "256", "--turn-snap-max-tokens": "32768",
+                              "--max-ctx": "65536", "--ubatch": "512", "--ple-gguf": path("PLE-only.gguf")] {
+            check(zip(args, args.dropFirst()).contains { $0 == flag && $1 == value }, "restored " + flag)
+        }
+        replay.updateEngine { $0.pleGguf = nil }
+        check(prefs.pleGgufPath == nil, "clear external PLE")
         let saved = Workbench(preferences: prefs, searchDirs: [], executable: executable)
         check(saved.configuration.model == path(q4) && saved.starting, "saved model starts outside search dirs")
         while saved.starting { await Task.yield() }
         check(saved.health?.loaded == false && saved.detectedModels == [path(q4)], "lazy startup")
+        check(saved.health?.maxCtx == 65536 && saved.health?.specMtp == 0, "restored lazy fallback")
+        saved.updateEngine { $0.kvCache = "f16" }
+        check(saved.starting, "settings trigger restart")
+        while saved.starting { await Task.yield() }
+        check(saved.health?.kvCache == "f16" && prefs.kvCache == "f16", "live change")
+        saved.setModel(path(mtp))
+        while saved.starting { await Task.yield() }
+        check(saved.health?.speculativeMode == "Adaptive N-gram 6 + MTP 2", "MTP model restores hybrid mode")
         saved.setModel(path(xs))
         while saved.starting { await Task.yield() }
-        check(saved.health?.loaded == false && prefs.lastModelPath == path(xs) && !prefs.sandboxEnabled &&
+        check(saved.health?.specMtp == 0 && saved.health?.loaded == false && prefs.lastModelPath == path(xs) && !prefs.sandboxEnabled &&
               prefs.appearanceTheme == .cedarDark, "picker saves only model and restarts lazily")
         await saved.engine.shutdown()
         try fm.removeItem(atPath: path(xs))
@@ -253,6 +332,8 @@ struct AppTests {
         check(HostProfileSpec.macbook.minimumFreeGB(0, host: .studio) == 16, "studio host floor")
         check(HostProfileSpec.studio.minimumFreeGB(24) == 24, "higher floor")
         check(HostProfileSpec.m1.context == 4096, "M1 context")
+        let limited = EngineConfiguration(executable: "", model: "", profile: .m1, maxGPU: 38)
+        check(!limited.arguments.contains("--max-gpu-gb"), "M1 keeps profile cap on GPU limit change")
         let request = "Create example.py; do not modify ignore.txt; no network"
         let brief = PromptStructurer.manual(request, workspace: root.path)
         check(brief.allowedPaths == ["example.py"], "explicit paths")

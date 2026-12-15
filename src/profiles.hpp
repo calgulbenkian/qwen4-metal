@@ -6,7 +6,7 @@
 //    idle_unload_sec.
 //  * Resolution is order-independent by construction: built-in defaults ->
 //    the named profile -> explicit CLI values. Studio refuses any override
-//    below its 16 GiB free-RAM floor.
+//    below its 16 GiB free-RAM floor. The M1 GPU cap cannot exceed 19.5 GiB.
 //  * Unknown profile names fail closed (no fallback, no prefix matching).
 //
 // Pure C++20 (no Metal / Objective-C).

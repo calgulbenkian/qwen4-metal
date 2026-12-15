@@ -22,6 +22,7 @@ TEST_SLICE12A := $(BUILD_DIR)/test_slice12a
 TEST_SLICE12B := $(BUILD_DIR)/test_slice12b
 TEST_SLICE12C := $(BUILD_DIR)/test_slice12c
 TEST_SLICE13A := $(BUILD_DIR)/test_slice13a
+TEST_SLICE14A := $(BUILD_DIR)/test_slice14a
 
 # Plain C++ objects (no Objective-C, no framework references) and the
 # Objective-C++ Metal runtime objects, kept apart so C++-only tests never need
@@ -111,6 +112,9 @@ $(TEST_SLICE12C): tests/test_slice12c.mm tests/test_slice7.mm tests/test_slice3.
 $(TEST_SLICE13A): tests/test_slice13a.mm tests/test_slice7.mm tests/test_slice3.mm tests/synthetic_mtp.hpp $(ALL_OBJS) $(SERVER_OBJS) | $(BUILD_DIR)
 	$(CXX) $(OBJCXXFLAGS) $(DEPFLAGS) -MF $(BUILD_DIR)/test_slice13a.d $< $(ALL_OBJS) $(SERVER_OBJS) $(LDFLAGS) -o $@
 
+$(TEST_SLICE14A): tests/test_slice14a.mm tests/test_slice3.mm $(ALL_OBJS) | $(BUILD_DIR)
+	$(CXX) $(OBJCXXFLAGS) $(DEPFLAGS) -MF $(BUILD_DIR)/test_slice14a.d $< $(ALL_OBJS) $(LDFLAGS) -o $@
+
 # Check every production object and the linked executable.
 check-no-mmap: $(NO_MMAP_OBJS)
 	@symbols="$$($(NM) -u $(NO_MMAP_OBJS))" || exit 1; \
@@ -141,7 +145,7 @@ arxiv:
 	python3 paper/build_arxiv_bundle.py
 
 test: $(TEST_SMOKE) $(TEST_SLICE1) $(TEST_SLICE2) $(TEST_SLICE3) $(TEST_SLICE4) $(TEST_SLICE5) $(TEST_SLICE7) $(TEST_SLICE8) \
-		$(TEST_SLICE9) $(TEST_SLICE10) $(TEST_SLICE12A) $(TEST_SLICE12B) $(TEST_SLICE12C) $(TEST_SLICE13A) $(BIN) \
+		$(TEST_SLICE9) $(TEST_SLICE10) $(TEST_SLICE12A) $(TEST_SLICE12B) $(TEST_SLICE12C) $(TEST_SLICE13A) $(TEST_SLICE14A) $(BIN) \
 		check-no-mmap check-headers test-agent app test-app
 	./$(TEST_SMOKE)
 	./$(TEST_SLICE1) ./$(BIN)
@@ -157,6 +161,7 @@ test: $(TEST_SMOKE) $(TEST_SLICE1) $(TEST_SLICE2) $(TEST_SLICE3) $(TEST_SLICE4) 
 	./$(TEST_SLICE12B) ./$(BIN)
 	./$(TEST_SLICE12C) ./$(BIN)
 	./$(TEST_SLICE13A) ./$(BIN)
+	./$(TEST_SLICE14A) ./$(BIN)
 
 clean:
 	rm -rf $(BUILD_DIR)

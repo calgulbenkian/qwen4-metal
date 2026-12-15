@@ -214,6 +214,12 @@ bool indexed_mm(const MoeGroup* prepared, MetalContext& ctx, GGMLType wtype, Met
         if (!group_pairs(ctx, ids, static_cast<uint32_t>(pairs), n_expert, local, err)) return false;
         prepared = &local;
     }
+    if (prepared && T >= kMoeSgMinT && out_dim >= 16 &&
+        metal_mat_kernel(wtype, in_dim, false) == MetalMatKernel::MmSg) {
+        return ctx.encode(std::string("mul_mm_id_sg_") + sfx,
+                          {W, x, y, prepared->pairs, prepared->tiles, prepared->meta}, &p, sizeof(p),
+                          {ceil_div(out_dim, kMoeSgRows), prepared->max_tiles}, {kMoeSgThreads}, err);
+    }
     if (prepared) {
         return ctx.encode(std::string("mul_mm_id_grp_") + sfx,
                           {W, x, y, prepared->pairs, prepared->tiles, prepared->meta}, &p, sizeof(p),
