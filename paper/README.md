@@ -8,7 +8,7 @@ This directory contains the LaTeX source, fail-closed metric validator, BibTeX b
 ## Contents
 
 - `main.tex`: arXiv-ready LaTeX manuscript (two-column preprint format; injects evaluation table and headline metrics via `generated_metrics.tex`)
-- `fill_tables.py`: fail-closed validator that checks provenance, row cardinality, non-zero `gpu_resident_bytes`, NIAH recall, `llama.cpp` comparison rows, and SHA-256 parity across `../benchmarks/results/*.json`, generating `generated_metrics.tex` (1,041 macros) and `../benchmarks/results/manifest.json`
+- `fill_tables.py`: fail-closed validator that checks engine and runner SHA-256 provenance, row cardinality, non-zero `gpu_resident_bytes`, NIAH recall, quantized-KV `llama.cpp` comparisons, exact matched strided full-model fidelity parity, sandboxed autonomous repo tasks with immutable reference tests, and SHA-256 parity across `../benchmarks/results/*.json`, generating `generated_metrics.tex` (1,692 macros) and `../benchmarks/results/manifest.json`
 - `generated_metrics.tex`: auto-generated compile-time checked metric macros (`\qval{...}`)
 - `references.bib`: verified BibTeX bibliography
 - `generate_figures.py`: fail-closed Matplotlib figure generator reading from `../benchmarks/results/*.json` (writes vector PDFs by default; pass `--png` for preview PNGs)
