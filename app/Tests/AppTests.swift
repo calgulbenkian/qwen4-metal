@@ -649,9 +649,16 @@ struct AppTests {
             check(false, "missing secret token")
         }
 
-        // Editing threshold draft invalidates stale inspected packet
+        // Editing threshold draft invalidates stale inspected packet AND discards in-flight preview
         ui.invalidatePacketPreview()
         check(ui.packet == nil && !ui.clean && !ui.copied, "editing draft invalidates stale packet preview")
+        let revBefore = ui.previewRevision
+        ui.preview()
+        ui.people += "\nLate Added Person"
+        ui.invalidatePacketPreview()
+        check(ui.previewRevision > revBefore + 1, "in-flight edit advances preview revision")
+        while ui.processing { await Task.yield() }
+        check(ui.packet == nil && !ui.clean, "in-flight preview discarded after redaction inputs changed")
 
         // Clipboard clear reports accurately when pasteboard is not owned
         ui.clearClipboard()
@@ -667,10 +674,11 @@ struct AppTests {
         check(ui.plan == nil && ui.job == nil && ui.packet == nil && ui.diff.isEmpty && ui.outcome.isEmpty && ui.stage == .draft,
               "changing folders drops stale plan, job, diff, outcome, and resets stage")
 
-        // Fail-closed guard: a tampered plan bound to folder A is refused when workspace is folder B
+        // Fail-closed guard: a tampered plan bound to folder A is refused and cleared when workspace is folder B
         ui.plan = CompiledLocalPlan(workspace: try canonicalWorkspace(wsA.path), files: revA, verifyID: "text")
         ui.run()
-        check(ui.failure == .scope && ui.stage == .error, "run refuses cross-folder plan mismatch")
+        check(ui.failure == .scope && ui.stage == .error && ui.plan == nil,
+              "run refuses cross-folder plan mismatch and clears mismatched plan")
 
         // Re-structuring a new brief drops any existing plan so new goal cannot run against old files
         ui.stage = .ready
@@ -680,13 +688,18 @@ struct AppTests {
         check(ui.plan == nil && ui.stage == .ready && ui.brief.allowedPaths == ["client.py"],
               "prepareFolderTask/structure drops previous plan before installing new brief")
 
-        // Assumptions & known facts propagate consistently to brief.goal and Cloud Threshold export
+        // Assumptions, known facts, openQuestions & timeoutSeconds propagate consistently to Cloud Threshold export
         ui.brief.assumptions = [BriefFact(text: "Keep public API stable", provenance: .inferred)]
+        ui.brief.openQuestions = ["Should retries use exponential backoff?"]
+        ui.brief.budget.timeoutSeconds = 240
         check(ui.brief.goal.contains("Keep public API stable") && ui.brief.goal.contains("client.py"),
               "brief.goal includes visible assumptions and known facts")
         ui.export()
-        check(ui.fields.invariants.contains("Keep public API stable") && ui.fields.invariants.contains("client.py"),
-              "Cloud Threshold export carries assumptions and known facts from brief")
+        check(ui.fields.invariants.contains("Keep public API stable") &&
+              ui.fields.invariants.contains("client.py") &&
+              ui.fields.invariants.contains("Should retries use exponential backoff?") &&
+              ui.fields.invariants.contains("240s command timeout"),
+              "Cloud Threshold export carries assumptions, facts, open questions, and timeout budget")
         ui.brief.assumptions.removeAll()
         check(!ui.brief.goal.contains("Keep public API stable"), "removing assumption removes it from executed goal")
 

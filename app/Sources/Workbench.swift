@@ -61,6 +61,8 @@ final class Workbench {
     var copied = false
     var selectedToken: String?
     var clipboardNotice: String?
+    private(set) var previewRevision: UInt64 = 0
+    private var previewTask: Task<Void, Never>?
 
     init(preferences: AppPreferences = AppPreferences(), autoStart: Bool = true,
          searchDirs: [String] = ModelDiscovery.defaultSearchDirs,
@@ -170,7 +172,9 @@ final class Workbench {
         if fileCount == 0 {
             return sandboxEnabled ? "Sealed folder · Select files in Brief" : "Seatbelt OFF · Select files in Brief"
         }
-        return "\(fileCount) \(fileCount == 1 ? "file" : "files") in scope · \(verify)"
+        return sandboxEnabled
+            ? "\(fileCount) \(fileCount == 1 ? "file" : "files") in scope · \(verify)"
+            : "\(fileCount) \(fileCount == 1 ? "file" : "files") in scope · \(verify) · Seatbelt OFF"
     }
 
     var footerIsolationText: String {
@@ -404,6 +408,10 @@ final class Workbench {
     }
 
     func invalidatePacketPreview() {
+        previewRevision &+= 1
+        previewTask?.cancel()
+        previewTask = nil
+        if mode == .threshold { processing = false }
         guard packet != nil || clean || copied || selectedToken != nil else { return }
         pasteboard.clearIfOwned()
         packet = nil
@@ -414,6 +422,10 @@ final class Workbench {
     }
 
     func clearPrivateState() {
+        previewRevision &+= 1
+        previewTask?.cancel()
+        previewTask = nil
+        if mode == .threshold { processing = false }
         pasteboard.clearIfOwned()
         job?.end()
         job = nil
@@ -622,6 +634,9 @@ final class Workbench {
     }
 
     func preview() {
+        previewRevision &+= 1
+        previewTask?.cancel()
+        let rev = previewRevision
         packet = nil
         clean = false
         copied = false
@@ -629,8 +644,13 @@ final class Workbench {
         clipboardNotice = nil
         failure = nil
         processing = true
-        Task {
-            defer { processing = false }
+        previewTask = Task {
+            defer {
+                if previewRevision == rev {
+                    processing = false
+                    previewTask = nil
+                }
+            }
             do {
                 let scanner = DeterministicScanner(people: Self.lines(people), entities: Self.lines(entities), hosts: Self.lines(hosts))
                 let boundary: DecompileJob
@@ -651,10 +671,14 @@ final class Workbench {
                     try await SemanticFinding.review(text) { try await engine.ask($0) }
                 }
                 let result = try await boundary.compilePacket(kind, fields: fields, review: semantic ? review : nil)
+                guard previewRevision == rev else { return }
                 packet = result
                 clean = ExportValidator.validateExport([result], job: boundary).clean
                 if !clean { failure = .unresolved }
-            } catch { failure = error as? FailureBanner ?? .unresolved }
+            } catch {
+                guard previewRevision == rev else { return }
+                failure = error as? FailureBanner ?? .unresolved
+            }
         }
     }
 
@@ -680,7 +704,14 @@ final class Workbench {
             guard !brief.workspacePath.isEmpty,
                   try canonicalWorkspace(brief.workspacePath) == job.workspace else { throw FailureBanner.scope }
             let proposal = try FrontierImportValidator.parseAndValidateImport(Data(incoming.utf8), job: job)
-            plan = try FrontierImportValidator.compileLocalPlan(proposal, job: job)
+            let compiled = try FrontierImportValidator.compileLocalPlan(proposal, job: job)
+            invalidatePacketPreview()
+            events = []
+            pending = nil
+            diff = ""
+            outcome = ""
+            runSandboxed = nil
+            plan = compiled
             advisory = proposal.comments
             failure = nil
             stage = .ready
@@ -696,6 +727,7 @@ final class Workbench {
             let currentWorkspace = try canonicalWorkspace(brief.workspacePath)
             if let existing = plan {
                 guard try canonicalWorkspace(existing.workspace) == currentWorkspace else {
+                    plan = nil
                     throw FailureBanner.scope
                 }
             } else {

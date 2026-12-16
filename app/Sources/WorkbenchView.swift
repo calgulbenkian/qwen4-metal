@@ -336,7 +336,9 @@ struct WorkbenchView: View {
             Text("Quiet inside. Ready on your Mac.")
                 .font(.gkDisplay(24))
                 .foregroundStyle(GenkanPalette.aizome)
-            Text("Ask anything completely offline over 127.0.0.1, or open a folder to run verified Seatbelt edits with plain diffs.")
+            Text(model.sandboxEnabled
+                 ? "Ask anything completely offline over 127.0.0.1, or open a folder to run verified Seatbelt edits with plain diffs."
+                 : "Ask anything completely offline over 127.0.0.1, or open a folder to run verified folder edits (Seatbelt OFF) with plain diffs.")
                 .font(.gkBody)
                 .foregroundStyle(GenkanPalette.nezumi)
                 .multilineTextAlignment(.center)
@@ -794,57 +796,60 @@ struct WorkbenchView: View {
                             .overlay(RoundedRectangle(cornerRadius: 6).stroke(GenkanPalette.kumiko, lineWidth: 1))
                     }
 
-                    HStack {
-                        Text("Packet type")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(GenkanPalette.nezumi)
-                        Spacer()
-                        Picker("Packet", selection: $model.kind) {
-                            ForEach(PacketKind.allCases.filter(model.brief.exportPolicy.contains), id: \.self) { kind in
-                                Text(kind.rawValue).tag(kind)
+                    Group {
+                        HStack {
+                            Text("Packet type")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(GenkanPalette.nezumi)
+                            Spacer()
+                            Picker("Packet", selection: $model.kind) {
+                                ForEach(PacketKind.allCases.filter(model.brief.exportPolicy.contains), id: \.self) { kind in
+                                    Text(kind.rawValue).tag(kind)
+                                }
                             }
+                            .labelsHidden()
+                            .frame(maxWidth: 220)
                         }
-                        .labelsHidden()
-                        .frame(maxWidth: 220)
-                    }
 
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text("Prompt draft")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(GenkanPalette.sumi)
-                        TextEditor(text: $model.fields.question)
-                            .font(.gkBody)
-                            .scrollContentBackground(.hidden)
-                            .padding(8)
-                            .frame(minHeight: 118, maxHeight: 170)
-                            .background(GenkanPalette.shiro, in: RoundedRectangle(cornerRadius: 7))
-                            .overlay(RoundedRectangle(cornerRadius: 7).stroke(GenkanPalette.kumiko, lineWidth: 1))
-                    }
-
-                    DisclosureGroup("Optional context, interfaces & invariants", isExpanded: $showOptionalThresholdFields) {
-                        VStack(alignment: .leading, spacing: 8) {
-                            thresholdField("Minimal context or excerpt", $model.fields.minimalContext)
-                            thresholdField("Public interfaces", $model.fields.publicInterfaces)
-                            thresholdField("Invariants", $model.fields.invariants)
-                            thresholdField("Acceptance criteria", $model.fields.acceptanceCriteria)
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("Prompt draft")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(GenkanPalette.sumi)
+                            TextEditor(text: $model.fields.question)
+                                .font(.gkBody)
+                                .scrollContentBackground(.hidden)
+                                .padding(8)
+                                .frame(minHeight: 118, maxHeight: 170)
+                                .background(GenkanPalette.shiro, in: RoundedRectangle(cornerRadius: 7))
+                                .overlay(RoundedRectangle(cornerRadius: 7).stroke(GenkanPalette.kumiko, lineWidth: 1))
                         }
-                        .padding(.top, 6)
-                    }
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(GenkanPalette.nezumi)
 
-                    VStack(alignment: .leading, spacing: 7) {
-                        Text("Leave behind at the step (one per line)")
-                            .font(.system(size: 12, weight: .semibold))
+                        DisclosureGroup("Optional context, interfaces & invariants", isExpanded: $showOptionalThresholdFields) {
+                            VStack(alignment: .leading, spacing: 8) {
+                                thresholdField("Minimal context or excerpt", $model.fields.minimalContext)
+                                thresholdField("Public interfaces", $model.fields.publicInterfaces)
+                                thresholdField("Invariants", $model.fields.invariants)
+                                thresholdField("Acceptance criteria", $model.fields.acceptanceCriteria)
+                            }
+                            .padding(.top, 6)
+                        }
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(GenkanPalette.nezumi)
+
+                        VStack(alignment: .leading, spacing: 7) {
+                            Text("Leave behind at the step (one per line)")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(GenkanPalette.sumi)
+                            privateTermRow("People", $model.people)
+                            privateTermRow("Companies", $model.entities)
+                            privateTermRow("Hosts", $model.hosts)
+                        }
+
+                        Toggle("Also ask local Qwen4 to catch subtle private names", isOn: $model.semantic)
+                            .font(.system(size: 12))
                             .foregroundStyle(GenkanPalette.sumi)
-                        privateTermRow("People", $model.people)
-                        privateTermRow("Companies", $model.entities)
-                        privateTermRow("Hosts", $model.hosts)
                     }
-
-                    Toggle("Also ask local Qwen4 to catch subtle private names", isOn: $model.semantic)
-                        .font(.system(size: 12))
-                        .foregroundStyle(GenkanPalette.sumi)
+                    .disabled(model.processing)
 
                     HStack(spacing: 8) {
                         Button(model.processing ? "Inspecting…" : "Inspect at the Step") {
@@ -1394,7 +1399,7 @@ extension AgentEvent {
     var descriptionText: String {
         switch type {
         case "run.started":
-            return data.sandbox == false ? "Agent started in folder (Seatbelt OFF)" : "Agent started inside sealed folder"
+            return data.sandbox == true ? "Agent started inside sealed folder" : "Agent started in folder (Seatbelt OFF)"
         case "plan.ready": return "Local plan validated"
         case "task.started": return "Working on the brief"
         case "model.finished": return "Local Qwen4 completed turn \(data.turn ?? 0)"

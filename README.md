@@ -92,7 +92,7 @@ python3 tools/q4m_agent.py --workspace /path/to/repo \
 ```sh
 make clean && make
 make app
-make test          # 15 C++ suites (209,562-209,563 assertions), 268 Swift checks, 37 Python tests, check-no-mmap, check-headers
+make test          # 15 C++ suites (209,562-209,563 assertions), 270 Swift checks, 37 Python tests, check-no-mmap, check-headers
 make arxiv         # validates benchmarks/results/* and builds deterministic build/qwen4-metal-arxiv.tar.gz
 ```
 

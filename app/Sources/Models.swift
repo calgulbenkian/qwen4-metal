@@ -54,6 +54,9 @@ struct BriefDocument {
         if !facts.isEmpty { parts.append("Facts: " + facts.joined(separator: ", ")) }
         let assume = assumptions.map(\.text).filter { !$0.isEmpty }
         if !assume.isEmpty { parts.append("Assumptions: " + assume.joined(separator: ", ")) }
+        let questions = openQuestions.filter { !$0.isEmpty }
+        if !questions.isEmpty { parts.append("Open questions: " + questions.joined(separator: ", ")) }
+        parts.append("Execution budget: \(budget.maxTurns) turns, \(budget.maxCommands) checks, \(budget.timeoutSeconds)s command timeout")
         return parts.joined(separator: "\n")
     }
 
@@ -204,7 +207,7 @@ struct ThresholdReceipt: Equatable {
 extension HealthSnapshot {
     var profileDisplay: String {
         switch profile {
-        case "m1-32gb": return "32 GB Mac"
+        case "m1-32gb": return "32 GiB Mac"
         case "macbook": return "MacBook Pro"
         case "studio": return "Mac Studio"
         default: return profile
