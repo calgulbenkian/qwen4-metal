@@ -2,9 +2,6 @@ import SwiftUI
 
 struct WorkbenchView: View {
     @Bindable var model: Workbench
-    @State private var showSealedPopover = false
-    @State private var showOptionalThresholdFields = false
-    @State private var showAdvancedEngine = false
 
     var body: some View {
         NavigationSplitView {
@@ -93,7 +90,7 @@ struct WorkbenchView: View {
             : (model.sandboxEnabled ? GenkanPalette.matu : GenkanPalette.kitsune)
 
         return Button {
-            showSealedPopover.toggle()
+            model.showSealedPopover.toggle()
         } label: {
             Text(model.sealedPillText)
                 .font(.system(size: 11.5, weight: hasFolder ? .semibold : .medium))
@@ -105,7 +102,7 @@ struct WorkbenchView: View {
                 .overlay(Capsule().stroke(GenkanPalette.kumiko, lineWidth: 1))
         }
         .buttonStyle(.plain)
-        .popover(isPresented: $showSealedPopover, arrowEdge: .bottom) {
+        .popover(isPresented: $model.showSealedPopover, arrowEdge: .bottom) {
             sealedPopoverContent
         }
     }
@@ -134,7 +131,7 @@ struct WorkbenchView: View {
 
             HStack {
                 Button(model.brief.workspacePath.isEmpty ? "Open Folder…" : "Change Folder…") {
-                    showSealedPopover = false
+                    model.showSealedPopover = false
                     model.select(model: false)
                 }
                 .buttonStyle(GenkanSecondaryButtonStyle())
@@ -142,7 +139,7 @@ struct WorkbenchView: View {
 
                 if !model.brief.workspacePath.isEmpty {
                     Button("Detach Folder") {
-                        showSealedPopover = false
+                        model.showSealedPopover = false
                         model.detachFolder()
                     }
                     .buttonStyle(GenkanSecondaryButtonStyle())
@@ -834,7 +831,7 @@ struct WorkbenchView: View {
                                 .overlay(RoundedRectangle(cornerRadius: 7).stroke(GenkanPalette.kumiko, lineWidth: 1))
                         }
 
-                        DisclosureGroup("Optional context, interfaces & invariants", isExpanded: $showOptionalThresholdFields) {
+                        DisclosureGroup("Optional context, interfaces & invariants", isExpanded: $model.showOptionalThresholdFields) {
                             VStack(alignment: .leading, spacing: 8) {
                                 thresholdField("Minimal context or excerpt", $model.fields.minimalContext)
                                 thresholdField("Public interfaces", $model.fields.publicInterfaces)
@@ -1272,7 +1269,7 @@ struct WorkbenchView: View {
                 .overlay(RoundedRectangle(cornerRadius: 7).stroke(GenkanPalette.kumiko, lineWidth: 1))
 
                 // Advanced Engine Details (All Slice 14A Controls + Live Telemetry)
-                DisclosureGroup("Advanced engine details", isExpanded: $showAdvancedEngine) {
+                DisclosureGroup("Advanced engine details", isExpanded: $model.showAdvancedEngine) {
                     VStack(alignment: .leading, spacing: 10) {
                         Picker("Profile", selection: $model.configuration.profile) {
                             ForEach(HostProfileSpec.allCases, id: \.self) { Text($0.rawValue) }
