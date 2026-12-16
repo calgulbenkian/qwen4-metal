@@ -652,6 +652,22 @@ struct AppTests {
         // Editing threshold draft invalidates stale inspected packet AND discards in-flight preview
         ui.invalidatePacketPreview()
         check(ui.packet == nil && !ui.clean && !ui.copied, "editing draft invalidates stale packet preview")
+
+        // Changing brief scope (allowedPaths / verifyIDs) invalidates existing DecompileJob on import & next preview
+        let oldJobID = ui.job?.jobID
+        ui.brief.allowedPaths = ["server.py", ""]
+        check(ui.brief.normalizedAllowedPaths == ["server.py"], "trailing newline preserved in editor normalizes cleanly")
+        ui.brief.verifyIDs = ["python_syntax"]
+        ui.incoming = "{}"
+        ui.reviewImport()
+        check(ui.failure == .expired, "reviewImport refuses job whose brief boundaries changed")
+        ui.preview()
+        while ui.processing { await Task.yield() }
+        check(ui.job?.jobID != oldJobID && ui.job?.trusted == ["python_syntax"],
+              "preview rebuilds DecompileJob when brief boundaries change")
+        ui.invalidatePacketPreview()
+        ui.brief.verifyIDs = ["text"]
+
         let revBefore = ui.previewRevision
         ui.preview()
         ui.people += "\nLate Added Person"
@@ -659,6 +675,18 @@ struct AppTests {
         check(ui.previewRevision > revBefore + 1, "in-flight edit advances preview revision")
         while ui.processing { await Task.yield() }
         check(ui.packet == nil && !ui.clean, "in-flight preview discarded after redaction inputs changed")
+
+        // Token-bounded chat history trims oldest turns for 4096-token M1 profile and rejects oversized prompts
+        let longHistory = (0..<8).flatMap { i in
+            [ChatMessage(role: .user, text: "u\(i) " + String(repeating: "a", count: 400)),
+             ChatMessage(role: .assistant, text: "a\(i) " + String(repeating: "b", count: 800))]
+        } + [ChatMessage(role: .user, text: "short latest question")]
+        let trimmed = await Workbench.boundedChatHistory(system: "sys", messages: longHistory, maxContext: 4096) { $0.count }
+        check(trimmed != nil && trimmed!.count < 13 && trimmed!.last?.content == "short latest question",
+              "boundedChatHistory trims oldest turns to fit 4096-token budget")
+        let hugeOnly = [ChatMessage(role: .user, text: String(repeating: "z", count: 5000))]
+        let rejected = await Workbench.boundedChatHistory(system: "sys", messages: hugeOnly, maxContext: 4096) { $0.count }
+        check(rejected == nil, "boundedChatHistory rejects single message exceeding token capacity")
 
         // Clipboard clear reports accurately when pasteboard is not owned
         ui.clearClipboard()

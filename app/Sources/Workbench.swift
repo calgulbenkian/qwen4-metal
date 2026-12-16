@@ -167,7 +167,7 @@ final class Workbench {
 
     var folderSubtitle: String {
         if brief.workspacePath.isEmpty { return "Private offline chat inside Mac" }
-        let fileCount = brief.allowedPaths.count
+        let fileCount = brief.normalizedAllowedPaths.count
         let verify = brief.verifyIDs.first ?? "text"
         if fileCount == 0 {
             return sandboxEnabled ? "Sealed folder · Select files in Brief" : "Seatbelt OFF · Select files in Brief"
@@ -326,8 +326,8 @@ final class Workbench {
         } else if overwrite {
             fields.invariants = ""
         }
-        if (overwrite || fields.acceptanceCriteria.isEmpty) && !brief.acceptanceCriteria.isEmpty {
-            fields.acceptanceCriteria = brief.acceptanceCriteria.joined(separator: "\n")
+        if (overwrite || fields.acceptanceCriteria.isEmpty) && !brief.normalizedAcceptanceCriteria.isEmpty {
+            fields.acceptanceCriteria = brief.normalizedAcceptanceCriteria.joined(separator: "\n")
         } else if overwrite {
             fields.acceptanceCriteria = ""
         }
@@ -539,12 +539,40 @@ final class Workbench {
 
     // MARK: - Work Inside: Direct Local Chat
 
+    static func boundedChatHistory(system: String, messages: [ChatMessage], maxContext: Int,
+                                   replyReserve: Int = 1024,
+                                   countTokens: (String) async -> Int) async -> [(role: String, content: String)]? {
+        guard !messages.isEmpty else { return nil }
+        let budget = max(256, maxContext - replyReserve - 256)
+        let systemTokens = await countTokens(system) + 16
+        var window = Array(messages.suffix(12))
+        var msgTokens = [Int]()
+        msgTokens.reserveCapacity(window.count)
+        for m in window {
+            msgTokens.append(await countTokens(m.text) + 16)
+        }
+        var total = systemTokens + msgTokens.reduce(0, +)
+        while total > budget && window.count > 1 {
+            // Drop oldest complete user+assistant turn together when possible, keeping newest prompt intact.
+            let dropCount = (window.count > 2 && window[0].role == .user && window[1].role == .assistant) ? 2 : 1
+            for _ in 0..<dropCount {
+                total -= msgTokens.removeFirst()
+                window.removeFirst()
+            }
+        }
+        guard total <= budget else { return nil }
+        return [(role: "system", content: system)] + window.map {
+            (role: $0.role == .user ? "user" : "assistant", content: $0.text)
+        }
+    }
+
     func sendChat() {
         let text = chatDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !locked else { return }
         guard health != nil else { failure = .unavailable; return }
         let label = brief.workspacePath.isEmpty ? "Inside Mac" : workspaceShortPath
-        messages.append(ChatMessage(role: .user, text: text, folderLabel: label))
+        let userMessage = ChatMessage(role: .user, text: text, folderLabel: label)
+        messages.append(userMessage)
         chatDraft = ""
         failure = nil
         chatCancelled = false
@@ -555,11 +583,22 @@ final class Workbench {
         let system = brief.workspacePath.isEmpty
             ? "You are Genkan, a private local AI running completely offline on the user's Mac via qwen4-metal. Answer clearly, concisely, and honestly."
             : "You are Genkan, a private local AI running completely offline on the user's Mac via qwen4-metal. \(folderGuidance)"
-        let history = [(role: "system", content: system)] + messages.suffix(12).map {
-            (role: $0.role == .user ? "user" : "assistant", content: $0.text)
-        }
+        let maxCtx = health?.maxCtx ?? (configuration.maxContext ?? configuration.profile.context)
+        let snapshot = messages
         Task {
             defer { chatBusy = false }
+            let history = await Self.boundedChatHistory(system: system, messages: snapshot, maxContext: maxCtx) { [engine] chunk in
+                if let exact = try? await engine.tokenize(chunk) { return exact }
+                return max(1, (chunk.utf8.count + 2) / 3)
+            }
+            guard let history = history else {
+                if messages.last?.id == userMessage.id {
+                    messages.removeLast()
+                    if chatDraft.isEmpty { chatDraft = text }
+                }
+                failure = .badRequest
+                return
+            }
             do {
                 let reply = try await engine.chat(messages: history)
                 if chatCancelled {
@@ -578,7 +617,12 @@ final class Workbench {
             } catch {
                 await engine.waitUntilIdle()
                 await refresh()
-                failure = chatCancelled ? .cancelled : (error as? FailureBanner ?? .unavailable)
+                let banner = chatCancelled ? FailureBanner.cancelled : (error as? FailureBanner ?? .unavailable)
+                if banner == .badRequest, messages.last?.id == userMessage.id {
+                    messages.removeLast()
+                    if chatDraft.isEmpty { chatDraft = text }
+                }
+                failure = banner
             }
         }
     }
@@ -633,6 +677,16 @@ final class Workbench {
         text.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
     }
 
+    private func jobMatchesBrief(_ existing: DecompileJob, workspace: String) -> Bool {
+        let cleanAllowed = Set(brief.normalizedAllowedPaths)
+        let cleanTrusted = Set(brief.verifyIDs).intersection(Verification.commands.keys)
+        return existing.active &&
+            existing.workspace == workspace &&
+            Set(existing.scanner.files.keys) == cleanAllowed &&
+            existing.policy == brief.exportPolicy &&
+            existing.trusted == cleanTrusted
+    }
+
     func preview() {
         previewRevision &+= 1
         previewTask?.cancel()
@@ -655,8 +709,7 @@ final class Workbench {
                 let scanner = DeterministicScanner(people: Self.lines(people), entities: Self.lines(entities), hosts: Self.lines(hosts))
                 let boundary: DecompileJob
                 let canon = try canonicalWorkspace(brief.workspacePath)
-                if let existing = job, existing.active,
-                   existing.workspace == canon,
+                if let existing = job, jobMatchesBrief(existing, workspace: canon),
                    existing.scanner.people == scanner.people,
                    existing.scanner.entities == scanner.entities,
                    existing.scanner.hosts == scanner.hosts {
@@ -701,8 +754,10 @@ final class Workbench {
         guard !locked else { return }
         guard let job = job else { failure = .expired; return }
         do {
-            guard !brief.workspacePath.isEmpty,
-                  try canonicalWorkspace(brief.workspacePath) == job.workspace else { throw FailureBanner.scope }
+            guard !brief.workspacePath.isEmpty else { throw FailureBanner.scope }
+            let canon = try canonicalWorkspace(brief.workspacePath)
+            guard canon == job.workspace else { throw FailureBanner.scope }
+            guard jobMatchesBrief(job, workspace: canon) else { throw FailureBanner.expired }
             let proposal = try FrontierImportValidator.parseAndValidateImport(Data(incoming.utf8), job: job)
             let compiled = try FrontierImportValidator.compileLocalPlan(proposal, job: job)
             invalidatePacketPreview()
@@ -731,7 +786,7 @@ final class Workbench {
                     throw FailureBanner.scope
                 }
             } else {
-                let files = try FileRevision.capture(brief.allowedPaths, root: currentWorkspace)
+                let files = try FileRevision.capture(brief.normalizedAllowedPaths, root: currentWorkspace)
                 guard let id = brief.verifyIDs.first, Verification.commands[id] != nil else { throw FailureBanner.invalid }
                 plan = CompiledLocalPlan(workspace: currentWorkspace, files: files, verifyID: id)
             }

@@ -129,7 +129,8 @@ final class DecompileJob {
         workspace = try canonicalWorkspace(brief.workspacePath)
         var local = scanner
         local.workspace = workspace
-        local.files = brief.allowedPaths.isEmpty ? [:] : try FileRevision.capture(brief.allowedPaths, root: workspace)
+        let paths = brief.normalizedAllowedPaths
+        local.files = paths.isEmpty ? [:] : try FileRevision.capture(paths, root: workspace)
         self.scanner = local
         policy = brief.exportPolicy
         trusted = Set(brief.verifyIDs).intersection(Verification.commands.keys)

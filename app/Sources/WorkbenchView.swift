@@ -544,9 +544,9 @@ struct WorkbenchView: View {
                     }
 
                     DisclosureGroup(
-                        model.brief.assumptions.isEmpty
+                        model.brief.normalizedAssumptionTexts.isEmpty
                             ? "Deliverables, facts, assumptions & export policy"
-                            : "Deliverables, facts & assumptions (\(model.brief.assumptions.count) active) & export policy",
+                            : "Deliverables, facts & assumptions (\(model.brief.normalizedAssumptionTexts.count) active) & export policy",
                         isExpanded: $model.showBriefDetails
                     ) {
                         VStack(alignment: .leading, spacing: 8) {
@@ -576,7 +576,7 @@ struct WorkbenchView: View {
                     HStack(spacing: 8) {
                         Button("Run Inside Folder") { model.run() }
                             .buttonStyle(GenkanPrimaryButtonStyle())
-                            .disabled(model.locked || model.health == nil || model.brief.allowedPaths.isEmpty || model.brief.objective.isEmpty)
+                            .disabled(model.locked || model.health == nil || model.brief.normalizedAllowedPaths.isEmpty || model.brief.objective.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         Button("Take to Cloud Threshold →") { model.export() }
                             .buttonStyle(GenkanSecondaryButtonStyle())
                             .disabled(model.locked || model.brief.exportPolicy.isEmpty)
@@ -584,6 +584,16 @@ struct WorkbenchView: View {
                             .buttonStyle(GenkanSecondaryButtonStyle())
                             .disabled(model.locked)
                     }
+                }
+                .disabled(model.processing || model.inFlight)
+                .onChange(of: model.brief.normalizedAllowedPaths) { _, _ in
+                    if model.job != nil { model.clearPrivateState() }
+                }
+                .onChange(of: model.brief.verifyIDs) { _, _ in
+                    if model.job != nil { model.clearPrivateState() }
+                }
+                .onChange(of: model.brief.exportPolicy) { _, _ in
+                    if model.job != nil { model.clearPrivateState() }
                 }
             }
         }
@@ -599,7 +609,7 @@ struct WorkbenchView: View {
                 .foregroundStyle(GenkanPalette.nezumi)
             TextField(label, text: Binding(
                 get: { binding.wrappedValue.joined(separator: "\n") },
-                set: { binding.wrappedValue = $0.components(separatedBy: "\n").filter { !$0.isEmpty } }
+                set: { binding.wrappedValue = $0.isEmpty ? [] : $0.components(separatedBy: "\n") }
             ), axis: .vertical)
             .lineLimit(1...5)
             .font(mono ? .gkCode : .gkBody)
@@ -615,12 +625,12 @@ struct WorkbenchView: View {
             TextField(label, text: Binding(
                 get: { binding.wrappedValue.map(\.text).joined(separator: "\n") },
                 set: { raw in
-                    let existing = Dictionary(binding.wrappedValue.map { ($0.text, $0.provenance) },
+                    let existing = Dictionary(binding.wrappedValue.map { ($0.text.trimmingCharacters(in: .whitespaces), $0.provenance) },
                                               uniquingKeysWith: { first, _ in first })
-                    binding.wrappedValue = raw.components(separatedBy: "\n")
-                        .map { $0.trimmingCharacters(in: .whitespaces) }
-                        .filter { !$0.isEmpty }
-                        .map { BriefFact(text: $0, provenance: existing[$0] ?? .confirmed) }
+                    binding.wrappedValue = raw.isEmpty ? [] : raw.components(separatedBy: "\n").map { line in
+                        let trimmed = line.trimmingCharacters(in: .whitespaces)
+                        return BriefFact(text: line, provenance: existing[trimmed] ?? .confirmed)
+                    }
                 }
             ), axis: .vertical)
             .lineLimit(1...5)

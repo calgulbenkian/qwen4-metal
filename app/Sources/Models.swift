@@ -34,34 +34,56 @@ struct BriefDocument {
     var budget = Budget()
     var exportPolicy = Set(PacketKind.allCases)
 
+    var normalizedAllowedPaths: [String] {
+        allowedPaths.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+
+    var normalizedDeliverables: [String] {
+        deliverables.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+
+    var normalizedForbiddenActions: [String] {
+        forbiddenActions.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+
+    var normalizedAcceptanceCriteria: [String] {
+        acceptanceCriteria.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+
+    var normalizedKnownFactTexts: [String] {
+        knownFacts.map { $0.text.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+
+    var normalizedAssumptionTexts: [String] {
+        assumptions.map { $0.text.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+
+    var normalizedOpenQuestions: [String] {
+        openQuestions.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+
     var goal: String {
-        let factTexts = knownFacts.map { $0.text }
-        let assumptionTexts = assumptions.map { $0.text }
         var lines: [String] = [objective]
-        lines.append("Deliverables: " + deliverables.joined(separator: ", "))
-        lines.append("Forbidden: " + forbiddenActions.joined(separator: ", "))
-        lines.append("Facts: " + factTexts.joined(separator: ", "))
-        lines.append("Assumptions: " + assumptionTexts.joined(separator: ", "))
-        lines.append("Acceptance: " + acceptanceCriteria.joined(separator: ", "))
+        lines.append("Deliverables: " + normalizedDeliverables.joined(separator: ", "))
+        lines.append("Forbidden: " + normalizedForbiddenActions.joined(separator: ", "))
+        lines.append("Facts: " + normalizedKnownFactTexts.joined(separator: ", "))
+        lines.append("Assumptions: " + normalizedAssumptionTexts.joined(separator: ", "))
+        lines.append("Acceptance: " + normalizedAcceptanceCriteria.joined(separator: ", "))
         return lines.joined(separator: "\n")
     }
 
     var thresholdInvariants: String {
         var parts = [String]()
-        let forbidden = forbiddenActions.filter { !$0.isEmpty }
-        if !forbidden.isEmpty { parts.append("Forbidden: " + forbidden.joined(separator: ", ")) }
-        let facts = knownFacts.map(\.text).filter { !$0.isEmpty }
-        if !facts.isEmpty { parts.append("Facts: " + facts.joined(separator: ", ")) }
-        let assume = assumptions.map(\.text).filter { !$0.isEmpty }
-        if !assume.isEmpty { parts.append("Assumptions: " + assume.joined(separator: ", ")) }
-        let questions = openQuestions.filter { !$0.isEmpty }
-        if !questions.isEmpty { parts.append("Open questions: " + questions.joined(separator: ", ")) }
+        if !normalizedForbiddenActions.isEmpty { parts.append("Forbidden: " + normalizedForbiddenActions.joined(separator: ", ")) }
+        if !normalizedKnownFactTexts.isEmpty { parts.append("Facts: " + normalizedKnownFactTexts.joined(separator: ", ")) }
+        if !normalizedAssumptionTexts.isEmpty { parts.append("Assumptions: " + normalizedAssumptionTexts.joined(separator: ", ")) }
+        if !normalizedOpenQuestions.isEmpty { parts.append("Open questions: " + normalizedOpenQuestions.joined(separator: ", ")) }
         parts.append("Execution budget: \(budget.maxTurns) turns, \(budget.maxCommands) checks, \(budget.timeoutSeconds)s command timeout")
         return parts.joined(separator: "\n")
     }
 
     var thresholdDeliverables: String {
-        deliverables.filter { !$0.isEmpty }.joined(separator: "\n")
+        normalizedDeliverables.joined(separator: "\n")
     }
 }
 
