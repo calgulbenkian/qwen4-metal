@@ -75,6 +75,7 @@ FIDELITY_PROMPTS: List[Tuple[str, str]] = [
 ]
 
 _RE_LLAMA_PPL = re.compile(r"Final estimate:\s*PPL\s*=\s*([0-9.]+)\s*\+/-\s*([0-9.]+)")
+_RE_LLAMA_STRIDED = re.compile(r"\[(\d+)\]([0-9.]+)")
 _RE_Q4M_PPL = re.compile(r"ppl:\s+tokens=(\d+)\s+scored=(\d+)\s+nll=([0-9.]+)\s+ppl=([0-9.]+)")
 
 
@@ -94,7 +95,7 @@ def _http_json(port: int, method: str, path: str, body: Optional[Dict[str, Any]]
         return json.loads(resp.read().decode("utf-8"))
 
 
-def _start_llama_server(llama_server: str, model: str, max_ctx: int = 4096) -> Tuple[subprocess.Popen, int]:
+def _start_llama_server(llama_server: str, model: str, max_ctx: int = 4096) -> Tuple[subprocess.Popen, int, Path]:
     port = _free_port()
     cmd = [
         llama_server,
@@ -108,29 +109,34 @@ def _start_llama_server(llama_server: str, model: str, max_ctx: int = 4096) -> T
         "--host", "127.0.0.1",
         "--port", str(port),
     ]
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        start_new_session=True,
-    )
+    fd, err_str = tempfile.mkstemp(prefix="q4m_fid_llama_", suffix=".stderr")
+    os.close(fd)
+    err_path = Path(err_str)
+    with open(err_path, "wb") as err_f:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=err_f,
+            start_new_session=True,
+        )
     deadline = time.monotonic() + 240.0
     while time.monotonic() < deadline:
         if proc.poll() is not None:
-            err = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+            err = err_path.read_text(encoding="utf-8", errors="replace") if err_path.exists() else ""
+            err_path.unlink(missing_ok=True)
             raise RuntimeError(f"llama-server exited early (rc={proc.returncode}): {err[-400:]}")
         try:
             h = _http_json(port, "GET", "/health", timeout=3)
             if h.get("status") == "ok":
-                return proc, port
+                return proc, port, err_path
         except Exception:
             pass
         time.sleep(0.4)
-    _stop_proc(proc)
+    _stop_proc(proc, err_path)
     raise RuntimeError("llama-server timed out waiting for /health ok")
 
 
-def _stop_proc(proc: subprocess.Popen) -> None:
+def _stop_proc(proc: subprocess.Popen, err_path: Optional[Path] = None) -> None:
     try:
         os.killpg(proc.pid, signal.SIGTERM)
         proc.wait(timeout=10)
@@ -143,6 +149,8 @@ def _stop_proc(proc: subprocess.Popen) -> None:
             proc.wait(timeout=5)
         except Exception:
             pass
+    if err_path is not None:
+        err_path.unlink(missing_ok=True)
 
 
 def _q4m_next_logits(q4m_bin: str, model: str, profile: str, kv_mode: str, prompt: str, top_k: int = 64) -> Dict[str, Any]:
@@ -179,7 +187,9 @@ def _q4m_greedy(q4m_bin: str, model: str, profile: str, kv_mode: str, prompt: st
     r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=300)
     if r.returncode != 0:
         raise RuntimeError(f"q4m greedy failed (rc={r.returncode}): {r.stderr[-300:]}")
-    return r.stdout
+    # src/main.mm unconditionally emits one trailing '\n' after prompt generation;
+    # strip only that single CLI newline so model-generated whitespace is preserved.
+    return r.stdout[:-1] if r.stdout.endswith("\n") else r.stdout
 
 
 def _llama_next_probs(port: int, prompt: str, top_k: int = 64) -> List[Dict[str, Any]]:
@@ -236,7 +246,18 @@ def _llama_greedy(port: int, prompt: str, max_tokens: int = 64) -> str:
     return str(resp.get("content", ""))
 
 
-def _compare_distributions(q_top: List[Dict[str, Any]], l_top: List[Dict[str, Any]], q_lse: Optional[float] = None) -> Dict[str, Any]:
+def _compare_distributions(
+    q_top: List[Dict[str, Any]],
+    l_top: List[Dict[str, Any]],
+    q_lse: Optional[float] = None,
+    expected_top_k: int = 64,
+) -> Dict[str, Any]:
+    if len(q_top) < expected_top_k or len(l_top) < expected_top_k:
+        raise RuntimeError(
+            f"expected at least {expected_top_k} top-k entries per engine, got q4m={len(q_top)} llama={len(l_top)}"
+        )
+    q_top = q_top[:expected_top_k]
+    l_top = l_top[:expected_top_k]
     q_ids = [int(x["id"]) for x in q_top]
     l_ids = [int(x["id"]) for x in l_top]
     q_map = {int(x["id"]): float(x["prob"]) for x in q_top}
@@ -259,6 +280,7 @@ def _compare_distributions(q_top: List[Dict[str, Any]], l_top: List[Dict[str, An
     rmse_lp = math.sqrt(sum(d * d for d in lp_diffs) / len(lp_diffs)) if lp_diffs else 0.0
     top1_lp_diff = abs(q_lp[q_ids[0]] - l_lp[l_ids[0]]) if (q_ids and l_ids and q_ids[0] == l_ids[0]) else max_lp_diff
 
+    # Renormalized top-K KL divergence (eps=1e-12 floor for llama top-K IDs absent from q4m top-K).
     eps = 1e-12
     lsum = sum(l_map[i] for i in l_map) or 1.0
     qsum = sum(q_map[i] for i in q_map) or 1.0
@@ -272,6 +294,8 @@ def _compare_distributions(q_top: List[Dict[str, Any]], l_top: List[Dict[str, An
     top5_overlap = len(set(q_ids[:5]) & set(l_ids[:5]))
     top10_overlap = len(set(q_ids[:10]) & set(l_ids[:10]))
     return {
+        "top_k": expected_top_k,
+        "kl_eps": eps,
         "q4m_top1_id": q_ids[0] if q_ids else -1,
         "llama_top1_id": l_ids[0] if l_ids else -1,
         "q4m_top1_prob": round(q_top[0]["prob"], 6) if q_top else 0.0,
@@ -308,16 +332,26 @@ def _run_ppl_pair(
 ) -> Dict[str, Any]:
     stride = ppl_ctx // 2
     max_tok = ppl_ctx * ppl_chunks
+    # Exact matched strided protocol over targets [stride .. max_tok-1]:
+    # - llama-perplexity --ppl-stride S adjusts effective n_ctx by +S/2, so passing
+    #   -c (ppl_ctx - S/2) --ppl-stride S --chunks ((max_tok - ppl_ctx)//S + 1) runs
+    #   exact ppl_ctx sliding windows scoring targets [stride .. max_tok-1].
+    # - qwen4-metal --ppl scores [1 .. max_tok-1] on max_tok and [1 .. stride-1] on
+    #   stride (both exact multiples of ubatch=512 and ubatch=128); subtracting the
+    #   cold prefix NLL yields the exact same scored target set [stride .. max_tok-1].
+    strided_chunks = (max_tok - ppl_ctx) // stride + 1
+    expected_scored = strided_chunks * stride
     out: Dict[str, Any] = {
         "ppl_ctx": ppl_ctx,
         "ppl_stride": stride,
         "ppl_chunks": ppl_chunks,
+        "strided_chunks": strided_chunks,
         "max_tokens": max_tok,
+        "matched_scored_tokens": expected_scored,
     }
-    # qwen4-metal f16 & nvfp4 (50% sliding-window stride matching llama-perplexity)
     for kv in ("f16", "nvfp4"):
         _check_studio_ollama_guard(profile)
-        cmd = [
+        cmd_full = [
             q4m_bin,
             "--model", model,
             "--profile", profile,
@@ -328,21 +362,90 @@ def _run_ppl_pair(
             "--ppl-stride", str(stride),
             "--ppl-max-tokens", str(max_tok),
         ]
-        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=1800)
-        m = _RE_Q4M_PPL.search(r.stderr + "\n" + r.stdout)
-        if r.returncode != 0 or not m:
-            raise RuntimeError(f"q4m --ppl ({kv}) failed (rc={r.returncode}): {r.stderr[-300:]}")
-        out[f"q4m_{kv}"] = {
-            "tokens": int(m.group(1)),
-            "scored_tokens": int(m.group(2)),
-            "mean_nll": float(m.group(3)),
-            "ppl": float(m.group(4)),
-        }
-        print(f"[fidelity/ppl] q4m {kv}: ppl={m.group(4)} nll={m.group(3)} scored={m.group(2)}", flush=True)
+        rf = subprocess.run(cmd_full, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=1800)
+        mf = _RE_Q4M_PPL.search(rf.stderr + "\n" + rf.stdout)
+        if rf.returncode != 0 or not mf:
+            raise RuntimeError(f"q4m --ppl full ({kv}) failed (rc={rf.returncode}): {rf.stderr[-300:]}")
+        full_scored = int(mf.group(2))
+        full_nll = float(mf.group(3))
+        full_ppl = float(mf.group(4))
 
-    # llama-perplexity f16
+        _check_studio_ollama_guard(profile)
+        cmd_pfx = [
+            q4m_bin,
+            "--model", model,
+            "--profile", profile,
+            "--max-ctx", str(max(4096, ppl_ctx)),
+            "--kv-cache", kv,
+            "--ppl", ppl_file,
+            "--ppl-ctx", str(ppl_ctx),
+            "--ppl-stride", str(stride),
+            "--ppl-max-tokens", str(stride),
+        ]
+        rp = subprocess.run(cmd_pfx, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=600)
+        mp = _RE_Q4M_PPL.search(rp.stderr + "\n" + rp.stdout)
+        if rp.returncode != 0 or not mp:
+            raise RuntimeError(f"q4m --ppl prefix ({kv}) failed (rc={rp.returncode}): {rp.stderr[-300:]}")
+        pfx_scored = int(mp.group(2))
+        pfx_nll = float(mp.group(3))
+        pfx_ppl = float(mp.group(4))
+
+        matched_scored = full_scored - pfx_scored
+        if matched_scored != expected_scored:
+            raise RuntimeError(f"q4m matched_scored={matched_scored} != expected {expected_scored}")
+        matched_nll = (full_scored * full_nll - pfx_scored * pfx_nll) / matched_scored
+        matched_ppl = math.exp(matched_nll)
+        out[f"q4m_{kv}"] = {
+            "tokens": int(mf.group(1)),
+            "scored_tokens": matched_scored,
+            "mean_nll": round(matched_nll, 6),
+            "ppl": round(matched_ppl, 4),
+            "full_scored_tokens": full_scored,
+            "full_mean_nll": full_nll,
+            "full_ppl": full_ppl,
+            "prefix_scored_tokens": pfx_scored,
+            "prefix_mean_nll": pfx_nll,
+            "prefix_ppl": pfx_ppl,
+        }
+        print(
+            f"[fidelity/ppl] q4m {kv}: matched_ppl={matched_ppl:.4f} (scored={matched_scored}) "
+            f"[full={full_ppl:.4f}/{full_scored}, prefix={pfx_ppl:.4f}/{pfx_scored}]",
+            flush=True,
+        )
+
+    # 1. Exact matched strided llama-perplexity over targets [stride .. max_tok-1]
     _check_studio_ollama_guard(profile)
-    lcmd = [
+    llama_c_arg = ppl_ctx - (stride // 2)
+    lcmd_strided = [
+        llama_ppl_bin,
+        "-m", model,
+        "-ngl", "99",
+        "-fa", "auto",
+        "-ctk", "f16",
+        "-ctv", "f16",
+        "-c", str(llama_c_arg),
+        "--ppl-stride", str(stride),
+        "--chunks", str(strided_chunks),
+        "-f", ppl_file,
+    ]
+    lsr = subprocess.run(lcmd_strided, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=1800)
+    combined_s = lsr.stderr + "\n" + lsr.stdout
+    matches_s = _RE_LLAMA_STRIDED.findall(combined_s)
+    if lsr.returncode != 0 or not matches_s or int(matches_s[-1][0]) != strided_chunks:
+        raise RuntimeError(f"llama-perplexity strided failed (rc={lsr.returncode}): {combined_s[-400:]}")
+    lppl = float(matches_s[-1][1])
+    out["llama_f16"] = {
+        "ppl": lppl,
+        "scored_tokens": expected_scored,
+        "n_ctx": ppl_ctx,
+        "ppl_stride": stride,
+        "chunks": strided_chunks,
+    }
+
+    # 2. Auxiliary classic non-overlapping llama-perplexity (-c ppl_ctx --chunks ppl_chunks,
+    #    scoring only the second half of each chunk: ppl_chunks * (ppl_ctx/2 - 1) tokens) with SE.
+    _check_studio_ollama_guard(profile)
+    lcmd_classic = [
         llama_ppl_bin,
         "-m", model,
         "-ngl", "99",
@@ -353,19 +456,25 @@ def _run_ppl_pair(
         "--chunks", str(ppl_chunks),
         "-f", ppl_file,
     ]
-    lr = subprocess.run(lcmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=1800)
-    lm = _RE_LLAMA_PPL.search(lr.stderr + "\n" + lr.stdout)
-    if lr.returncode != 0 or not lm:
-        raise RuntimeError(f"llama-perplexity failed (rc={lr.returncode}): {(lr.stderr + lr.stdout)[-400:]}")
-    lppl = float(lm.group(1))
-    lerr = float(lm.group(2))
-    out["llama_f16"] = {"ppl": lppl, "stderr": lerr, "chunks": ppl_chunks}
+    lcr = subprocess.run(lcmd_classic, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=1800)
+    lm = _RE_LLAMA_PPL.search(lcr.stderr + "\n" + lcr.stdout)
+    if lcr.returncode != 0 or not lm:
+        raise RuntimeError(f"llama-perplexity classic failed (rc={lcr.returncode}): {(lcr.stderr + lcr.stdout)[-400:]}")
+    out["llama_f16_classic"] = {
+        "ppl": float(lm.group(1)),
+        "stderr": float(lm.group(2)),
+        "scored_tokens": ppl_chunks * (ppl_ctx // 2 - 1),
+        "chunks": ppl_chunks,
+    }
+
     out["delta_f16_vs_llama_pct"] = round(100.0 * (out["q4m_f16"]["ppl"] - lppl) / lppl, 4)
     out["delta_nvfp4_vs_llama_pct"] = round(100.0 * (out["q4m_nvfp4"]["ppl"] - lppl) / lppl, 4)
     print(
-        f"[fidelity/ppl] llama f16: ppl={lppl:.4f} +/- {lerr:.4f} | "
+        f"[fidelity/ppl] llama strided ({expected_scored} tok): ppl={lppl:.4f} | "
         f"q4m_f16 delta={out['delta_f16_vs_llama_pct']:+.4f}% "
-        f"q4m_nvfp4 delta={out['delta_nvfp4_vs_llama_pct']:+.4f}%",
+        f"q4m_nvfp4 delta={out['delta_nvfp4_vs_llama_pct']:+.4f}% | "
+        f"classic ({out['llama_f16_classic']['scored_tokens']} tok): "
+        f"{out['llama_f16_classic']['ppl']:.4f} +/- {out['llama_f16_classic']['stderr']:.4f}",
         flush=True,
     )
     return out
@@ -397,7 +506,7 @@ def main() -> int:
     # for 32 GiB M1 Max and Studio's 16 GiB Ollama floor).
     _check_studio_ollama_guard(args.profile)
     llama_cache: Dict[str, Tuple[List[Dict[str, Any]], str]] = {}
-    srv, port = _start_llama_server(args.llama_server, args.model, max_ctx=4096)
+    srv, port, srv_err = _start_llama_server(args.llama_server, args.model, max_ctx=4096)
     try:
         for pname, ptxt in FIDELITY_PROMPTS:
             print(f"[fidelity/llama] prompt={pname}...", flush=True)
@@ -405,7 +514,7 @@ def main() -> int:
             l_gen = _llama_greedy(port, ptxt, max_tokens=args.greedy_tokens)
             llama_cache[pname] = (l_top, l_gen)
     finally:
-        _stop_proc(srv)
+        _stop_proc(srv, srv_err)
     time.sleep(1.0)
 
     # Phase 2: Collect qwen4-metal distributions + greedy continuations and compare
@@ -418,7 +527,7 @@ def main() -> int:
             _check_studio_ollama_guard(args.profile)
             q_dump = _q4m_next_logits(args.q4m_bin, args.model, args.profile, kv, ptxt, top_k=args.top_k)
             q_gen = _q4m_greedy(args.q4m_bin, args.model, args.profile, kv, ptxt, max_tokens=args.greedy_tokens)
-            cmp = _compare_distributions(q_dump["top_k"], l_top, q_dump.get("logsumexp"))
+            cmp = _compare_distributions(q_dump["top_k"], l_top, q_dump.get("logsumexp"), expected_top_k=args.top_k)
             pfx = _common_prefix_chars(q_gen, l_gen)
             cmp["q4m_n_prompt"] = int(q_dump["n_prompt"])
             cmp["q4m_greedy_chars"] = len(q_gen)

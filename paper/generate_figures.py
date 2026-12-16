@@ -493,8 +493,8 @@ def make_fig5_agent() -> None:
             if e is None:
                 raise SystemExit(f"FAIL-CLOSED: missing {cname} in repo_tasks")
             walls.append(float(e["total_wall_s"]))
-            indep = sum(1 for t in e["tasks"] if t.get("independent_unittest_ok"))
-            notes.append(f"{e['total_wall_s']:.0f}s\n{e['tasks_passed']}/3 ({indep}/3t)")
+            ref_ok = sum(1 for t in e["tasks"] if t.get("reference_unittest_ok", t.get("independent_unittest_ok")))
+            notes.append(f"{e['total_wall_s']:.0f}s\n{e['tasks_passed']}/3 ({ref_ok}/3 ref)")
             ymax = max(ymax, float(e["total_wall_s"]))
         bars = ax2.bar(xb + (idx - 1) * wb, walls, width=wb, label=clbl, color=col, edgecolor="white")
         for rect, nt in zip(bars, notes):

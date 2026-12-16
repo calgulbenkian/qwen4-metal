@@ -3,22 +3,23 @@
     "host_label": "macbook-m4pro",
     "git_sha": "0508aab",
     "git_dirty": true,
-    "runner_sha256": "0d6a2a94b03e6f19",
+    "runner_sha256": "4fbbee6110f4f9b0",
     "binary_sha256": "69aa8b53f25b87a5",
     "clang_version": "Apple clang version 21.0.0 (clang-2100.3.34.2)",
     "chip": "Apple M4 Pro",
     "gpu_cores": 20,
     "ram_gib": 48.0,
     "macos_version": "26.6.2",
-    "timestamp_utc": "2026-12-15T20:13:14+00:00"
+    "timestamp_utc": "2026-12-15T23:28:05+00:00"
   },
   "model": "Qwen4-35B-A3B-OBLITERATED.i1-Q4_K_M.gguf",
   "profile": "macbook",
+  "ubatch": "profile_default",
   "fixed_transcript": {
     "turn_snap_off": {
       "turn_snap_mb": 0,
       "num_turns": 10,
-      "wall_s": 216.752,
+      "wall_s": 228.853,
       "total_prompt_tokens": 83645,
       "total_cached_tokens": 3267,
       "fresh_prompt_tokens": 80378,
@@ -40,7 +41,7 @@
           "snapshot_status": "full_prefill",
           "turn_snap_saved": false,
           "turn_snap_skip_reason": "ineligible",
-          "wall_s": 4.203,
+          "wall_s": 9.91,
           "reply_sha256": "e2a7483a0c8c4855"
         },
         {
@@ -52,7 +53,7 @@
           "snapshot_status": "prefix_snap_hit",
           "turn_snap_saved": false,
           "turn_snap_skip_reason": "ineligible",
-          "wall_s": 5.207,
+          "wall_s": 5.617,
           "reply_sha256": "60134212e13e7580"
         },
         {
@@ -64,7 +65,7 @@
           "snapshot_status": "prefix_snap_hit",
           "turn_snap_saved": false,
           "turn_snap_skip_reason": "ineligible",
-          "wall_s": 9.644,
+          "wall_s": 10.187,
           "reply_sha256": "1dcaf0e18a237c92"
         },
         {
@@ -76,7 +77,7 @@
           "snapshot_status": "prefix_snap_hit",
           "turn_snap_saved": false,
           "turn_snap_skip_reason": "ineligible",
-          "wall_s": 14.354,
+          "wall_s": 14.594,
           "reply_sha256": "e2740fb489fbef89"
         },
         {
@@ -88,7 +89,7 @@
           "snapshot_status": "prefix_snap_hit",
           "turn_snap_saved": false,
           "turn_snap_skip_reason": "ineligible",
-          "wall_s": 18.818,
+          "wall_s": 19.883,
           "reply_sha256": "357614dbf10c1ace"
         },
         {
@@ -100,7 +101,7 @@
           "snapshot_status": "prefix_snap_hit",
           "turn_snap_saved": false,
           "turn_snap_skip_reason": "ineligible",
-          "wall_s": 23.509,
+          "wall_s": 24.689,
           "reply_sha256": "ec48e9bf19222b30"
         },
         {
@@ -112,7 +113,7 @@
           "snapshot_status": "prefix_snap_hit",
           "turn_snap_saved": false,
           "turn_snap_skip_reason": "ineligible",
-          "wall_s": 28.123,
+          "wall_s": 28.874,
           "reply_sha256": "a9347acfb8be4513"
         },
         {
@@ -124,7 +125,7 @@
           "snapshot_status": "prefix_snap_hit",
           "turn_snap_saved": false,
           "turn_snap_skip_reason": "ineligible",
-          "wall_s": 32.852,
+          "wall_s": 33.081,
           "reply_sha256": "1e003320f7bbb1d8"
         },
         {
@@ -136,7 +137,7 @@
           "snapshot_status": "prefix_snap_hit",
           "turn_snap_saved": false,
           "turn_snap_skip_reason": "ineligible",
-          "wall_s": 37.547,
+          "wall_s": 38.476,
           "reply_sha256": "6f4f20753ad5bc71"
         },
         {
@@ -148,7 +149,7 @@
           "snapshot_status": "prefix_snap_hit",
           "turn_snap_saved": false,
           "turn_snap_skip_reason": "ineligible",
-          "wall_s": 42.488,
+          "wall_s": 43.532,
           "reply_sha256": "906972b998f7c5a4"
         }
       ]
@@ -156,7 +157,7 @@
     "turn_snap_on": {
       "turn_snap_mb": 512,
       "num_turns": 10,
-      "wall_s": 55.162,
+      "wall_s": 56.7,
       "total_prompt_tokens": 83645,
       "total_cached_tokens": 67257,
       "fresh_prompt_tokens": 16388,
@@ -178,7 +179,7 @@
           "snapshot_status": "full_prefill",
           "turn_snap_saved": true,
           "turn_snap_skip_reason": "none",
-          "wall_s": 4.478,
+          "wall_s": 4.617,
           "reply_sha256": "e2a7483a0c8c4855"
         },
         {
@@ -190,7 +191,7 @@
           "snapshot_status": "turn_snap_hit",
           "turn_snap_saved": true,
           "turn_snap_skip_reason": "none",
-          "wall_s": 5.208,
+          "wall_s": 5.291,
           "reply_sha256": "60134212e13e7580"
         },
         {
@@ -202,7 +203,7 @@
           "snapshot_status": "turn_snap_hit",
           "turn_snap_saved": true,
           "turn_snap_skip_reason": "none",
-          "wall_s": 5.576,
+          "wall_s": 5.676,
           "reply_sha256": "1dcaf0e18a237c92"
         },
         {
@@ -214,7 +215,7 @@
           "snapshot_status": "turn_snap_hit",
           "turn_snap_saved": true,
           "turn_snap_skip_reason": "none",
-          "wall_s": 5.642,
+          "wall_s": 5.865,
           "reply_sha256": "34b4b97235d0e78c"
         },
         {
@@ -226,7 +227,7 @@
           "snapshot_status": "turn_snap_hit",
           "turn_snap_saved": true,
           "turn_snap_skip_reason": "none",
-          "wall_s": 5.609,
+          "wall_s": 5.815,
           "reply_sha256": "357614dbf10c1ace"
         },
         {
@@ -238,7 +239,7 @@
           "snapshot_status": "turn_snap_hit",
           "turn_snap_saved": true,
           "turn_snap_skip_reason": "none",
-          "wall_s": 5.675,
+          "wall_s": 5.878,
           "reply_sha256": "ec48e9bf19222b30"
         },
         {
@@ -250,7 +251,7 @@
           "snapshot_status": "turn_snap_hit",
           "turn_snap_saved": true,
           "turn_snap_skip_reason": "none",
-          "wall_s": 5.685,
+          "wall_s": 5.761,
           "reply_sha256": "a9347acfb8be4513"
         },
         {
@@ -262,7 +263,7 @@
           "snapshot_status": "turn_snap_hit",
           "turn_snap_saved": true,
           "turn_snap_skip_reason": "none",
-          "wall_s": 5.699,
+          "wall_s": 6.032,
           "reply_sha256": "0c4f36979e4537a4"
         },
         {
@@ -274,7 +275,7 @@
           "snapshot_status": "turn_snap_hit",
           "turn_snap_saved": true,
           "turn_snap_skip_reason": "none",
-          "wall_s": 5.776,
+          "wall_s": 5.818,
           "reply_sha256": "6f4f20753ad5bc71"
         },
         {
@@ -286,13 +287,13 @@
           "snapshot_status": "turn_snap_hit",
           "turn_snap_saved": true,
           "turn_snap_skip_reason": "none",
-          "wall_s": 5.809,
+          "wall_s": 5.94,
           "reply_sha256": "906972b998f7c5a4"
         }
       ]
     },
     "all_turn_outputs_identical_sha": false,
-    "wall_speedup": 3.929,
+    "wall_speedup": 4.036,
     "fresh_prompt_reduction": 4.905
   },
   "live_2x2": [
@@ -300,26 +301,26 @@
       "cell": "ts0_strict",
       "turn_snap_mb": 0,
       "fallback_recovery": false,
-      "rc": 0,
-      "status": "verified",
-      "wall_s": 154.974,
+      "rc": 1,
+      "status": "failed",
+      "wall_s": 219.237,
       "tasks_total": 2,
-      "tasks_completed": 2,
+      "tasks_completed": 1,
       "final_verify_ok": true,
-      "total_turns": 18,
-      "total_tool_calls": 18,
-      "total_prompt_tokens": 40801,
-      "total_cached_tokens": 12512,
-      "fresh_prompt_tokens": 28289,
-      "cache_hit_ratio": 0.3067,
-      "total_completion_tokens": 2955,
+      "total_turns": 24,
+      "total_tool_calls": 16,
+      "total_prompt_tokens": 52935,
+      "total_cached_tokens": 16928,
+      "fresh_prompt_tokens": 36007,
+      "cache_hit_ratio": 0.3198,
+      "total_completion_tokens": 4489,
       "compactions": 0,
       "continuations": 0,
       "edits": 1,
       "loop_breaks": 2,
       "repair_attempts": 0,
       "turn_snap_hits": 0,
-      "prefix_snap_hits": 17,
+      "prefix_snap_hits": 23,
       "turn_snap_bytes": 0,
       "turn_snap_mb_used": 0.0,
       "gpu_resident_bytes": 22109039616,
@@ -331,24 +332,24 @@
       "fallback_recovery": true,
       "rc": 0,
       "status": "verified",
-      "wall_s": 154.7,
+      "wall_s": 177.053,
       "tasks_total": 2,
       "tasks_completed": 2,
       "final_verify_ok": true,
-      "total_turns": 18,
-      "total_tool_calls": 18,
-      "total_prompt_tokens": 40801,
-      "total_cached_tokens": 12512,
-      "fresh_prompt_tokens": 28289,
-      "cache_hit_ratio": 0.3067,
-      "total_completion_tokens": 2955,
+      "total_turns": 21,
+      "total_tool_calls": 19,
+      "total_prompt_tokens": 47640,
+      "total_cached_tokens": 14720,
+      "fresh_prompt_tokens": 32920,
+      "cache_hit_ratio": 0.309,
+      "total_completion_tokens": 3173,
       "compactions": 0,
       "continuations": 0,
-      "edits": 1,
+      "edits": 2,
       "loop_breaks": 2,
       "repair_attempts": 0,
       "turn_snap_hits": 0,
-      "prefix_snap_hits": 17,
+      "prefix_snap_hits": 20,
       "turn_snap_bytes": 0,
       "turn_snap_mb_used": 0.0,
       "gpu_resident_bytes": 22109039616,
@@ -360,7 +361,7 @@
       "fallback_recovery": false,
       "rc": 1,
       "status": "failed",
-      "wall_s": 58.585,
+      "wall_s": 59.716,
       "tasks_total": 2,
       "tasks_completed": 0,
       "final_verify_ok": true,
@@ -389,7 +390,7 @@
       "fallback_recovery": true,
       "rc": 1,
       "status": "failed",
-      "wall_s": 58.77,
+      "wall_s": 59.888,
       "tasks_total": 2,
       "tasks_completed": 0,
       "final_verify_ok": true,

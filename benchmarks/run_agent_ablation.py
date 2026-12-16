@@ -216,6 +216,7 @@ def run_fixed_transcript_cell(
     turn_snap_mb: int,
     prefixes: List[List[Dict[str, Any]]],
     max_tokens: int = 32,
+    ubatch: int = 0,
 ) -> Dict[str, Any]:
     base_args = [
         "--model", model,
@@ -226,6 +227,8 @@ def run_fixed_transcript_cell(
         "--no-think",
         "--temp", "0",
     ]
+    if ubatch > 0:
+        base_args.extend(["--ubatch", str(ubatch)])
     srv, ready, _stderr = _start_ready_server(binary, base_args)
     try:
         port = int(ready["port"])
@@ -408,6 +411,7 @@ def run_live_cell(
     agent_script: Path,
     turn_snap_mb: int,
     fallback_recovery: bool,
+    ubatch: int = 0,
 ) -> Dict[str, Any]:
     label = f"ts{turn_snap_mb}_{'recovery' if fallback_recovery else 'strict'}"
     base_args = [
@@ -419,6 +423,8 @@ def run_live_cell(
         "--no-think",
         "--temp", "0",
     ]
+    if ubatch > 0:
+        base_args.extend(["--ubatch", str(ubatch)])
     srv, ready, _stderr = _start_ready_server(binary, base_args)
     try:
         port = int(ready["port"])
@@ -518,6 +524,7 @@ def main() -> int:
     ap.add_argument("--profile", required=True, choices=["studio", "macbook", "m1-32gb"])
     ap.add_argument("--host-label", default="")
     ap.add_argument("--turns", type=int, default=10)
+    ap.add_argument("--ubatch", type=int, default=0, help="Optional explicit --ubatch override (0 = profile default)")
     ap.add_argument("--skip-live", action="store_true")
     ap.add_argument("--out", required=True, help="Output JSON path")
     args = ap.parse_args()
@@ -525,11 +532,13 @@ def main() -> int:
     repo_root = Path(__file__).resolve().parent.parent
     agent_script = repo_root / "tools" / "q4m_agent.py"
     host = get_host_info(args.host_label, binary=args.binary, runner_path=Path(__file__))
+    if args.ubatch > 0:
+        host["ubatch_override"] = args.ubatch
 
     prefixes = build_fixed_transcript(args.turns)
     print(f"[fixed_transcript] running {args.turns}-turn controlled cache isolation...", flush=True)
-    off = run_fixed_transcript_cell(args.binary, args.model, args.profile, 0, prefixes)
-    on = run_fixed_transcript_cell(args.binary, args.model, args.profile, 512, prefixes)
+    off = run_fixed_transcript_cell(args.binary, args.model, args.profile, 0, prefixes, ubatch=args.ubatch)
+    on = run_fixed_transcript_cell(args.binary, args.model, args.profile, 512, prefixes, ubatch=args.ubatch)
     exact_match = off["reply_shas"] == on["reply_shas"]
     fixed_summary = {
         "turn_snap_off": {k: v for k, v in off.items() if k != "reply_shas"},
@@ -551,7 +560,7 @@ def main() -> int:
         for ts_mb in (0, 512):
             for rec in (False, True):
                 live_cells.append(
-                    run_live_cell(args.binary, args.model, args.profile, agent_script, ts_mb, rec)
+                    run_live_cell(args.binary, args.model, args.profile, agent_script, ts_mb, rec, ubatch=args.ubatch)
                 )
 
     out_path = Path(args.out)
@@ -560,6 +569,7 @@ def main() -> int:
         "host": host,
         "model": os.path.basename(args.model),
         "profile": args.profile,
+        "ubatch": args.ubatch if args.ubatch > 0 else "profile_default",
         "fixed_transcript": fixed_summary,
         "live_2x2": live_cells,
     }

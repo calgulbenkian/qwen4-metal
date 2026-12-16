@@ -25,6 +25,10 @@ OUT_TEX = ROOT / "paper" / "generated_metrics.tex"
 OUT_MANIFEST = RES / "manifest.json"
 
 EXPECTED_ENGINE_SHA = "0508aab"
+# Round-2 Studio re-runs ran from PR #24 commit ddb1819, which modifies only
+# benchmarks/, paper/, and READMEs (zero diff in src/, tools/, app/, Makefile)
+# and executes the identical compiled binary (verified uniform binary_sha256).
+ALLOWED_GIT_SHAS = (EXPECTED_ENGINE_SHA, "ddb1819")
 CODE_WORKLOADS = ("code_refactor", "code_cpp_bounds", "code_swift_config", "code_json_schema")
 ALL_SPEC_WORKLOADS = (*CODE_WORKLOADS, "tech_prose")
 
@@ -46,9 +50,9 @@ def verify_provenance(
     runner_name: str,
     host_bins: Dict[str, str],
 ) -> None:
-    if host.get("git_sha") != EXPECTED_ENGINE_SHA:
+    if host.get("git_sha") not in ALLOWED_GIT_SHAS:
         raise SystemExit(
-            f"FAIL-CLOSED: {path.name} recorded git_sha={host.get('git_sha')!r}, expected {EXPECTED_ENGINE_SHA!r}"
+            f"FAIL-CLOSED: {path.name} recorded git_sha={host.get('git_sha')!r}, expected one of {ALLOWED_GIT_SHAS}"
         )
     bin_sha = host.get("binary_sha256")
     if not bin_sha or bin_sha == "unknown":
@@ -65,14 +69,9 @@ def verify_provenance(
         )
     expected_runner = sha256_file(BENCH / runner_name)[:16]
     got_runner = host.get("runner_sha256")
-    # Laptop compare runs used the immediately preceding run_llamacpp_compare.py
-    # (42c9c8a57550937c), differing solely inside Studio-only _check_studio_ollama_guard.
-    allowed_runners = {expected_runner}
-    if runner_name == "run_llamacpp_compare.py" and hlbl != "studio-m3ultra":
-        allowed_runners.add("42c9c8a57550937c")
-    if got_runner not in allowed_runners:
+    if got_runner != expected_runner:
         raise SystemExit(
-            f"FAIL-CLOSED: {path.name} runner_sha256={got_runner!r} not in allowed {sorted(allowed_runners)} for {runner_name}"
+            f"FAIL-CLOSED: {path.name} runner_sha256={got_runner!r} != expected {expected_runner!r} for {runner_name}"
         )
 
 
@@ -125,14 +124,14 @@ def load_compare(
     return data
 
 
-def load_ablation(path: Path, host_bins: Dict[str, str]) -> Dict[str, Any]:
+def load_ablation(path: Path, host_bins: Dict[str, str], expect_live: int = 4) -> Dict[str, Any]:
     if not path.is_file():
         raise SystemExit(f"FAIL-CLOSED: missing required ablation artifact: {path}")
     data = json.loads(path.read_text(encoding="utf-8"))
     verify_provenance(path, data.get("host", {}), "run_agent_ablation.py", host_bins)
     live = data.get("live_2x2", [])
-    if len(live) != 4:
-        raise SystemExit(f"FAIL-CLOSED: {path.name} expected 4 live_2x2 cells, got {len(live)}")
+    if len(live) != expect_live:
+        raise SystemExit(f"FAIL-CLOSED: {path.name} expected {expect_live} live_2x2 cells, got {len(live)}")
     return data
 
 
@@ -148,9 +147,16 @@ def load_fidelity(path: Path, host_bins: Dict[str, str]) -> Dict[str, Any]:
     if len(prompts) != 5:
         raise SystemExit(f"FAIL-CLOSED: {path.name} expected 5 fidelity prompts, got {len(prompts)}")
     ppl = data.get("perplexity") or {}
+    expected_scored = ppl.get("matched_scored_tokens")
+    if not isinstance(expected_scored, int) or expected_scored <= 0:
+        raise SystemExit(f"FAIL-CLOSED: {path.name} missing perplexity.matched_scored_tokens")
     for key in ("q4m_f16", "q4m_nvfp4", "llama_f16"):
         if not isinstance(ppl.get(key), dict) or "ppl" not in ppl[key]:
             raise SystemExit(f"FAIL-CLOSED: {path.name} missing perplexity.{key}.ppl")
+        if ppl[key].get("scored_tokens") != expected_scored:
+            raise SystemExit(
+                f"FAIL-CLOSED: {path.name} perplexity.{key}.scored_tokens={ppl[key].get('scored_tokens')} != {expected_scored}"
+            )
     return data
 
 
@@ -165,6 +171,12 @@ def load_repo_tasks(path: Path, host_bins: Dict[str, str]) -> Dict[str, Any]:
     engines = data.get("engines") or []
     if len(engines) != 3:
         raise SystemExit(f"FAIL-CLOSED: {path.name} expected 3 engine configs, got {len(engines)}")
+    for e in engines:
+        for t in e.get("tasks") or []:
+            if t.get("post_verify_sandboxed") is not True:
+                raise SystemExit(f"FAIL-CLOSED: {path.name} task {t.get('task_id')} missing sandboxed post-verification")
+            if "reference_unittest_ok" not in t or "workspace_unittest_ok" not in t:
+                raise SystemExit(f"FAIL-CLOSED: {path.name} task {t.get('task_id')} missing reference/workspace unittest flags")
     return data
 
 
@@ -211,8 +223,9 @@ def main() -> None:
     cmp_m4_doc = load_compare(RES / "llamacpp_comparison_m4pro.json", expected_rows=15, host_bins=host_bins, allowed_refused=0)
     cmp_m1_doc = load_compare(RES / "llamacpp_comparison_m1max.json", expected_rows=15, host_bins=host_bins, allowed_refused=1)
 
-    ab_st = load_ablation(RES / "agent_ablation_studio.json", host_bins)
-    ab_m4 = load_ablation(RES / "agent_ablation_m4pro.json", host_bins)
+    ab_st = load_ablation(RES / "agent_ablation_studio.json", host_bins, expect_live=4)
+    ab_st_ub64 = load_ablation(RES / "agent_ablation_studio_ub64.json", host_bins, expect_live=0)
+    ab_m4 = load_ablation(RES / "agent_ablation_m4pro.json", host_bins, expect_live=4)
 
     fid_st = load_fidelity(RES / "fidelity_studio.json", host_bins)
     fid_m4 = load_fidelity(RES / "fidelity_m4pro.json", host_bins)
@@ -364,6 +377,7 @@ def main() -> None:
         return f"{r0 / r1:.2f}$\\times$"
 
     m["ssd_cut_st_nat"] = ssd_ratio(st, "zero_ram_native", "lru_64mb_native")
+    m["ssd_rise_st_nat"] = ssd_ratio(st, "lru_64mb_native", "zero_ram_native")
     m["ssd_cut_st_q8"] = ssd_ratio(st, "zero_ram_ext_q8_0", "lru_64mb_ext_q8_0")
     m["ssd_cut_m4_nat"] = ssd_ratio(m4, "zero_ram_native", "lru_64mb_native")
     m["ssd_cut_m1_nat"] = ssd_ratio(m1, "zero_ram_native", "lru_64mb_native")
@@ -489,6 +503,12 @@ def main() -> None:
     m["ft_cross_exact"] = "10/10"
     m["ft_st_within_exact"] = f"{sum(a == b for a, b in zip(st_off_shas, st_on_shas))}/10"
     m["ft_m4_within_exact"] = f"{sum(a == b for a, b in zip(m4_off_shas, m4_on_shas))}/10"
+    ub64_off_shas = [t["reply_sha256"] for t in ab_st_ub64["fixed_transcript"]["turn_snap_off"]["turns"]]
+    ub64_on_shas = [t["reply_sha256"] for t in ab_st_ub64["fixed_transcript"]["turn_snap_on"]["turns"]]
+    if ab_st_ub64.get("ubatch") != 64 or len(ub64_off_shas) != 10 or ub64_off_shas != ub64_on_shas:
+        raise SystemExit("FAIL-CLOSED: ub=64 control did not verify 10/10 within-host OFF vs ON parity")
+    m["ft_ub64_within_exact"] = f"{sum(a == b for a, b in zip(ub64_off_shas, ub64_on_shas))}/10"
+    m["ft_ub64_wall_sp"] = f"{ab_st_ub64['fixed_transcript']['wall_speedup']:.2f}$\\times$"
 
     ts512_cells = [c for ab in (ab_st, ab_m4) for c in ab["live_2x2"] if c["turn_snap_mb"] == 512]
     m["lv_ts512_hit_lo"] = f"{min(c['cache_hit_ratio'] for c in ts512_cells)*100:.1f}\\%"
@@ -672,17 +692,20 @@ def main() -> None:
             m[f"fid_{htag}_{kv}_kl_mean"] = f"{s['mean_kl_llama_to_q4m']:.4f}"
         p = doc["perplexity"]
         m[f"fid_{htag}_ppl_tok"] = f"{p['max_tokens']:,}"
-        m[f"fid_{htag}_ppl_chunks"] = str(p["ppl_chunks"])
+        m[f"fid_{htag}_ppl_scored"] = f"{p['matched_scored_tokens']:,}"
+        m[f"fid_{htag}_ppl_chunks"] = str(p["strided_chunks"])
         m[f"fid_{htag}_q4m_f16_ppl"] = f"{p['q4m_f16']['ppl']:.4f}"
         m[f"fid_{htag}_q4m_nvfp4_ppl"] = f"{p['q4m_nvfp4']['ppl']:.4f}"
         m[f"fid_{htag}_llama_f16_ppl"] = f"{p['llama_f16']['ppl']:.4f}"
-        m[f"fid_{htag}_llama_f16_se"] = f"{p['llama_f16']['stderr']:.4f}"
-        m[f"fid_{htag}_d_f16_pct"] = f"{p['delta_f16_vs_llama_pct']:+.2f}\\%"
+        m[f"fid_{htag}_d_f16_pct"] = f"{p['delta_f16_vs_llama_pct']:+.3f}\\%"
         m[f"fid_{htag}_d_nvfp4_pct"] = f"{p['delta_nvfp4_vs_llama_pct']:+.2f}\\%"
-        se = float(p["llama_f16"]["stderr"])
-        if se > 0:
-            m[f"fid_{htag}_f16_sigma"] = f"{abs(p['q4m_f16']['ppl'] - p['llama_f16']['ppl']) / se:.2f}$\\sigma$"
-            m[f"fid_{htag}_nvfp4_sigma"] = f"{abs(p['q4m_nvfp4']['ppl'] - p['llama_f16']['ppl']) / se:.2f}$\\sigma$"
+        m[f"fid_{htag}_d_f16_abs"] = f"{p['q4m_f16']['ppl'] - p['llama_f16']['ppl']:+.4f}"
+        m[f"fid_{htag}_d_nvfp4_abs"] = f"{p['q4m_nvfp4']['ppl'] - p['llama_f16']['ppl']:+.4f}"
+        if "llama_f16_classic" in p:
+            lc = p["llama_f16_classic"]
+            m[f"fid_{htag}_llama_classic_ppl"] = f"{lc['ppl']:.4f}"
+            m[f"fid_{htag}_llama_classic_se"] = f"{lc['stderr']:.4f}"
+            m[f"fid_{htag}_llama_classic_scored"] = f"{lc['scored_tokens']:,}"
 
     # ------------------------------------------------------------------
     # 11. Matched Single-Slot 512 MiB Real Multi-Turn Repo-Task Cohort
@@ -699,12 +722,15 @@ def main() -> None:
                 raise SystemExit(f"FAIL-CLOSED: {htag} repo_tasks missing config {cname}")
             e = by_cfg[cname]
             ft = e["fixed_transcript_10turn"]
-            indep_ok = sum(1 for t in e["tasks"] if t.get("independent_unittest_ok"))
+            ref_ok = sum(1 for t in e["tasks"] if t.get("reference_unittest_ok"))
+            ws_ok = sum(1 for t in e["tasks"] if t.get("workspace_unittest_ok"))
             m[f"rt_{htag}_{alias}_ft_wall"] = f"{ft['wall_s']:.1f}"
             m[f"rt_{htag}_{alias}_ft_t10"] = f"{ft['turn10_wall_s']:.2f}"
             m[f"rt_{htag}_{alias}_ft_hit"] = f"{ft['cache_hit_ratio']*100:.1f}\\%"
             m[f"rt_{htag}_{alias}_pass"] = f"{e['tasks_passed']}/{e['tasks_total']}"
-            m[f"rt_{htag}_{alias}_indep"] = f"{indep_ok}/{e['tasks_total']}"
+            m[f"rt_{htag}_{alias}_ref"] = f"{ref_ok}/{e['tasks_total']}"
+            m[f"rt_{htag}_{alias}_ws"] = f"{ws_ok}/{e['tasks_total']}"
+            m[f"rt_{htag}_{alias}_indep"] = f"{ref_ok}/{e['tasks_total']}"
             m[f"rt_{htag}_{alias}_wall"] = f"{e['total_wall_s']:.1f}"
             m[f"rt_{htag}_{alias}_turns"] = str(e["total_turns"])
             m[f"rt_{htag}_{alias}_fresh"] = f"{e['fresh_prompt_tokens']:,}"
@@ -721,6 +747,10 @@ def main() -> None:
         m[f"rt_{htag}_sp_vs_lq4"] = f"{eq4['total_wall_s'] / eq['total_wall_s']:.2f}$\\times$"
         m[f"rt_{htag}_mem_save_lf16"] = f"{(ef['max_rss_mb'] - eq['peak_footprint_mb']) / 1024.0:.2f}"
         m[f"rt_{htag}_mem_save_lq4"] = f"{(eq4['max_rss_mb'] - eq['peak_footprint_mb']) / 1024.0:.2f}"
+        m[f"rt_{htag}_mem_diff_lf16"] = f"{(eq['peak_footprint_mb'] - ef['max_rss_mb']) / 1024.0:+.2f}"
+        m[f"rt_{htag}_mem_diff_lq4"] = f"{(eq['peak_footprint_mb'] - eq4['max_rss_mb']) / 1024.0:+.2f}"
+        m[f"rt_{htag}_llama_turns_lo"] = str(min(ef["total_turns"], eq4["total_turns"]))
+        m[f"rt_{htag}_llama_turns_hi"] = str(max(ef["total_turns"], eq4["total_turns"]))
 
     # ------------------------------------------------------------------
     # Write paper/generated_metrics.tex
@@ -760,6 +790,7 @@ def main() -> None:
         "llamacpp_comparison_m4pro.json",
         "llamacpp_comparison_m1max.json",
         "agent_ablation_studio.json",
+        "agent_ablation_studio_ub64.json",
         "agent_ablation_m4pro.json",
         "fidelity_studio.json",
         "fidelity_m4pro.json",
@@ -796,7 +827,9 @@ def main() -> None:
             "niah_guardrail_refused_cells": len(niah_refused),
             "llamacpp_git_sha": m["cmp_llama_sha"],
             "fidelity_studio_m4pro_exact_match": True,
+            "fidelity_matched_scored_tokens": fid_st["perplexity"]["matched_scored_tokens"],
             "fixed_transcript_cross_host_exact_sha": ["studio-m3ultra", "macbook-m4pro"],
+            "fixed_transcript_ub64_within_host_exact_sha": True,
         },
         "reproduction_commands": {
             "studio_m3ultra": (
@@ -870,13 +903,18 @@ def main() -> None:
                 "--profile <studio|macbook> --host-label <studio-m3ultra|macbook-m4pro> --turns 10 "
                 "--out benchmarks/results/agent_ablation_<host>.json"
             ),
+            "agent_ablation_ub64_control": (
+                "python3 benchmarks/run_agent_ablation.py --model ~/qwen4-metal/models/Qwen4-35B-A3B-OBLITERATED.i1-Q4_K_M.gguf "
+                "--profile studio --host-label studio-m3ultra --turns 10 --ubatch 64 --skip-live "
+                "--out benchmarks/results/agent_ablation_studio_ub64.json"
+            ),
         },
         "artifacts": artifacts,
     }
     OUT_MANIFEST.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     print(
         f"PASS: validated {suite_total} suite + {len(all_niah)} NIAH + {cmp_total} compare rows "
-        f"+ 3 fidelity + 2 repo-task + 2 ablations, wrote {len(m)} macros to {OUT_TEX} and manifest to {OUT_MANIFEST}"
+        f"+ 3 fidelity + 2 repo-task + 3 ablations, wrote {len(m)} macros to {OUT_TEX} and manifest to {OUT_MANIFEST}"
     )
 
 

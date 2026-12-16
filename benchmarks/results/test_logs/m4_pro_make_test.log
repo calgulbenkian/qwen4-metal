@@ -69,7 +69,7 @@ test_app: PASS (229 checks)
 ./build/test_smoke
 test_smoke: PASS on Apple M4 Pro (64 elements)
 ./build/test_slice1 ./build/qwen4-metal
-test_slice1 (tmp /var/folders/rk/0nrcksn14pj5ny15jhgj2c600000gn/T//q4m_slice1_wf0ZnF)
+test_slice1 (tmp <TMPDIR>/q4m_slice1_<REDACTED>)
   gguf: type traits                            ok
   gguf: valid single file + accessors          ok
   gguf: alignment                              ok

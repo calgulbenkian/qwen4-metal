@@ -1,6 +1,6 @@
 # qwen4-metal Reproducible Benchmark Suite (`benchmarks/`)
 
-Stdlib-only Python 3.9+ benchmark runners (`run_suite.py`, `run_llamacpp_compare.py`, `run_fidelity_check.py`, `run_agent_ablation.py`, `run_repo_tasks.py`) and verified hardware telemetry (`results/`, indexed by `results/manifest.json`) collected across three physical Apple Silicon hosts on clean Slice 14A engine commit `0508aab` (226 core suite rows + 42 NIAH rows + 48 quantized-KV `llama.cpp` comparison rows + 3 full-model fidelity audits + 2 matched 3-task autonomous repo cohorts + 2 controlled agent ablations):
+Stdlib-only Python 3.9+ benchmark runners (`run_suite.py`, `run_llamacpp_compare.py`, `run_fidelity_check.py`, `run_agent_ablation.py`, `run_repo_tasks.py`) and verified hardware telemetry (`results/`, indexed by `results/manifest.json`) collected across three physical Apple Silicon hosts on the Slice 14A engine binary (`0508aab`, with staged Slice 14B benchmark runners verified byte-for-byte via `runner_sha256` and uniform per-host `binary_sha256` in `results/manifest.json`: 226 core suite rows + 42 NIAH rows + 48 quantized-KV `llama.cpp` comparison rows + 3 full-model fidelity audits + 2 matched 3-task autonomous repo cohorts + 3 controlled agent ablations including the `--ubatch 64` determinism control):
 
 1. **Mac Studio M3 Ultra** (60-core GPU, 96 GiB RAM, macOS 26.6.2): `--profile studio` (locked 16 GiB free-RAM floor, `ub=512`; production Ollama undisturbed)
 2. **MacBook Pro M4 Pro** (20-core GPU, 48 GiB RAM, macOS 26.6.2): `--profile macbook` (38 GiB GPU cap, 2 GiB free-RAM floor, `ub=512`)
@@ -167,6 +167,16 @@ python3 benchmarks/run_agent_ablation.py \
   --host-label <studio-m3ultra|macbook-m4pro> \
   --turns 10 \
   --out benchmarks/results/agent_ablation_<host>.json
+
+python3 benchmarks/run_agent_ablation.py \
+  --binary ./build/qwen4-metal \
+  --model ~/qwen4-metal/models/Qwen4-35B-A3B-OBLITERATED.i1-Q4_K_M.gguf \
+  --profile studio \
+  --host-label studio-m3ultra \
+  --turns 10 \
+  --ubatch 64 \
+  --skip-live \
+  --out benchmarks/results/agent_ablation_studio_ub64.json
 ```
 
 All outputs record numeric telemetry, provenance hashes, and SHA-256 parity hashes only, never user prompts or free-form completions (NIAH rows record synthetic expected passkeys and guardrail refusal diagnostics).

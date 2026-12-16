@@ -36,6 +36,8 @@ import threading
 from typing import Any, Dict, List, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
+from q4m_broker import VerifyCommand, WorkspaceBroker  # noqa: E402
 from run_agent_ablation import (  # noqa: E402
     FIXED_TOOLS,
     FROZEN_GOAL,
@@ -225,6 +227,92 @@ TASK3_PLAN = {
     ]
 }
 
+REF_TEST_KV_PARSER_PY = '''import unittest
+from kv_parser import parse_entries, top_keys
+
+
+class RefTestParser(unittest.TestCase):
+    def test_basic(self):
+        self.assertEqual(parse_entries("a=1\\nb=2\\n"), {"a": 1, "b": 2})
+
+    def test_comments_and_blanks(self):
+        self.assertEqual(parse_entries("# hdr\\n\\n x = 3 \\n"), {"x": 3})
+
+    def test_duplicate_keys_sum(self):
+        self.assertEqual(parse_entries("a=2\\na=5\\nb=1\\n"), {"a": 7, "b": 1})
+
+    def test_empty_key_raises(self):
+        with self.assertRaises(ValueError):
+            parse_entries(" = 4\\n")
+
+    def test_top_keys_ordering_and_ties(self):
+        self.assertEqual(
+            top_keys({"b": 3, "a": 3, "c": 5, "d": 1}, 3),
+            [("c", 5), ("a", 3), ("b", 3)],
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
+'''
+
+REF_TEST_INTERVALS_PY = '''import unittest
+from intervals import merge_intervals, total_covered
+
+
+class RefTestIntervals(unittest.TestCase):
+    def test_disjoint(self):
+        self.assertEqual(merge_intervals([(5, 8), (1, 3)]), [(1, 3), (5, 8)])
+
+    def test_overlap_and_touching(self):
+        self.assertEqual(merge_intervals([(1, 4), (4, 6), (5, 9)]), [(1, 9)])
+
+    def test_inverted_raises(self):
+        with self.assertRaises(ValueError):
+            merge_intervals([(5, 2)])
+
+    def test_empty_intervals_ignored(self):
+        self.assertEqual(merge_intervals([(2, 2), (1, 3), (3, 3)]), [(1, 3)])
+        self.assertEqual(merge_intervals([(4, 4)]), [])
+
+    def test_total_covered(self):
+        self.assertEqual(total_covered([(1, 4), (4, 6), (10, 10), (8, 12)]), 9)
+
+
+if __name__ == "__main__":
+    unittest.main()
+'''
+
+REF_TEST_MIGRATOR_PY = '''import unittest
+from migrator import migrate_v1_to_v2
+from schema import validate_config
+
+
+class RefTestMigrator(unittest.TestCase):
+    def test_upgrades_and_does_not_mutate_input(self):
+        src = {"version": 1, "host": "127.0.0.1", "port": 8484, "limits": {"max_ctx": 4096}}
+        res = migrate_v1_to_v2(src, {"limits": {"max_gpu_gb": 24}})
+        self.assertEqual(res["version"], 2)
+        self.assertEqual(res["limits"], {"max_ctx": 4096, "max_gpu_gb": 24})
+        self.assertEqual(src["version"], 1)
+        self.assertEqual(src["limits"], {"max_ctx": 4096})
+
+    def test_invalid_port_rejected(self):
+        src = {"version": 1, "host": "127.0.0.1", "port": 70000}
+        with self.assertRaises(ValueError):
+            migrate_v1_to_v2(src)
+
+    def test_negative_limits_rejected(self):
+        with self.assertRaises(ValueError):
+            validate_config({"version": 2, "host": "127.0.0.1", "port": 8484, "limits": {"max_ctx": -1}})
+        with self.assertRaises(ValueError):
+            migrate_v1_to_v2({"version": 1, "host": "127.0.0.1", "port": 8484}, {"limits": {"max_gpu_gb": -2}})
+
+
+if __name__ == "__main__":
+    unittest.main()
+'''
+
 REPO_TASKS = [
     {
         "id": "kv_parser",
@@ -232,6 +320,7 @@ REPO_TASKS = [
         "goal": FROZEN_GOAL,
         "plan": FROZEN_PLAN,
         "test_file": "test_kv_parser.py",
+        "reference_test": REF_TEST_KV_PARSER_PY,
     },
     {
         "id": "interval_ledger",
@@ -239,6 +328,7 @@ REPO_TASKS = [
         "goal": TASK2_GOAL,
         "plan": TASK2_PLAN,
         "test_file": "test_intervals.py",
+        "reference_test": REF_TEST_INTERVALS_PY,
     },
     {
         "id": "config_migrator",
@@ -246,6 +336,7 @@ REPO_TASKS = [
         "goal": TASK3_GOAL,
         "plan": TASK3_PLAN,
         "test_file": "test_migrator.py",
+        "reference_test": REF_TEST_MIGRATOR_PY,
     },
 ]
 
@@ -265,16 +356,17 @@ def _http_json(port: int, method: str, path: str, timeout: int = 10) -> Dict[str
 
 
 def _start_timed_server(cmd: List[str], port: int, kind: str) -> Tuple[subprocess.Popen, float, Path]:
-    err_path = Path(tempfile.mkstemp(prefix=f"q4m_task_srv_{kind}_", suffix=".stderr")[1])
-    err_f = open(err_path, "wb")
-    t0 = time.monotonic()
-    proc = subprocess.Popen(
-        ["/usr/bin/time", "-l", *cmd],
-        stdout=subprocess.DEVNULL,
-        stderr=err_f,
-        start_new_session=True,
-    )
-    err_f.close()
+    fd, err_str = tempfile.mkstemp(prefix=f"q4m_task_srv_{kind}_", suffix=".stderr")
+    os.close(fd)
+    err_path = Path(err_str)
+    with open(err_path, "wb") as err_f:
+        t0 = time.monotonic()
+        proc = subprocess.Popen(
+            ["/usr/bin/time", "-l", *cmd],
+            stdout=subprocess.DEVNULL,
+            stderr=err_f,
+            start_new_session=True,
+        )
     deadline = time.monotonic() + 240.0
     while time.monotonic() < deadline:
         if proc.poll() is not None:
@@ -360,6 +452,13 @@ class _LlamaAgentAdapter:
                     self.send_header("Content-Length", str(len(raw)))
                     self.end_headers()
                     self.wfile.write(raw)
+                except urllib.error.HTTPError as exc:
+                    raw = exc.read()
+                    self.send_response(exc.code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
                 except Exception as exc:
                     err = json.dumps({"error": str(exc)}).encode("utf-8")
                     self.send_response(502)
@@ -373,12 +472,22 @@ class _LlamaAgentAdapter:
                 body = self.rfile.read(length) if length > 0 else b"{}"
                 try:
                     if self.path == "/api/tokenize":
-                        # Use llama-server's native /tokenize on the serialized request
-                        # so q4m_agent gets an accurate token count and true max_ctx.
+                        # Render chat messages via llama-server's /apply-template when available
+                        # (falling back to JSON serialization) before counting via /tokenize.
                         req_obj = json.loads(body.decode("utf-8"))
-                        text = json.dumps(req_obj.get("messages", []), ensure_ascii=False)
+                        msgs = req_obj.get("messages", [])
+                        try:
+                            tpl = _http_post_json(
+                                adapter.backend_port,
+                                "/apply-template",
+                                {"messages": msgs},
+                                timeout=30,
+                            )
+                            text = str(tpl.get("prompt", ""))
+                        except Exception:
+                            text = json.dumps(msgs, ensure_ascii=False)
                         if req_obj.get("tools"):
-                            text += json.dumps(req_obj.get("tools"), ensure_ascii=False)
+                            text += "\n" + json.dumps(req_obj.get("tools"), ensure_ascii=False)
                         tok_resp = _http_post_json(
                             adapter.backend_port,
                             "/tokenize",
@@ -433,8 +542,8 @@ class _LlamaAgentAdapter:
 
     def __exit__(self, *_exc: Any) -> None:
         self._srv.shutdown()
-        self._srv.server_close()
         self._thread.join(timeout=5)
+        self._srv.server_close()
 
 
 def _run_fixed_transcript_on_port(
@@ -559,15 +668,26 @@ def _run_engine_cohort(
                 run_r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=600, text=True)
                 wall_s = time.monotonic() - t0
 
-                # Independent post-run unittest verification
-                indep = subprocess.run(
-                    [sys.executable, "-m", "unittest", test_file],
-                    cwd=str(ws),
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    timeout=30,
-                    text=True,
-                )
+                # Sandboxed post-run verification:
+                # 1. Run workspace test_file inside WorkspaceBroker (preserving Seatbelt isolation).
+                # 2. Inject the harness-owned immutable reference test suite after agent exit and
+                #    execute it inside the same sandboxed broker so agent edits to test_file cannot
+                #    weaken or spoof verification.
+                ref_name = f"_q4m_ref_{tspec['id']}.py"
+                (ws / ref_name).write_text(tspec["reference_test"], encoding="utf-8")
+                with WorkspaceBroker(
+                    ws,
+                    sandbox=use_sandbox,
+                    cmd_timeout=30,
+                    verify_commands=[
+                        VerifyCommand("ws_unit", [sys.executable, "-m", "unittest", test_file], timeout_s=30),
+                        VerifyCommand("ref_unit", [sys.executable, "-m", "unittest", ref_name], timeout_s=30),
+                    ],
+                ) as post_broker:
+                    ws_res = post_broker.run_verify("ws_unit")
+                    ref_res = post_broker.run_verify("ref_unit")
+                ws_ok = bool(ws_res.get("passed"))
+                ref_ok = bool(ref_res.get("passed"))
                 tel: Dict[str, Any] = {}
                 try:
                     tel = json.loads(run_r.stdout)
@@ -579,8 +699,11 @@ def _run_engine_cohort(
                 rec = {
                     "task_id": tspec["id"],
                     "rc": run_r.returncode,
-                    "status": "verified" if (run_r.returncode == 0 and indep.returncode == 0) else "failed",
-                    "independent_unittest_ok": indep.returncode == 0,
+                    "status": "verified" if (run_r.returncode == 0 and ws_ok and ref_ok) else "failed",
+                    "workspace_unittest_ok": ws_ok,
+                    "reference_unittest_ok": ref_ok,
+                    "independent_unittest_ok": ref_ok,
+                    "post_verify_sandboxed": use_sandbox,
                     "wall_s": round(wall_s, 3),
                     "tasks_completed": int(tel.get("tasks_completed", 0)),
                     "tasks_total": int(tel.get("tasks_total", 0)),
@@ -608,7 +731,7 @@ def _run_engine_cohort(
                 task_results.append(rec)
                 print(
                     f"    status={rec['status']} tasks={rec['tasks_completed']}/{rec['tasks_total']} "
-                    f"final_ok={tel.get('final_verify_ok')} indep_test={rec['independent_unittest_ok']} "
+                    f"final_ok={tel.get('final_verify_ok')} ws_test={ws_ok} ref_test={ref_ok} "
                     f"turns={rec['total_turns']} cmp={rec['compactions']} wall={rec['wall_s']}s "
                     f"pt={tot_pt} cached={tot_ct} fresh={rec['fresh_prompt_tokens']} "
                     f"hit={rec['cache_hit_ratio']*100:.1f}%",
