@@ -588,8 +588,13 @@ final class Workbench {
         Task {
             defer { chatBusy = false }
             let history = await Self.boundedChatHistory(system: system, messages: snapshot, maxContext: maxCtx) { [engine] chunk in
+                if chatCancelled { return 0 }
                 if let exact = try? await engine.tokenize(chunk) { return exact }
                 return max(1, (chunk.utf8.count + 2) / 3)
+            }
+            if chatCancelled {
+                failure = .cancelled
+                return
             }
             guard let history = history else {
                 if messages.last?.id == userMessage.id {
