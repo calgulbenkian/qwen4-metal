@@ -90,7 +90,7 @@ struct SemanticFinding: Decodable {
     }
 }
 
-struct PacketFields {
+struct PacketFields: Equatable {
     var question: String
     var minimalContext = ""
     var publicInterfaces = ""
@@ -342,9 +342,12 @@ final class PasteboardController {
         try job.approve(packets)
     }
 
-    func clearIfOwned() {
-        if let count = owned, count == NSPasteboard.general.changeCount { NSPasteboard.general.clearContents() }
-        owned = nil
+    @discardableResult
+    func clearIfOwned() -> Bool {
+        defer { owned = nil }
+        guard let count = owned, count == NSPasteboard.general.changeCount else { return false }
+        NSPasteboard.general.clearContents()
+        return true
     }
 }
 

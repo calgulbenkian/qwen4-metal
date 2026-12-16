@@ -171,6 +171,7 @@ actor EngineSupervisor {
     private var generating = false
 
     var agentPID: pid_t? { agent?.pid }
+    var isRunning: Bool { engine?.running == true }
 
     @discardableResult
     func start(_ settings: EngineConfiguration) throws -> Ready {
@@ -234,6 +235,7 @@ actor EngineSupervisor {
               let http = response as? HTTPURLResponse else { throw FailureBanner.unavailable }
         switch http.statusCode {
         case 200: return bytes
+        case 400: throw FailureBanner.badRequest
         case 409: throw FailureBanner.busy
         case 503: throw FailureBanner.memory
         case 401: throw FailureBanner.unauthorized
@@ -284,12 +286,27 @@ actor EngineSupervisor {
         generating = true
         let current = session
         defer { if current === session { generating = false } }
-        let bytes = try await request(.chat, ["messages": messages, "stream": false, "think": false,
+        let bytes: Data
+        do {
+            bytes = try await request(.chat, ["messages": messages, "stream": false, "think": false,
                                               "max_tokens": maxTokens, "temperature": temperature])
+        } catch {
+            await stopActiveGeneration(expectedSession: current)
+            throw error
+        }
         guard let reply = try JSONDecoder().decode(ChatResponse.self, from: bytes).choices.first else {
             throw FailureBanner.invalid
         }
         return reply.message.content
+    }
+
+    func waitUntilIdle(timeoutSeconds: Double = 5.0) async {
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while Date() < deadline {
+            guard let h = try? await health() else { return }
+            if !h.busy { return }
+            try? await Task.sleep(nanoseconds: 150_000_000)
+        }
     }
 
     func decide(id: String, approve: Bool) throws {

@@ -9,7 +9,7 @@ if [[ "${1:-app}" == test ]]; then
     exec build/test_app
 fi
 bundle="build/Genkan.app/Contents"
-rm -rf "${bundle%/Contents}"
+rm -rf "${bundle%/Contents}" "build/Qwen4 Metal.app"
 mkdir -p "$bundle/MacOS" "$bundle/Resources/Fonts"
 "${swift[@]}" app/Sources/*.swift -o "$bundle/MacOS/Genkan"
 cp build/qwen4-metal "$bundle/MacOS/"

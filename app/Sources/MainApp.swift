@@ -8,6 +8,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldRestoreApplicationState(_ sender: NSApplication) -> Bool { false }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        workbench.stopPolling()
         workbench.clearPrivateState()
         Task {
             await workbench.engine.shutdown()
@@ -104,7 +105,8 @@ private struct GenkanMenuBarPopover: View {
 
     private var statusText: String {
         if model.starting { return "Starting…" }
-        if model.waking { return "Waking…" }
+        if model.resting { return "Resting…" }
+        if model.isWakingForRequest { return "Waking…" }
         if model.inFlight { return "Working inside" }
         guard let h = model.health else { return "Engine off" }
         return h.loaded ? "Ready inside" : "Resting"
@@ -140,10 +142,12 @@ private struct GenkanMenuBarPopover: View {
                 row("Model", model.configuration.model.isEmpty
                     ? "Not selected"
                     : (model.configuration.model as NSString).lastPathComponent)
-                row("Memory inside", model.health?.loaded == true ? model.health!.gpuResidentBytes.gbClean : "0 GB")
-                row("Lookup table RAM", model.health.map { $0.engramCacheBytes == 0 ? "0 GB (SSD)" : $0.engramCacheBytes.gbClean } ?? "0 GB (SSD)",
+                row("Memory inside", model.health?.loaded == true ? model.health!.gpuResidentBytes.gbClean : "0 GiB")
+                row("Lookup table RAM", model.health.map { $0.engramCacheBytes == 0 ? "0 GiB (SSD)" : $0.engramCacheBytes.gbClean } ?? "0 GiB (SSD)",
                     valueColor: GenkanPalette.matu)
-                row("Outside network", "Cut off (127.0.0.1)")
+                row("Engine bind", "127.0.0.1 only")
+                row("Folder Seatbelt", model.sandboxEnabled ? "Active" : "OFF",
+                    valueColor: model.sandboxEnabled ? GenkanPalette.matu : GenkanPalette.kitsune)
                 if let h = model.health {
                     row("Free on Mac", h.hostAvailableRamBytes.gbClean)
                 }
@@ -224,7 +228,7 @@ private struct GenkanSettingsView: View {
                     }
                 }
                 .pickerStyle(.radioGroup)
-                Text("Yukiguni Washi by day, Yakisugi Cedar by night — one coherent material language.")
+                Text("Yukiguni Washi by day, Yakisugi Cedar by night: one coherent material language.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

@@ -135,7 +135,7 @@ check-headers:
 app: $(BIN)
 	./app/build_app.sh
 
-test-app: $(BIN)
+test-app: app
 	./app/build_app.sh test
 
 test-agent:

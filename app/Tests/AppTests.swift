@@ -575,17 +575,44 @@ struct AppTests {
         // Calm defaults: Work Inside mode, collapsed Inspector, resting mark
         check(ui.mode == .inside && !ui.inspecting && ui.markState == .asleep, "Genkan calm launch defaults")
         check(ui.sealedPillText == "Quiet chat · No folder open", "no-folder pill copy")
-        check(ui.menuBarLabel == "0 GB", "unloaded menu bar label")
+        check(ui.menuBarLabel == "0 GiB", "unloaded menu bar label")
 
-        // Attaching folder updates sealed pill and shortens home-relative path
-        let ws = root.appendingPathComponent("genkan-ws")
-        try FileManager.default.createDirectory(at: ws, withIntermediateDirectories: false)
-        let sample = ws.appendingPathComponent("server.py")
-        try Data("print('ok')\n".utf8).write(to: sample)
-        ui.brief.workspacePath = ws.path
+        // Attaching folder updates sealed pill and Seatbelt honesty across every surface
+        let wsA = root.appendingPathComponent("genkan-ws-a")
+        let wsB = root.appendingPathComponent("genkan-ws-b")
+        try FileManager.default.createDirectory(at: wsA, withIntermediateDirectories: false)
+        try FileManager.default.createDirectory(at: wsB, withIntermediateDirectories: false)
+        let sampleA = wsA.appendingPathComponent("server.py")
+        let sampleB = wsB.appendingPathComponent("client.py")
+        try Data("print('a')\n".utf8).write(to: sampleA)
+        try Data("print('b')\n".utf8).write(to: sampleB)
+        check(ui.setWorkspace(wsA.path), "setWorkspace canonicalizes folder A")
         check(ui.sealedPillText.contains("Sealed · No outside network"), "Seatbelt ON pill copy")
+        check(ui.sealedPopoverTitle.contains("Seatbelt Active") &&
+              ui.sealedPopoverBullets.contains(where: { $0.contains("kernel blocks all sockets") }),
+              "Seatbelt ON popover body")
+        ui.stage = .running
+        ui.runSandboxed = true
+        check(ui.stepCheckBadge == "Seatbelt active" && ui.stepCheckHeadline.contains("sealed folder"),
+              "Seatbelt ON step-check status")
         ui.sandboxEnabled = false
+        ui.runSandboxed = false
         check(ui.sealedPillText.contains("Seatbelt OFF"), "Seatbelt OFF pill copy")
+        check(ui.sealedPopoverTitle.contains("Turned Off") &&
+              !ui.sealedPopoverBullets.contains(where: { $0.contains("kernel blocks all sockets") }) &&
+              ui.sealedPopoverBullets.contains(where: { $0.contains("without /usr/bin/sandbox-exec") }),
+              "Seatbelt OFF popover honestly disclaims sandbox-exec")
+        check(ui.folderSubtitle.contains("Seatbelt OFF"), "Seatbelt OFF sidebar subtitle")
+        check(ui.footerIsolationText.contains("Seatbelt OFF"), "Seatbelt OFF footer copy")
+        check(ui.stepCheckBadge == "Seatbelt OFF" && ui.stepCheckHeadline.contains("Seatbelt OFF"),
+              "Seatbelt OFF step-check badge and headline")
+        ui.stage = .reviewing
+        ui.outcome = "verified"
+        check(ui.stepCheckBadge == "Verified (Seatbelt OFF)" && ui.stepCheckSummaryText.contains("Seatbelt OFF"),
+              "Seatbelt OFF verified summary")
+        ui.stage = .draft
+        ui.outcome = ""
+        ui.runSandboxed = nil
         ui.sandboxEnabled = true
 
         // Chat message seeds Cloud Threshold question cleanly without persisting canary to UserDefaults
@@ -622,6 +649,53 @@ struct AppTests {
             check(false, "missing secret token")
         }
 
+        // Editing threshold draft invalidates stale inspected packet
+        ui.invalidatePacketPreview()
+        check(ui.packet == nil && !ui.clean && !ui.copied, "editing draft invalidates stale packet preview")
+
+        // Clipboard clear reports accurately when pasteboard is not owned
+        ui.clearClipboard()
+        check(ui.clipboardNotice == "Clipboard already changed", "clearClipboard reports non-owned pasteboard honestly")
+
+        // Changing folders MUST clear folder A's plan, job, diff, and outcome so Run cannot target A
+        let revA = try FileRevision.capture(["server.py"], root: ui.brief.workspacePath)
+        ui.plan = CompiledLocalPlan(workspace: ui.brief.workspacePath, files: revA, verifyID: "text")
+        ui.diff = "--- server.py"
+        ui.outcome = "verified"
+        ui.stage = .reviewing
+        check(ui.setWorkspace(wsB.path), "setWorkspace switches to folder B")
+        check(ui.plan == nil && ui.job == nil && ui.packet == nil && ui.diff.isEmpty && ui.outcome.isEmpty && ui.stage == .draft,
+              "changing folders drops stale plan, job, diff, outcome, and resets stage")
+
+        // Fail-closed guard: a tampered plan bound to folder A is refused when workspace is folder B
+        ui.plan = CompiledLocalPlan(workspace: try canonicalWorkspace(wsA.path), files: revA, verifyID: "text")
+        ui.run()
+        check(ui.failure == .scope && ui.stage == .error, "run refuses cross-folder plan mismatch")
+
+        // Re-structuring a new brief drops any existing plan so new goal cannot run against old files
+        ui.stage = .ready
+        ui.failure = nil
+        ui.request = "Update client.py\nNever add external dependencies"
+        ui.prepareFolderTask(from: ui.request)
+        check(ui.plan == nil && ui.stage == .ready && ui.brief.allowedPaths == ["client.py"],
+              "prepareFolderTask/structure drops previous plan before installing new brief")
+
+        // Assumptions & known facts propagate consistently to brief.goal and Cloud Threshold export
+        ui.brief.assumptions = [BriefFact(text: "Keep public API stable", provenance: .inferred)]
+        check(ui.brief.goal.contains("Keep public API stable") && ui.brief.goal.contains("client.py"),
+              "brief.goal includes visible assumptions and known facts")
+        ui.export()
+        check(ui.fields.invariants.contains("Keep public API stable") && ui.fields.invariants.contains("client.py"),
+              "Cloud Threshold export carries assumptions and known facts from brief")
+        ui.brief.assumptions.removeAll()
+        check(!ui.brief.goal.contains("Keep public API stable"), "removing assumption removes it from executed goal")
+
+        // Lazy chat waking label reflects active load while model is unloaded
+        ui.chatBusy = true
+        check(ui.isWakingForRequest && ui.menuBarLabel == "Waking…" && ui.footerMemorySummary.contains("Waking"),
+              "chatBusy on resting model reports waking state in menu bar and footer")
+        ui.chatBusy = false
+
         // Reset and detachFolder wipe transient state and never leak canaries to preferences
         ui.reset()
         check(ui.messages.isEmpty && ui.mode == .inside && ui.selectedToken == nil && ui.packet == nil && ui.job == nil,
@@ -630,8 +704,9 @@ struct AppTests {
         check(!String(describing: domain).contains(canary) && !String(describing: domain).contains("Elena Vance"),
               "no Genkan chat or threshold canary leaked to UserDefaults")
 
-        // Verify built Genkan.app bundle resources when present
+        // Unconditionally verify built Genkan.app bundle resources (Makefile test-app depends on app)
         let bundlePath = FileManager.default.currentDirectoryPath + "/build/Genkan.app/Contents"
+        check(FileManager.default.fileExists(atPath: bundlePath + "/Info.plist"), "Genkan.app bundle built")
         if FileManager.default.fileExists(atPath: bundlePath + "/Info.plist") {
             let plistData = try Data(contentsOf: URL(fileURLWithPath: bundlePath + "/Info.plist"))
             let plist = try PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any]

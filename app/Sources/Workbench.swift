@@ -19,17 +19,21 @@ final class Workbench {
     var failure: FailureBanner?
     var health: HealthSnapshot?
     var configuration: EngineConfiguration
+    private var poller: Task<Void, Never>?
     var starting = false
     var waking = false
+    var resting = false
     var processing = false
     var chatBusy = false
+    private var chatCancelled = false
     var inFlight: Bool { stage == .running || stage == .waitingApproval || chatBusy }
-    var locked: Bool { inFlight || processing || starting || waking }
+    var locked: Bool { inFlight || processing || starting || waking || resting }
 
     // Work Inside — calm private chat + collapsible structured folder brief
     var messages = [ChatMessage]()
     var chatDraft = ""
     var showStructuredBrief = false
+    var showBriefDetails = false
 
     // Structured local folder brief & Seatbelt execution state
     var request = ""
@@ -38,6 +42,7 @@ final class Workbench {
     var events = [AgentEvent]()
     var pending: AgentEvent?
     var plan: CompiledLocalPlan?
+    var runSandboxed: Bool?
     var diff = ""
     var outcome = ""
 
@@ -73,9 +78,30 @@ final class Workbench {
         if let path = preferences.lastModelPath ?? detectedModels.first {
             setModel(path, save: false)
         }
+        startPolling()
+    }
+
+    func startPolling() {
+        guard poller == nil else { return }
+        poller = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { break }
+                await self.refresh()
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+            }
+        }
+    }
+
+    func stopPolling() {
+        poller?.cancel()
+        poller = nil
     }
 
     // MARK: - Derived Genkan Presentation State
+
+    var effectiveRunSandboxed: Bool { runSandboxed ?? sandboxEnabled }
+
+    var isWakingForRequest: Bool { waking || (chatBusy && health?.loaded != true) }
 
     var markState: GenkanMarkState {
         guard let h = health, h.loaded else { return .asleep }
@@ -83,14 +109,18 @@ final class Workbench {
         return .sealed
     }
 
-    var workspaceShortPath: String {
-        guard !brief.workspacePath.isEmpty else { return "" }
+    static func shortPath(_ rawPath: String) -> String {
+        guard !rawPath.isEmpty else { return "" }
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        if brief.workspacePath == home { return "~" }
-        if brief.workspacePath.hasPrefix(home + "/") {
-            return "~" + brief.workspacePath.dropFirst(home.count)
+        if rawPath == home { return "~" }
+        if rawPath.hasPrefix(home + "/") {
+            return "~" + rawPath.dropFirst(home.count)
         }
-        return brief.workspacePath
+        return rawPath
+    }
+
+    var workspaceShortPath: String {
+        Self.shortPath(brief.workspacePath)
     }
 
     var sealedPillText: String {
@@ -102,26 +132,112 @@ final class Workbench {
             : "\(workspaceShortPath) · Seatbelt OFF"
     }
 
+    var sealedPopoverTitle: String {
+        if brief.workspacePath.isEmpty { return "Quiet Chat · No Folder Open" }
+        return sandboxEnabled ? "Sealed Room · macOS Seatbelt Active" : "Seatbelt Sandbox Turned Off"
+    }
+
+    var sealedPopoverLead: String {
+        if brief.workspacePath.isEmpty {
+            return "Genkan is answering privately over 127.0.0.1 with zero folder write access and zero internet."
+        }
+        if sandboxEnabled {
+            return "Enforced by /usr/bin/sandbox-exec on every verified folder check:"
+        }
+        return "Seatbelt isolation is disabled in Settings or Inspector:"
+    }
+
+    var sealedPopoverBullets: [String] {
+        guard !brief.workspacePath.isEmpty else { return [] }
+        if sandboxEnabled {
+            return [
+                "One folder only: writes limited strictly to \(workspaceShortPath).",
+                "Outside network cut off: kernel blocks all sockets.",
+                "Doors shut: ~/.ssh, ~/.aws, ~/.gnupg, and Keychains unreadable."
+            ]
+        }
+        return [
+            "Verification commands run without /usr/bin/sandbox-exec.",
+            "Child process network sockets and credential paths are not kernel-blocked.",
+            "File writes still require your Step Check approval and SHA-256 scope checks."
+        ]
+    }
+
+    var folderSubtitle: String {
+        if brief.workspacePath.isEmpty { return "Private offline chat inside Mac" }
+        let fileCount = brief.allowedPaths.count
+        let verify = brief.verifyIDs.first ?? "text"
+        if fileCount == 0 {
+            return sandboxEnabled ? "Sealed folder · Select files in Brief" : "Seatbelt OFF · Select files in Brief"
+        }
+        return "\(fileCount) \(fileCount == 1 ? "file" : "files") in scope · \(verify)"
+    }
+
+    var footerIsolationText: String {
+        sandboxEnabled ? "Loopback 127.0.0.1 · Seatbelt on" : "Loopback engine · Seatbelt OFF"
+    }
+
+    var stepCheckHeadline: String {
+        if let event = pending {
+            let paths = plan?.files.keys.sorted { $0.utf8.lexicographicallyPrecedes($1.utf8) } ?? []
+            let index = event.data.fileIndex ?? -1
+            if event.data.tool == "run_verify" {
+                return "Step check · Run \(plan?.verifyID ?? "check")?"
+            } else if paths.indices.contains(index) {
+                return "Step check · Edit \(paths[index])?"
+            }
+            return "Step check · Confirm local action?"
+        }
+        if stage == .running {
+            return effectiveRunSandboxed ? "Working inside sealed folder" : "Working in folder (Seatbelt OFF)"
+        }
+        return outcome == "verified" ? "Verified inside folder" : "Folder run summary"
+    }
+
+    var stepCheckBadge: String {
+        if stage == .waitingApproval { return "Waiting for you" }
+        if stage == .running { return effectiveRunSandboxed ? "Seatbelt active" : "Seatbelt OFF" }
+        if outcome == "verified" { return effectiveRunSandboxed ? "Verified (Seatbelt)" : "Verified (Seatbelt OFF)" }
+        return outcome.isEmpty ? "Finished" : outcome
+    }
+
+    var stepCheckSummaryText: String {
+        if outcome == "verified" && failure == nil {
+            return effectiveRunSandboxed
+                ? "Verified inside Seatbelt. All requested checks passed."
+                : "Verified with Seatbelt OFF. All requested checks passed."
+        }
+        return "Run finished with status: \(outcome.isEmpty ? "incomplete" : outcome). Review any partial changes below."
+    }
+
+    var stepCheckApprovalNotice: String {
+        effectiveRunSandboxed
+            ? "Disk writes cannot be undone automatically. Approving applies this exact change and runs your local check inside Seatbelt."
+            : "Disk writes cannot be undone automatically. Seatbelt is OFF for this run; approving applies this exact change on disk."
+    }
+
     var footerMemorySummary: String {
         if starting { return "Starting local engine…" }
-        if waking { return "Waking Qwen4 inside your Mac…" }
+        if resting { return "Resting model and freeing RAM…" }
+        if isWakingForRequest { return "Waking Qwen4 inside your Mac…" }
         guard let h = health else {
             return configuration.model.isEmpty
                 ? "No local GGUF model selected"
-                : "Engine resting · 0 GB RAM"
+                : "Engine resting · 0 GiB RAM"
         }
         if !h.loaded {
-            return "\(h.profileDisplay) · Model resting · 0 GB RAM · Wakes on next message"
+            return "\(h.profileDisplay) · Model resting · 0 GiB RAM · Wakes on next message"
         }
-        let lookup = h.engramCacheBytes == 0 ? "0 GB lookup" : "\(h.engramCacheBytes.gbClean) lookup"
+        let lookup = h.engramCacheBytes == 0 ? "0 GiB lookup" : "\(h.engramCacheBytes.gbClean) lookup"
         let saved = h.turnSnapBytes > 0 ? " · State saved" : ""
         return "\(h.profileDisplay) · Qwen4 ready · \(h.gpuResidentBytes.gbClean) RAM (\(lookup))\(saved)"
     }
 
     var menuBarLabel: String {
         if starting { return "Starting…" }
-        if waking { return "Waking…" }
-        guard let h = health, h.loaded else { return "0 GB" }
+        if resting { return "Resting…" }
+        if isWakingForRequest { return "Waking…" }
+        guard let h = health, h.loaded else { return "0 GiB" }
         return h.gpuResidentBytes.gbClean
     }
 
@@ -180,22 +296,40 @@ final class Workbench {
         guard !inFlight else { return }
         mode = next
         if next == .threshold {
-            if fields.question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                if !brief.objective.isEmpty {
-                    fields.question = brief.objective
-                } else if !request.isEmpty {
-                    fields.question = request
-                } else if let lastUser = messages.last(where: { $0.role == .user }) {
-                    fields.question = lastUser.text
-                }
+            syncThresholdFieldsFromBrief(overwrite: false)
+        }
+    }
+
+    private func syncThresholdFieldsFromBrief(overwrite: Bool) {
+        if overwrite || fields.question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if !brief.objective.isEmpty {
+                fields.question = brief.objective
+            } else if !request.isEmpty {
+                fields.question = request
+            } else if let lastUser = messages.last(where: { $0.role == .user }) {
+                fields.question = lastUser.text
             }
-            if fields.acceptanceCriteria.isEmpty && !brief.acceptanceCriteria.isEmpty {
-                fields.acceptanceCriteria = brief.acceptanceCriteria.joined(separator: "\n")
-            }
-            if !brief.exportPolicy.contains(kind),
-               let first = PacketKind.allCases.first(where: brief.exportPolicy.contains) {
-                kind = first
-            }
+        }
+        let deliv = brief.thresholdDeliverables
+        if (overwrite || fields.minimalContext.isEmpty) && !deliv.isEmpty {
+            fields.minimalContext = "Deliverables:\n" + deliv
+        } else if overwrite {
+            fields.minimalContext = ""
+        }
+        let inv = brief.thresholdInvariants
+        if (overwrite || fields.invariants.isEmpty) && !inv.isEmpty {
+            fields.invariants = inv
+        } else if overwrite {
+            fields.invariants = ""
+        }
+        if (overwrite || fields.acceptanceCriteria.isEmpty) && !brief.acceptanceCriteria.isEmpty {
+            fields.acceptanceCriteria = brief.acceptanceCriteria.joined(separator: "\n")
+        } else if overwrite {
+            fields.acceptanceCriteria = ""
+        }
+        if !brief.exportPolicy.contains(kind),
+           let first = PacketKind.allCases.first(where: brief.exportPolicy.contains) {
+            kind = first
         }
     }
 
@@ -236,7 +370,10 @@ final class Workbench {
 
     func restModel() {
         guard !locked, health != nil else { return }
+        resting = true
+        failure = nil
         Task {
+            defer { resting = false }
             do {
                 try await engine.unload()
                 await refresh()
@@ -266,6 +403,16 @@ final class Workbench {
         }
     }
 
+    func invalidatePacketPreview() {
+        guard packet != nil || clean || copied || selectedToken != nil else { return }
+        pasteboard.clearIfOwned()
+        packet = nil
+        clean = false
+        copied = false
+        selectedToken = nil
+        clipboardNotice = nil
+    }
+
     func clearPrivateState() {
         pasteboard.clearIfOwned()
         job?.end()
@@ -280,21 +427,28 @@ final class Workbench {
         clipboardNotice = nil
     }
 
-    func reset() {
+    private func clearFolderExecutionState() {
         clearPrivateState()
+        events = []
+        pending = nil
+        diff = ""
+        outcome = ""
+        runSandboxed = nil
+    }
+
+    func reset() {
+        guard !locked else { return }
+        clearFolderExecutionState()
         stage = .draft
         mode = .inside
         failure = nil
         messages = []
         chatDraft = ""
         showStructuredBrief = false
+        showBriefDetails = false
         request = ""
         fields = PacketFields(question: "")
         brief = BriefDocument(originalRequest: "", objective: "", workspacePath: "")
-        events = []
-        pending = nil
-        diff = ""
-        outcome = ""
         people = ""
         entities = ""
         hosts = ""
@@ -302,14 +456,33 @@ final class Workbench {
 
     func detachFolder() {
         guard !locked else { return }
-        clearPrivateState()
-        brief.workspacePath = ""
-        brief.allowedPaths = []
+        clearFolderExecutionState()
+        brief = BriefDocument(originalRequest: "", objective: "", workspacePath: "")
+        request = ""
+        fields = PacketFields(question: "")
         stage = .draft
         showStructuredBrief = false
+        showBriefDetails = false
+    }
+
+    @discardableResult
+    func setWorkspace(_ rawPath: String) -> Bool {
+        guard !locked else { return false }
+        guard let path = try? canonicalWorkspace(rawPath) else { failure = .scope; return false }
+        if path != brief.workspacePath {
+            clearFolderExecutionState()
+            brief = BriefDocument(originalRequest: "", objective: "", workspacePath: path)
+            request = ""
+            fields = PacketFields(question: "")
+            stage = .draft
+            showBriefDetails = false
+        }
+        failure = nil
+        return true
     }
 
     func select(model: Bool) {
+        guard !locked else { return }
         let panel = NSOpenPanel()
         panel.canChooseDirectories = !model
         panel.canChooseFiles = model
@@ -318,9 +491,7 @@ final class Workbench {
         if model {
             setModel(url.path)
         } else {
-            guard let path = try? canonicalWorkspace(url.path) else { failure = .scope; return }
-            brief.workspacePath = path
-            brief.allowedPaths.removeAll()
+            _ = setWorkspace(url.path)
         }
     }
 
@@ -339,9 +510,14 @@ final class Workbench {
     }
 
     func refresh() async {
-        guard health != nil, !starting else { return }
-        do { health = try await engine.health() }
-        catch {
+        guard !starting, !configuration.model.isEmpty else { return }
+        if health == nil {
+            guard await engine.isRunning else { return }
+        }
+        do {
+            health = try await engine.health()
+            if failure == .unavailable { failure = nil }
+        } catch {
             if !starting {
                 health = nil
                 failure = .unavailable
@@ -359,10 +535,14 @@ final class Workbench {
         messages.append(ChatMessage(role: .user, text: text, folderLabel: label))
         chatDraft = ""
         failure = nil
+        chatCancelled = false
         chatBusy = true
+        let folderGuidance = sandboxEnabled
+            ? "The user has attached folder \(workspaceShortPath) with Seatbelt sandbox enabled. Answer clearly; if they want verified file edits inside Seatbelt, remind them they can open Structured Brief and run a Step Check."
+            : "The user has attached folder \(workspaceShortPath) (Seatbelt sandbox is currently OFF). Answer clearly; if they want verified file edits, remind them they can open Structured Brief and run a Step Check."
         let system = brief.workspacePath.isEmpty
             ? "You are Genkan, a private local AI running completely offline on the user's Mac via qwen4-metal. Answer clearly, concisely, and honestly."
-            : "You are Genkan, a private local AI running completely offline on the user's Mac via qwen4-metal. The user has attached folder \(workspaceShortPath). Answer clearly; if they want verified file edits inside Seatbelt, remind them they can open Structured Brief and run a Step Check."
+            : "You are Genkan, a private local AI running completely offline on the user's Mac via qwen4-metal. \(folderGuidance)"
         let history = [(role: "system", content: system)] + messages.suffix(12).map {
             (role: $0.role == .user ? "user" : "assistant", content: $0.text)
         }
@@ -370,16 +550,29 @@ final class Workbench {
             defer { chatBusy = false }
             do {
                 let reply = try await engine.chat(messages: history)
-                messages.append(ChatMessage(role: .assistant, text: reply.trimmingCharacters(in: .whitespacesAndNewlines),
-                                            folderLabel: "Local Qwen4"))
+                if chatCancelled {
+                    await engine.waitUntilIdle()
+                    await refresh()
+                    failure = .cancelled
+                    return
+                }
                 await refresh()
+                let saved = (health?.turnSnapBytes ?? 0) > 0
+                let trimmed = reply.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    messages.append(ChatMessage(role: .assistant, text: trimmed,
+                                                folderLabel: "Local Qwen4", stateSaved: saved))
+                }
             } catch {
-                failure = error as? FailureBanner ?? .unavailable
+                await engine.waitUntilIdle()
+                await refresh()
+                failure = chatCancelled ? .cancelled : (error as? FailureBanner ?? .unavailable)
             }
         }
     }
 
     func prepareFolderTask(from prompt: String? = nil) {
+        guard !locked else { return }
         let seed = (prompt ?? chatDraft).trimmingCharacters(in: .whitespacesAndNewlines)
         if !seed.isEmpty { request = seed }
         else if request.isEmpty, let last = messages.last(where: { $0.role == .user }) { request = last.text }
@@ -392,27 +585,35 @@ final class Workbench {
     // MARK: - Structured Brief, Cloud Threshold & Seatbelt Agent
 
     func structure() {
-        let doc = PromptStructurer.manual(request, workspace: brief.workspacePath)
+        guard !locked else { return }
+        let workspace = brief.workspacePath
+        clearFolderExecutionState()
+        let doc = PromptStructurer.manual(request, workspace: workspace)
         brief = doc
         failure = nil
         stage = .ready
+        showBriefDetails = !doc.knownFacts.isEmpty || !doc.assumptions.isEmpty
         guard refine else { return }
         processing = true
         Task {
-            brief = await PromptStructurer.refine(doc) { [engine] in try await engine.ask($0) }
+            defer { processing = false }
+            let refined = await PromptStructurer.refine(doc) { [engine] in try await engine.ask($0) }
+            guard brief.workspacePath == workspace else { return }
+            brief = refined
+            if !refined.assumptions.isEmpty || !refined.knownFacts.isEmpty || !refined.openQuestions.isEmpty {
+                showBriefDetails = true
+            }
             if brief.objectiveSource != .inferred { failure = .offline }
-            processing = false
         }
     }
 
     func export() {
+        guard !locked else { return }
         clearPrivateState()
-        if !brief.exportPolicy.contains(kind), let first = PacketKind.allCases.first(where: brief.exportPolicy.contains) {
-            kind = first
-        }
         stage = .exporting
         mode = .threshold
-        fields = PacketFields(question: brief.objective, acceptanceCriteria: brief.acceptanceCriteria.joined(separator: "\n"))
+        fields = PacketFields(question: "")
+        syncThresholdFieldsFromBrief(overwrite: true)
         failure = nil
     }
 
@@ -467,14 +668,17 @@ final class Workbench {
     }
 
     func clearClipboard() {
-        pasteboard.clearIfOwned()
+        let cleared = pasteboard.clearIfOwned()
         copied = false
-        clipboardNotice = "Clipboard cleared"
+        clipboardNotice = cleared ? "Clipboard cleared" : "Clipboard already changed"
     }
 
     func reviewImport() {
+        guard !locked else { return }
         guard let job = job else { failure = .expired; return }
         do {
+            guard !brief.workspacePath.isEmpty,
+                  try canonicalWorkspace(brief.workspacePath) == job.workspace else { throw FailureBanner.scope }
             let proposal = try FrontierImportValidator.parseAndValidateImport(Data(incoming.utf8), job: job)
             plan = try FrontierImportValidator.compileLocalPlan(proposal, job: job)
             advisory = proposal.comments
@@ -486,17 +690,25 @@ final class Workbench {
     }
 
     func run() {
+        guard !locked else { return }
         failure = nil
         do {
-            if plan == nil {
-                let files = try FileRevision.capture(brief.allowedPaths, root: brief.workspacePath)
+            let currentWorkspace = try canonicalWorkspace(brief.workspacePath)
+            if let existing = plan {
+                guard try canonicalWorkspace(existing.workspace) == currentWorkspace else {
+                    throw FailureBanner.scope
+                }
+            } else {
+                let files = try FileRevision.capture(brief.allowedPaths, root: currentWorkspace)
                 guard let id = brief.verifyIDs.first, Verification.commands[id] != nil else { throw FailureBanner.invalid }
-                plan = CompiledLocalPlan(workspace: brief.workspacePath, files: files, verifyID: id)
+                plan = CompiledLocalPlan(workspace: currentWorkspace, files: files, verifyID: id)
             }
             guard let plan = plan, let script = Bundle.main.path(forResource: "q4m_agent", ofType: "py") else {
                 throw FailureBanner.unavailable
             }
             try plan.checkCurrent()
+            let useSandbox = sandboxEnabled
+            runSandboxed = useSandbox
             mode = .inside
             stage = .running
             events = []
@@ -505,7 +717,7 @@ final class Workbench {
             Task {
                 do {
                     outcome = try await engine.run(script: script, goal: brief.goal, plan: plan, budget: brief.budget,
-                                                   sandbox: sandboxEnabled) { event in
+                                                   sandbox: useSandbox) { event in
                         self.events.append(event)
                         if event.type == "approval.required" {
                             self.pending = event
@@ -526,6 +738,7 @@ final class Workbench {
                 pending = nil
                 updateDiff(plan)
                 stage = .reviewing
+                await refresh()
             }
         } catch {
             failure = error as? FailureBanner ?? .scope
@@ -566,6 +779,7 @@ final class Workbench {
 
     func stop() {
         pending = nil
+        if chatBusy { chatCancelled = true }
         if stage == .waitingApproval { stage = .running }
         Task { await engine.stop() }
     }

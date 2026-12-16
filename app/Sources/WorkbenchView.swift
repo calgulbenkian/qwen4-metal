@@ -53,12 +53,6 @@ struct WorkbenchView: View {
         }
         .font(.gkBody)
         .preferredColorScheme(model.theme.colorScheme)
-        .task {
-            while !Task.isCancelled {
-                await model.refresh()
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
-            }
-        }
     }
 
     // MARK: - Top Bar Controls
@@ -118,27 +112,22 @@ struct WorkbenchView: View {
 
     private var sealedPopoverContent: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(model.brief.workspacePath.isEmpty
-                 ? "Quiet Chat · No Folder Open"
-                 : (model.sandboxEnabled ? "Sealed Room · macOS Seatbelt Active" : "Seatbelt Sandbox Turned Off"))
+            Text(model.sealedPopoverTitle)
                 .font(.gkHeading)
                 .foregroundStyle(GenkanPalette.sumi)
 
-            if model.brief.workspacePath.isEmpty {
-                Text("Genkan is answering privately over 127.0.0.1 with zero folder write access and zero internet.")
-                    .font(.system(size: 12))
-                    .foregroundStyle(GenkanPalette.nezumi)
-            } else {
-                Text("Enforced by /usr/bin/sandbox-exec on every verified folder check:")
-                    .font(.system(size: 12))
-                    .foregroundStyle(GenkanPalette.nezumi)
+            Text(model.sealedPopoverLead)
+                .font(.system(size: 12))
+                .foregroundStyle(GenkanPalette.nezumi)
+
+            if !model.sealedPopoverBullets.isEmpty {
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("• One folder only: writes limited strictly to \(model.workspaceShortPath).")
-                    Text("• Outside network cut off: kernel blocks all sockets.")
-                    Text("• Doors shut: ~/.ssh, ~/.aws, ~/.gnupg, and Keychains unreadable.")
+                    ForEach(model.sealedPopoverBullets, id: \.self) { bullet in
+                        Text("• \(bullet)")
+                    }
                 }
                 .font(.system(size: 12))
-                .foregroundStyle(GenkanPalette.sumi)
+                .foregroundStyle(model.sandboxEnabled ? GenkanPalette.sumi : GenkanPalette.kitsune)
             }
 
             Divider().overlay(GenkanPalette.kumiko)
@@ -207,7 +196,7 @@ struct WorkbenchView: View {
                         .truncationMode(.middle)
                         .textSelection(.enabled)
 
-                    Text(folderSubtitle)
+                    Text(model.folderSubtitle)
                         .font(.system(size: 11))
                         .foregroundStyle(GenkanPalette.nezumi)
 
@@ -220,10 +209,11 @@ struct WorkbenchView: View {
 
                         if !model.brief.workspacePath.isEmpty {
                             Button(model.showStructuredBrief ? "Hide Brief" : "Brief") {
-                                model.mode = .inside
+                                model.switchMode(.inside)
                                 model.showStructuredBrief.toggle()
                             }
                             .buttonStyle(GenkanSecondaryButtonStyle())
+                            .disabled(model.inFlight && model.mode != .inside)
                         }
                     }
                     .padding(.top, 2)
@@ -250,14 +240,6 @@ struct WorkbenchView: View {
         .padding(.vertical, 14)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background(GenkanPalette.washi)
-    }
-
-    private var folderSubtitle: String {
-        if model.brief.workspacePath.isEmpty { return "Private offline chat inside Mac" }
-        let fileCount = model.brief.allowedPaths.count
-        let verify = model.brief.verifyIDs.first ?? "text"
-        if fileCount == 0 { return "Sealed folder · Select files in Brief" }
-        return "\(fileCount) \(fileCount == 1 ? "file" : "files") in scope · \(verify)"
     }
 
     private func sidebarRow(_ title: String, shortcut: String, active: Bool, action: @escaping () -> Void) -> some View {
@@ -391,7 +373,7 @@ struct WorkbenchView: View {
                 Spacer()
                 Text(msg.role == .user
                      ? (msg.folderLabel ?? "Inside Mac")
-                     : (model.health?.turnSnapBytes ?? 0 > 0 ? "State saved · Instant resume" : "Inside only · 127.0.0.1"))
+                     : (msg.stateSaved ? "State saved · 127.0.0.1" : "Inside only · 127.0.0.1"))
                     .font(.gkCode)
                     .foregroundStyle(GenkanPalette.nezumi)
             }
@@ -465,7 +447,9 @@ struct WorkbenchView: View {
                     Text("Structured Folder Brief")
                         .font(.gkHeading)
                         .foregroundStyle(GenkanPalette.sumi)
-                    Text("Optional multi-step guardrails for verified edits inside Seatbelt.")
+                    Text(model.sandboxEnabled
+                         ? "Optional multi-step guardrails for verified edits inside Seatbelt."
+                         : "Optional multi-step guardrails for verified folder edits (Seatbelt OFF).")
                         .font(.system(size: 11.5))
                         .foregroundStyle(GenkanPalette.nezumi)
                 }
@@ -553,13 +537,25 @@ struct WorkbenchView: View {
                             .font(.system(size: 12))
                         Stepper("Checks: \(model.brief.budget.maxCommands)", value: $model.brief.budget.maxCommands, in: 1...12)
                             .font(.system(size: 12))
+                        Stepper("Timeout: \(model.brief.budget.timeoutSeconds) s", value: $model.brief.budget.timeoutSeconds, in: 30...600, step: 30)
+                            .font(.system(size: 12))
                     }
 
-                    DisclosureGroup("Deliverables, assumptions & export policy") {
+                    DisclosureGroup(
+                        model.brief.assumptions.isEmpty
+                            ? "Deliverables, facts, assumptions & export policy"
+                            : "Deliverables, facts & assumptions (\(model.brief.assumptions.count) active) & export policy",
+                        isExpanded: $model.showBriefDetails
+                    ) {
                         VStack(alignment: .leading, spacing: 8) {
                             briefLinesField("Deliverables", $model.brief.deliverables, mono: false)
+                            briefFactsField("Known facts (sent to agent)", $model.brief.knownFacts)
+                            briefFactsField("Assumptions (sent to agent; edit or clear before running)", $model.brief.assumptions)
                             briefLinesField("Acceptance criteria", $model.brief.acceptanceCriteria, mono: false)
                             briefLinesField("Forbidden actions", $model.brief.forbiddenActions, mono: false)
+                            if !model.brief.openQuestions.isEmpty {
+                                briefLinesField("Open questions (advisory only; not sent to agent)", $model.brief.openQuestions, mono: false)
+                            }
                             ForEach(PacketKind.allCases, id: \.self) { kind in
                                 Toggle(kind.rawValue, isOn: Binding(
                                     get: { model.brief.exportPolicy.contains(kind) },
@@ -609,16 +605,38 @@ struct WorkbenchView: View {
         }
     }
 
+    private func briefFactsField(_ label: String, _ binding: Binding<[BriefFact]>) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(GenkanPalette.nezumi)
+            TextField(label, text: Binding(
+                get: { binding.wrappedValue.map(\.text).joined(separator: "\n") },
+                set: { raw in
+                    let existing = Dictionary(binding.wrappedValue.map { ($0.text, $0.provenance) },
+                                              uniquingKeysWith: { first, _ in first })
+                    binding.wrappedValue = raw.components(separatedBy: "\n")
+                        .map { $0.trimmingCharacters(in: .whitespaces) }
+                        .filter { !$0.isEmpty }
+                        .map { BriefFact(text: $0, provenance: existing[$0] ?? .confirmed) }
+                }
+            ), axis: .vertical)
+            .lineLimit(1...5)
+            .font(.gkBody)
+            .textFieldStyle(.roundedBorder)
+        }
+    }
+
     // MARK: - Step Check Approval & Diff Card
 
     private var folderActivityCard: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                Text(stepCheckHeadline)
+                Text(model.stepCheckHeadline)
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(GenkanPalette.sumi)
                 Spacer()
-                Text(stepCheckBadge)
+                Text(model.stepCheckBadge)
                     .font(.gkCode.weight(.semibold))
                     .foregroundStyle(stepCheckBadgeColor)
             }
@@ -632,26 +650,28 @@ struct WorkbenchView: View {
                 if let event = model.pending {
                     let paths = model.plan?.files.keys.sorted { $0.utf8.lexicographicallyPrecedes($1.utf8) } ?? []
                     let index = event.data.fileIndex ?? -1
+                    let targetFolder = Workbench.shortPath(model.plan?.workspace ?? model.brief.workspacePath)
                     if event.data.tool == "run_verify" {
-                        Text("Run local check \(model.plan?.verifyID ?? "") on your reviewed files inside Seatbelt.")
+                        Text(model.effectiveRunSandboxed
+                             ? "Run local check \(model.plan?.verifyID ?? "") on your reviewed files inside Seatbelt."
+                             : "Run local check \(model.plan?.verifyID ?? "") on your reviewed files (Seatbelt OFF).")
                             .font(.gkBody)
                             .foregroundStyle(GenkanPalette.sumi)
                     } else if paths.indices.contains(index) {
-                        Text("\(event.data.tool == "write_file" ? "Create or replace" : "Edit") \(paths[index]) on disk inside \(model.workspaceShortPath).")
+                        Text("\(event.data.tool == "write_file" ? "Create or replace" : "Edit") \(paths[index]) on disk inside \(targetFolder).")
                             .font(.gkBody)
                             .foregroundStyle(GenkanPalette.sumi)
                     }
                 } else if model.inFlight {
                     HStack(spacing: 8) {
                         ProgressView().controlSize(.small)
-                        Text(model.events.last?.descriptionText ?? "Working inside your sealed folder…")
+                        Text(model.events.last?.descriptionText
+                             ?? (model.effectiveRunSandboxed ? "Working inside your sealed folder…" : "Working in folder (Seatbelt OFF)…"))
                             .font(.gkBody)
                             .foregroundStyle(GenkanPalette.sumi)
                     }
                 } else {
-                    Text(model.outcome == "verified" && model.failure == nil
-                         ? "Verified inside Seatbelt — all requested checks passed."
-                         : "Run finished with status: \(model.outcome.isEmpty ? "incomplete" : model.outcome). Review any partial changes below.")
+                    Text(model.stepCheckSummaryText)
                         .font(.gkBody)
                         .foregroundStyle(GenkanPalette.sumi)
                 }
@@ -715,7 +735,7 @@ struct WorkbenchView: View {
 
             if model.stage == .waitingApproval {
                 Rectangle().fill(GenkanPalette.kumiko).frame(height: 1)
-                Text("Disk writes cannot be undone automatically. Approving applies this exact change and runs your local check inside Seatbelt.")
+                Text(model.stepCheckApprovalNotice)
                     .font(.system(size: 11.5))
                     .foregroundStyle(GenkanPalette.nezumi)
                     .padding(.horizontal, 12)
@@ -728,32 +748,10 @@ struct WorkbenchView: View {
         .overlay(RoundedRectangle(cornerRadius: GenkanMetrics.radiusPane).stroke(GenkanPalette.kumiko, lineWidth: 1))
     }
 
-    private var stepCheckHeadline: String {
-        if let event = model.pending {
-            let paths = model.plan?.files.keys.sorted { $0.utf8.lexicographicallyPrecedes($1.utf8) } ?? []
-            let index = event.data.fileIndex ?? -1
-            if event.data.tool == "run_verify" {
-                return "Step check · Run \(model.plan?.verifyID ?? "check")?"
-            } else if paths.indices.contains(index) {
-                return "Step check · Edit \(paths[index])?"
-            }
-            return "Step check · Confirm local action?"
-        }
-        if model.stage == .running { return "Working inside sealed folder" }
-        return model.outcome == "verified" ? "Verified inside folder" : "Folder run summary"
-    }
-
-    private var stepCheckBadge: String {
-        if model.stage == .waitingApproval { return "Waiting for you" }
-        if model.stage == .running { return "Seatbelt active" }
-        if model.outcome == "verified" { return "Verified" }
-        return model.outcome.isEmpty ? "Finished" : model.outcome
-    }
-
     private var stepCheckBadgeColor: Color {
         if model.stage == .waitingApproval { return GenkanPalette.kitsune }
-        if model.outcome == "verified" { return GenkanPalette.matu }
-        if model.stage == .running { return GenkanPalette.seiji }
+        if model.stage == .running { return model.effectiveRunSandboxed ? GenkanPalette.seiji : GenkanPalette.kitsune }
+        if model.outcome == "verified" { return model.effectiveRunSandboxed ? GenkanPalette.matu : GenkanPalette.kitsune }
         return GenkanPalette.nezumi
     }
 
@@ -882,7 +880,7 @@ struct WorkbenchView: View {
                             Text("Clean for the outside")
                                 .font(.gkDisplay(16))
                                 .foregroundStyle(GenkanPalette.sumi)
-                            Text("Manual copy only — nothing crosses until you carry it out.")
+                            Text("Manual copy only. Nothing crosses until you carry it out.")
                                 .font(.system(size: 11.5))
                                 .foregroundStyle(GenkanPalette.nezumi)
                         }
@@ -1022,6 +1020,12 @@ struct WorkbenchView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(GenkanPalette.shiro)
         }
+        .onChange(of: model.fields) { _, _ in model.invalidatePacketPreview() }
+        .onChange(of: model.kind) { _, _ in model.invalidatePacketPreview() }
+        .onChange(of: model.people) { _, _ in model.invalidatePacketPreview() }
+        .onChange(of: model.entities) { _, _ in model.invalidatePacketPreview() }
+        .onChange(of: model.hosts) { _, _ in model.invalidatePacketPreview() }
+        .onChange(of: model.semantic) { _, _ in model.invalidatePacketPreview() }
     }
 
     private var thresholdStatusBadge: String {
@@ -1091,9 +1095,9 @@ struct WorkbenchView: View {
 
     private var footerBar: some View {
         HStack(spacing: 12) {
-            Text("Inside only · No network")
+            Text(model.footerIsolationText)
                 .font(.gkFooter)
-                .foregroundStyle(GenkanPalette.nezumi)
+                .foregroundStyle(model.sandboxEnabled ? GenkanPalette.nezumi : GenkanPalette.kitsune)
             Spacer()
             Text(model.footerMemorySummary)
                 .font(.gkFooter)
@@ -1128,7 +1132,7 @@ struct WorkbenchView: View {
         let message: String
         switch failure {
         case .stale:
-            message = "Folder changed on disk — refresh before stepping forward."
+            message = "Folder changed on disk. Refresh before stepping forward."
         case .unresolved:
             message = "Paused at the threshold: unresolved or ambiguous spans found. Revise before copying out."
         default:
@@ -1209,8 +1213,8 @@ struct WorkbenchView: View {
 
                     ramBarView
 
-                    inspectorKV("Memory inside", model.health?.loaded == true ? model.health!.gpuResidentBytes.gbClean : "0 GB")
-                    inspectorKV("Lookup table RAM", model.health.map { $0.engramCacheBytes == 0 ? "0 GB" : $0.engramCacheBytes.gbClean } ?? "0 GB",
+                    inspectorKV("Memory inside", model.health?.loaded == true ? model.health!.gpuResidentBytes.gbClean : "0 GiB")
+                    inspectorKV("Lookup table RAM", model.health.map { $0.engramCacheBytes == 0 ? "0 GiB" : $0.engramCacheBytes.gbClean } ?? "0 GiB",
                                 valueColor: GenkanPalette.matu)
                     if let h = model.health {
                         inspectorKV("Free for other apps", h.hostAvailableRamBytes.gbClean)
@@ -1389,7 +1393,8 @@ struct WorkbenchView: View {
 extension AgentEvent {
     var descriptionText: String {
         switch type {
-        case "run.started": return "Agent started inside sealed folder"
+        case "run.started":
+            return data.sandbox == false ? "Agent started in folder (Seatbelt OFF)" : "Agent started inside sealed folder"
         case "plan.ready": return "Local plan validated"
         case "task.started": return "Working on the brief"
         case "model.finished": return "Local Qwen4 completed turn \(data.turn ?? 0)"

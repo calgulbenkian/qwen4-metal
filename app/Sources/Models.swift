@@ -45,6 +45,21 @@ struct BriefDocument {
         lines.append("Acceptance: " + acceptanceCriteria.joined(separator: ", "))
         return lines.joined(separator: "\n")
     }
+
+    var thresholdInvariants: String {
+        var parts = [String]()
+        let forbidden = forbiddenActions.filter { !$0.isEmpty }
+        if !forbidden.isEmpty { parts.append("Forbidden: " + forbidden.joined(separator: ", ")) }
+        let facts = knownFacts.map(\.text).filter { !$0.isEmpty }
+        if !facts.isEmpty { parts.append("Facts: " + facts.joined(separator: ", ")) }
+        let assume = assumptions.map(\.text).filter { !$0.isEmpty }
+        if !assume.isEmpty { parts.append("Assumptions: " + assume.joined(separator: ", ")) }
+        return parts.joined(separator: "\n")
+    }
+
+    var thresholdDeliverables: String {
+        deliverables.filter { !$0.isEmpty }.joined(separator: "\n")
+    }
 }
 
 enum HostProfileSpec: String, CaseIterable, Codable {
@@ -147,13 +162,16 @@ struct ChatMessage: Identifiable, Equatable {
     let text: String
     let timestamp: Date
     let folderLabel: String?
+    let stateSaved: Bool
 
-    init(id: UUID = UUID(), role: Role, text: String, timestamp: Date = Date(), folderLabel: String? = nil) {
+    init(id: UUID = UUID(), role: Role, text: String, timestamp: Date = Date(),
+         folderLabel: String? = nil, stateSaved: Bool = false) {
         self.id = id
         self.role = role
         self.text = text
         self.timestamp = timestamp
         self.folderLabel = folderLabel
+        self.stateSaved = stateSaved
     }
 }
 
@@ -196,7 +214,7 @@ extension HealthSnapshot {
 
 extension UInt64 {
     var gib: String { String(format: "%.2f GiB", Double(self) / 1073741824) }
-    var gbClean: String { String(format: "%.1f GB", Double(self) / 1073741824) }
+    var gbClean: String { String(format: "%.1f GiB", Double(self) / 1073741824) }
 }
 
 enum WorkbenchStage: String {
@@ -206,6 +224,7 @@ enum WorkbenchStage: String {
 
 enum FailureBanner: String, Error {
     case unauthorized = "Engine authentication refused."
+    case badRequest = "Request rejected by local engine (check prompt length or format)."
     case memory = "Model admission refused (503). Check free RAM and model compatibility."
     case unavailable = "Engine unavailable or stopped. Start a local engine."
     case busy = "Engine busy (409). Wait for the current operation."

@@ -56,14 +56,14 @@ Built-in `--profile` guardrails: `macbook` and `studio` default to `max_ctx = 32
 - `GET /health` reports `kv_cache`, `engram_type`, `ple_external`, Engram LRU counters, speculative counters, adaptive flags (`spec_adaptive_ngram`, `spec_cost_adaptive`), and `turn_snap` limits.
 - **Inherited-FD control hooks:** `--port 0 --ready-fd N` emits one JSON readiness line on FD `N` after `listen()`; `--auth-token-fd N` enforces constant-time Bearer auth across all routes without placing secrets in `argv`; `POST /api/tokenize` counts tokens without mutating chat state; `POST /api/stop` cancels active generations cleanly.
 
-## Native SwiftUI workbench (`Qwen4 Metal.app`)
+## Native SwiftUI workbench (`Genkan.app`)
 
-`app/` builds a self-contained macOS SwiftUI app (`build/Qwen4 Metal.app`, Swift 5, zero third-party packages, zero Xcode.app requirement) with a stock-CLT geometric `AppIcon.icns` and strict ad-hoc `codesign`:
+`app/` builds **Genkan** (`build/Genkan.app`, powered by `qwen4-metal`), a self-contained macOS SwiftUI app (Swift 5, zero third-party packages, zero Xcode.app requirement) with a stock-CLT *agari-kamachi* `AppIcon.icns`, bundled `GenkanKamachi` display fonts, live Menu Bar companion, and strict ad-hoc `codesign`:
 
 ```sh
 make app
 make test-app
-open "build/Qwen4 Metal.app"
+open "build/Genkan.app"
 ```
 
 - **Local engine.** The app discovers primary GGUFs separately from external Engram tables. It defaults to NVFP4, adaptive N-gram 6, and zero persistent Engram cache. Changing the context, batch size, KV format, speculation, cache, checkpoint limit or external table restarts the lazy server. Hybrid mode falls back to N-gram when the GGUF has no MTP layer. Live context shows the active mode.
@@ -84,7 +84,7 @@ python3 tools/q4m_agent.py --workspace /path/to/repo \
 ```
 
 - **Descriptor-relative Workspace Broker (`tools/q4m_broker.py`):** traverses paths relative to a held `dir_fd` with `O_NOFOLLOW`, rejecting symlinks, hardlinks, FIFOs, binaries, and `.git/`, tracking per-file revisions, and replacing files atomically.
-- **Verified execution and macOS Seatbelt (`--sandbox`):** arbitrary shell execution (`--allow-unsafe-shell`) is off by default; only locally registered `verify_id` commands run with `shell=False`, sanitized environments, bounded streaming output, and process-group cancellation. On macOS, `--sandbox` wraps commands in `/usr/bin/sandbox-exec`, blocking network access, limiting writes to the workspace and temp directory, and denying both reads and writes on selected credential paths (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config`, Keychains), failing closed if Seatbelt cannot initialize. (`Qwen4 Metal.app` enables `--sandbox` by default; CLI invocations default to off unless `--sandbox` is passed.)
+- **Verified execution and macOS Seatbelt (`--sandbox`):** arbitrary shell execution (`--allow-unsafe-shell`) is off by default; only locally registered `verify_id` commands run with `shell=False`, sanitized environments, bounded streaming output, and process-group cancellation. On macOS, `--sandbox` wraps commands in `/usr/bin/sandbox-exec`, blocking network access, limiting writes to the workspace and temp directory, and denying both reads and writes on selected credential paths (`~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.config`, Keychains), failing closed if Seatbelt cannot initialize. (`Genkan.app` enables `--sandbox` by default; CLI invocations default to off unless `--sandbox` is passed.)
 - **Predictive compaction and control:** counts exact tokens via `/api/tokenize` before each turn, compacts history into controller-owned state under context or snapshot pressure, and supports `--goal-stdin`, `--no-disk-artifacts`, `--events-jsonl`, `--control-fd`, and `--require-approval`.
 
 ## Build, test, and arXiv bundle
@@ -92,7 +92,7 @@ python3 tools/q4m_agent.py --workspace /path/to/repo \
 ```sh
 make clean && make
 make app
-make test          # 15 C++ suites (209,562-209,563 assertions), 229 Swift checks, 37 Python tests, check-no-mmap, check-headers
+make test          # 15 C++ suites (209,562-209,563 assertions), 268 Swift checks, 37 Python tests, check-no-mmap, check-headers
 make arxiv         # validates benchmarks/results/* and builds deterministic build/qwen4-metal-arxiv.tar.gz
 ```
 
