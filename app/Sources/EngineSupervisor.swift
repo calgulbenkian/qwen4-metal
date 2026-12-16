@@ -171,6 +171,7 @@ actor EngineSupervisor {
     private var generating = false
 
     var agentPID: pid_t? { agent?.pid }
+    var isRunning: Bool { engine?.running == true }
 
     @discardableResult
     func start(_ settings: EngineConfiguration) throws -> Ready {
@@ -234,6 +235,7 @@ actor EngineSupervisor {
               let http = response as? HTTPURLResponse else { throw FailureBanner.unavailable }
         switch http.statusCode {
         case 200: return bytes
+        case 400: throw FailureBanner.badRequest
         case 409: throw FailureBanner.busy
         case 503: throw FailureBanner.memory
         case 401: throw FailureBanner.unauthorized
@@ -258,22 +260,53 @@ actor EngineSupervisor {
         _ = try await request(.unload, [:])
     }
 
+    private struct ChatResponse: Decodable {
+        struct Choice: Decodable {
+            struct Message: Decodable { let content: String }
+            let message: Message
+        }
+        let choices: [Choice]
+    }
+
     func ask(_ prompt: String) async throws -> String {
+        try await complete(messages: [["role": "user", "content": prompt]], maxTokens: 1024, temperature: 0)
+    }
+
+    func chat(messages: [(role: String, content: String)]) async throws -> String {
+        let payload = messages.map { ["role": $0.role, "content": $0.content] }
+        return try await complete(messages: payload, maxTokens: 1024, temperature: 0.2)
+    }
+
+    func wake() async throws {
+        _ = try await complete(messages: [["role": "user", "content": "."]], maxTokens: 1, temperature: 0)
+    }
+
+    private func complete(messages: [[String: String]], maxTokens: Int, temperature: Double) async throws -> String {
         guard !generating, agent == nil else { throw FailureBanner.busy }
         generating = true
         let current = session
         defer { if current === session { generating = false } }
-        let bytes = try await request(.chat, ["messages": [["role": "user", "content": prompt]],
-                                              "stream": false, "think": false, "max_tokens": 1024, "temperature": 0])
-        struct Response: Decodable {
-            struct Choice: Decodable {
-                struct Message: Decodable { let content: String }
-                let message: Message
-            }
-            let choices: [Choice]
+        let bytes: Data
+        do {
+            bytes = try await request(.chat, ["messages": messages, "stream": false, "think": false,
+                                              "max_tokens": maxTokens, "temperature": temperature])
+        } catch {
+            await stopActiveGeneration(expectedSession: current)
+            throw error
         }
-        guard let reply = try JSONDecoder().decode(Response.self, from: bytes).choices.first else { throw FailureBanner.invalid }
+        guard let reply = try JSONDecoder().decode(ChatResponse.self, from: bytes).choices.first else {
+            throw FailureBanner.invalid
+        }
         return reply.message.content
+    }
+
+    func waitUntilIdle(timeoutSeconds: Double = 5.0) async {
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while Date() < deadline {
+            guard let h = try? await health() else { return }
+            if !h.busy { return }
+            try? await Task.sleep(nanoseconds: 150_000_000)
+        }
     }
 
     func decide(id: String, approve: Bool) throws {

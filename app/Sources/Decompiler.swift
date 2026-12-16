@@ -90,7 +90,7 @@ struct SemanticFinding: Decodable {
     }
 }
 
-struct PacketFields {
+struct PacketFields: Equatable {
     var question: String
     var minimalContext = ""
     var publicInterfaces = ""
@@ -129,7 +129,8 @@ final class DecompileJob {
         workspace = try canonicalWorkspace(brief.workspacePath)
         var local = scanner
         local.workspace = workspace
-        local.files = brief.allowedPaths.isEmpty ? [:] : try FileRevision.capture(brief.allowedPaths, root: workspace)
+        let paths = brief.normalizedAllowedPaths
+        local.files = paths.isEmpty ? [:] : try FileRevision.capture(paths, root: workspace)
         self.scanner = local
         policy = brief.exportPolicy
         trusted = Set(brief.verifyIDs).intersection(Verification.commands.keys)
@@ -342,9 +343,12 @@ final class PasteboardController {
         try job.approve(packets)
     }
 
-    func clearIfOwned() {
-        if let count = owned, count == NSPasteboard.general.changeCount { NSPasteboard.general.clearContents() }
-        owned = nil
+    @discardableResult
+    func clearIfOwned() -> Bool {
+        defer { owned = nil }
+        guard let count = owned, count == NSPasteboard.general.changeCount else { return false }
+        NSPasteboard.general.clearContents()
+        return true
     }
 }
 

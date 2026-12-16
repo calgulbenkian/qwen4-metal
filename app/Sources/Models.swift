@@ -34,16 +34,56 @@ struct BriefDocument {
     var budget = Budget()
     var exportPolicy = Set(PacketKind.allCases)
 
+    var normalizedAllowedPaths: [String] {
+        allowedPaths.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+
+    var normalizedDeliverables: [String] {
+        deliverables.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+
+    var normalizedForbiddenActions: [String] {
+        forbiddenActions.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+
+    var normalizedAcceptanceCriteria: [String] {
+        acceptanceCriteria.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+
+    var normalizedKnownFactTexts: [String] {
+        knownFacts.map { $0.text.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+
+    var normalizedAssumptionTexts: [String] {
+        assumptions.map { $0.text.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+
+    var normalizedOpenQuestions: [String] {
+        openQuestions.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+
     var goal: String {
-        let factTexts = knownFacts.map { $0.text }
-        let assumptionTexts = assumptions.map { $0.text }
         var lines: [String] = [objective]
-        lines.append("Deliverables: " + deliverables.joined(separator: ", "))
-        lines.append("Forbidden: " + forbiddenActions.joined(separator: ", "))
-        lines.append("Facts: " + factTexts.joined(separator: ", "))
-        lines.append("Assumptions: " + assumptionTexts.joined(separator: ", "))
-        lines.append("Acceptance: " + acceptanceCriteria.joined(separator: ", "))
+        lines.append("Deliverables: " + normalizedDeliverables.joined(separator: ", "))
+        lines.append("Forbidden: " + normalizedForbiddenActions.joined(separator: ", "))
+        lines.append("Facts: " + normalizedKnownFactTexts.joined(separator: ", "))
+        lines.append("Assumptions: " + normalizedAssumptionTexts.joined(separator: ", "))
+        lines.append("Acceptance: " + normalizedAcceptanceCriteria.joined(separator: ", "))
         return lines.joined(separator: "\n")
+    }
+
+    var thresholdInvariants: String {
+        var parts = [String]()
+        if !normalizedForbiddenActions.isEmpty { parts.append("Forbidden: " + normalizedForbiddenActions.joined(separator: ", ")) }
+        if !normalizedKnownFactTexts.isEmpty { parts.append("Facts: " + normalizedKnownFactTexts.joined(separator: ", ")) }
+        if !normalizedAssumptionTexts.isEmpty { parts.append("Assumptions: " + normalizedAssumptionTexts.joined(separator: ", ")) }
+        if !normalizedOpenQuestions.isEmpty { parts.append("Open questions: " + normalizedOpenQuestions.joined(separator: ", ")) }
+        parts.append("Execution budget: \(budget.maxTurns) turns, \(budget.maxCommands) checks, \(budget.timeoutSeconds)s command timeout")
+        return parts.joined(separator: "\n")
+    }
+
+    var thresholdDeliverables: String {
+        normalizedDeliverables.joined(separator: "\n")
     }
 }
 
@@ -131,6 +171,77 @@ enum AppAppearanceTheme: String, CaseIterable {
     case snowCountry = "Snow Country", cedarDark = "Cedar Dark", tottoriSlate = "Tottori Slate"
 }
 
+enum GenkanMode: String, CaseIterable {
+    case inside = "Work Inside"
+    case threshold = "Cloud Threshold"
+}
+
+enum GenkanMarkState: Equatable {
+    case sealed, asleep, passthrough
+}
+
+struct ChatMessage: Identifiable, Equatable {
+    enum Role: String { case user, assistant }
+    let id: UUID
+    let role: Role
+    let text: String
+    let timestamp: Date
+    let folderLabel: String?
+    let stateSaved: Bool
+
+    init(id: UUID = UUID(), role: Role, text: String, timestamp: Date = Date(),
+         folderLabel: String? = nil, stateSaved: Bool = false) {
+        self.id = id
+        self.role = role
+        self.text = text
+        self.timestamp = timestamp
+        self.folderLabel = folderLabel
+        self.stateSaved = stateSaved
+    }
+}
+
+struct ThresholdReceipt: Equatable {
+    let paths: Int
+    let hosts: Int
+    let people: Int
+    let companies: Int
+    let emails: Int
+    let secrets: Int
+
+    var total: Int { paths + hosts + people + companies + emails + secrets }
+
+    func summary(semanticReviewed: Bool) -> String {
+        var parts = [String]()
+        if paths > 0 { parts.append("\(paths) \(paths == 1 ? "path" : "paths")") }
+        if hosts > 0 { parts.append("\(hosts) \(hosts == 1 ? "host" : "hosts")") }
+        if people > 0 { parts.append("\(people) \(people == 1 ? "person" : "people")") }
+        if companies > 0 { parts.append("\(companies) \(companies == 1 ? "company" : "companies")") }
+        if emails > 0 { parts.append("\(emails) \(emails == 1 ? "email" : "emails")") }
+        let items = parts.isEmpty ? "0 private names" : parts.joined(separator: ", ")
+        let secretPart = secrets > 0
+            ? "\(secrets) \(secrets == 1 ? "secret" : "secrets") stripped"
+            : "0 secrets"
+        let mode = semanticReviewed ? "Deterministic + local Qwen4" : "Deterministic"
+        return "Left at the step: \(items) · \(secretPart) · \(mode)"
+    }
+}
+
+extension HealthSnapshot {
+    var profileDisplay: String {
+        switch profile {
+        case "m1-32gb": return "32 GiB Mac"
+        case "macbook": return "MacBook Pro"
+        case "studio": return "Mac Studio"
+        default: return profile
+        }
+    }
+}
+
+extension UInt64 {
+    var gib: String { String(format: "%.2f GiB", Double(self) / 1073741824) }
+    var gbClean: String { String(format: "%.1f GiB", Double(self) / 1073741824) }
+}
+
 enum WorkbenchStage: String {
     case draft = "Draft", ready = "Ready", running = "Running", waitingApproval = "Waiting for approval"
     case reviewing = "Reviewing", exporting = "Exporting", importing = "Importing", complete = "Complete", error = "Error"
@@ -138,6 +249,7 @@ enum WorkbenchStage: String {
 
 enum FailureBanner: String, Error {
     case unauthorized = "Engine authentication refused."
+    case badRequest = "Request rejected by local engine (check prompt length or format)."
     case memory = "Model admission refused (503). Check free RAM and model compatibility."
     case unavailable = "Engine unavailable or stopped. Start a local engine."
     case busy = "Engine busy (409). Wait for the current operation."
