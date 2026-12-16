@@ -34,6 +34,11 @@ final class Workbench {
     var chatDraft = ""
     var showStructuredBrief = false
     var showBriefDetails = false
+    // Keep view disclosure/popover flags on @Observable Workbench rather than @State:
+    // macOS 26 stock Command Line Tools (without Xcode.app) omit SwiftUIMacros.StateMacro.
+    var showSealedPopover = false
+    var showOptionalThresholdFields = false
+    var showAdvancedEngine = false
 
     // Structured local folder brief & Seatbelt execution state
     var request = ""
@@ -458,6 +463,9 @@ final class Workbench {
         chatDraft = ""
         showStructuredBrief = false
         showBriefDetails = false
+        showSealedPopover = false
+        showOptionalThresholdFields = false
+        showAdvancedEngine = false
         request = ""
         fields = PacketFields(question: "")
         brief = BriefDocument(originalRequest: "", objective: "", workspacePath: "")
@@ -475,6 +483,9 @@ final class Workbench {
         stage = .draft
         showStructuredBrief = false
         showBriefDetails = false
+        showSealedPopover = false
+        showOptionalThresholdFields = false
+        showAdvancedEngine = false
     }
 
     @discardableResult
