@@ -275,17 +275,24 @@ void http_protocol() {
     r = post(v1, extension + "}");
     CHECK(s7_cached(r) == turn && jstr(jpath(r.json, {"usage", "prompt_tokens_details","snapshot_status"})) == "turn_snap_hit");
     const std::string chat = "{\"message\":\"" + tags + "\"}";
-    auto chat_count = [&] {
-        const auto resp = post("/api/chat", chat);
+    auto chat_count_body = [&](const std::string& body) {
+        const auto resp = post("/api/chat", body);
         CHECK(resp.status == 200);
         const auto pos = resp.body.find("data: ");
         json::Value data;
         CHECK(pos != std::string::npos && json::parse(resp.body.substr(pos+6, resp.body.find('\n',pos)-pos-6), &data, &err));
         return jnum(data.find("prompt_tokens"));
     };
-    CHECK(chat_count() == count(std::vector<ChatMessage>{{"user", tags}}, true));
+    CHECK(chat_count_body(chat) == count(std::vector<ChatMessage>{{"user", tags}}, true));
     CHECK(format_chat_turn_continuation_segments(tags, Effort::Low, false, &segs, &err));
-    CHECK(chat_count() == encode(segs).size() + 1); // previous sampled im_end
+    CHECK(chat_count_body(chat) == encode(segs).size() + 1); // previous sampled im_end
+    // Changing reasoning_effort mid-conversation resets /api/chat so the effort system turn updates.
+    fmt.reasoning_effort = Effort::XHigh;
+    fmt.preserve_thinking = true;
+    const std::string chat_xhigh = "{\"message\":\"" + tags + "\",\"reasoning_effort\":\"xhigh\"}";
+    CHECK(chat_count_body(chat_xhigh) == count(std::vector<ChatMessage>{{"user", tags}}, true));
+    CHECK(format_chat_turn_continuation_segments(tags, Effort::XHigh, false, &segs, &err));
+    CHECK(chat_count_body(chat_xhigh) == encode(segs).size() + 1);
     srv.stop();
     g_s7_force.set({});
 }

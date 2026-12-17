@@ -719,6 +719,7 @@ struct Server::Impl {
         bool fresh = true;
         int32_t last = -1;  // sampled but not fed (stop token or truncation); -1 if none
         std::string system;
+        ReasoningEffort effort = ReasoningEffort::Unspecified;
         std::vector<int32_t> ngram_ring;
 
         void remember(std::span<const int32_t> tokens) {
@@ -1648,10 +1649,11 @@ struct Server::Impl {
         invalidate_reuse(false);
         turn_snap.clear();
 
-        if (reset || conv.fresh || conv.system != system) {
+        if (reset || conv.fresh || conv.system != system || conv.effort != fmt.reasoning_effort) {
             if (!eng.reset_state(&err)) return send_error(fd, 500, "reset failed: " + err);
             conv = Conv();
             conv.system = system;
+            conv.effort = fmt.reasoning_effort;
         }
         std::vector<int32_t> ids;
         if (!(conv.fresh ? encode_fresh(system, message, fmt, &ids, &err)
@@ -1664,6 +1666,7 @@ struct Server::Impl {
                 if (!eng.reset_state(&err)) return send_error(fd, 500, "reset failed: " + err);
                 conv = Conv();
                 conv.system = system;
+                conv.effort = fmt.reasoning_effort;
                 auto_reset = true;
                 log("chat: context full; conversation reset and turn retried");
                 if (!encode_fresh(system, message, fmt, &ids, &err)) return send_error(fd, 400, "encode failed: " + err);
@@ -1717,6 +1720,7 @@ struct Server::Impl {
             conv.fresh = false;
             conv.last = res.last;
             conv.system = system;
+            conv.effort = fmt.reasoning_effort;
             if (spec.enabled()) {
                 conv.remember(ids);
                 conv.remember(res.fed_ids);

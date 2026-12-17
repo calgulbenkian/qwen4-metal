@@ -331,7 +331,7 @@ button.apply { margin-top: 8px; font-size: 12px; padding: 4px 10px; }
         var limit = ctxFull ? 'context limit' : 'max_tokens limit';
         if (split(t.text, t.think).open) {
           cut = 'Stopped at ' + limit + ' during Reasoning (before final answer) — ' +
-            (ctxFull ? 'reset the conversation or uncheck Thinking' : 'raise Max tokens or uncheck Thinking');
+            (ctxFull ? 'reset the conversation or set Thinking to Off' : 'raise Max tokens or set Thinking to Off');
           why = ' • hit ' + limit + ' inside reasoning';
         } else {
           why = ' • hit ' + limit + (ctxFull ? ' (reset the conversation)' : ' (raise Max tokens or continue)');
@@ -513,6 +513,7 @@ button.apply { margin-top: 8px; font-size: 12px; padding: 4px 10px; }
   stopBtn.addEventListener('click', stop);
   resetBtn.addEventListener('click', resetConv);
   unloadBtn.addEventListener('click', unload);
+  thinkBox.addEventListener('change', function () { healthEffortSynced = true; });
   input.addEventListener('keydown', function (e) {
     if (e.key === 'Enter' && (e.metaKey || e.ctrlKey || !e.shiftKey)) { e.preventDefault(); send(); }
   });
