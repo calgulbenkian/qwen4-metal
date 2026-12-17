@@ -44,7 +44,7 @@ NO_MMAP_OBJS := $(ALL_OBJS) $(SERVER_OBJS) $(BIN)
 PURE_CXX_HEADERS := dequant.hpp gguf.hpp metal_ctx.hpp metal_ops.hpp metal_shaders.hpp qwen4_model.hpp sampler.hpp \
 	profiles.hpp json.hpp ui_html.hpp server.hpp tokenizer.hpp engram.hpp speculative.hpp
 
-.PHONY: all app test-app test test-agent arxiv check-no-mmap check-headers clean
+.PHONY: ui-ctl snap-app all app test-app test test-agent arxiv check-no-mmap check-headers clean
 
 all: $(BIN)
 
@@ -139,7 +139,21 @@ check-headers:
 app: $(BIN)
 	./app/build_app.sh
 
-test-app: app
+SWIFTC := /usr/bin/swiftc -swift-version 5 -target arm64-apple-macosx14.0 -O -warnings-as-errors
+SNAP_SOURCES := $(filter-out app/Sources/MainApp.swift,$(wildcard app/Sources/*.swift))
+
+$(BUILD_DIR)/mac_ui_ctl: tools/mac_ui_ctl.swift tools/WindowAudit.swift | $(BUILD_DIR)
+	$(SWIFTC) $^ -o $@
+
+$(BUILD_DIR)/genkan_snap: $(SNAP_SOURCES) app/Tests/SnapApp.swift tools/WindowAudit.swift | $(BUILD_DIR)
+	$(SWIFTC) $^ -o $@
+
+ui-ctl: $(BUILD_DIR)/mac_ui_ctl
+
+snap-app: $(BUILD_DIR)/genkan_snap
+	./$(BUILD_DIR)/genkan_snap
+
+test-app: app $(BUILD_DIR)/mac_ui_ctl $(BUILD_DIR)/genkan_snap
 	./app/build_app.sh test
 
 test-agent:

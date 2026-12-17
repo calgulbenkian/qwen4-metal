@@ -50,7 +50,7 @@ enum GenkanMetrics {
     static let radiusPane: CGFloat = 8
     static let hairlineWidth: CGFloat = 1
     static let footerHeight: CGFloat = 30
-    static let readingMaxWidth: CGFloat = 760
+    static let readingMaxWidth: CGFloat = 780
 }
 
 extension AppAppearanceTheme {
@@ -258,7 +258,7 @@ struct GenkanPrimaryButtonStyle: ButtonStyle {
                 GenkanPalette.aizome.opacity(configuration.isPressed ? 0.85 : 1.0),
                 in: RoundedRectangle(cornerRadius: GenkanMetrics.radiusControl)
             )
-            .opacity(isEnabled ? 1.0 : 0.42)
+            .opacity(isEnabled ? 1.0 : 0.68)
     }
 }
 
@@ -279,7 +279,7 @@ struct GenkanSecondaryButtonStyle: ButtonStyle {
                 RoundedRectangle(cornerRadius: GenkanMetrics.radiusControl)
                     .stroke(GenkanPalette.kumiko, lineWidth: GenkanMetrics.hairlineWidth)
             )
-            .opacity(isEnabled ? 1.0 : 0.42)
+            .opacity(isEnabled ? 1.0 : 0.68)
     }
 }
 
@@ -300,7 +300,7 @@ struct GenkanStopButtonStyle: ButtonStyle {
                 RoundedRectangle(cornerRadius: GenkanMetrics.radiusControl)
                     .stroke(GenkanPalette.shu, lineWidth: GenkanMetrics.hairlineWidth)
             )
-            .opacity(isEnabled ? 1.0 : 0.42)
+            .opacity(isEnabled ? 1.0 : 0.68)
     }
 }
 
@@ -328,18 +328,21 @@ struct SourcePane: View {
 
 struct GenkanDiffView: View {
     let diff: String
+    @Binding var wrap: Bool
 
     var body: some View {
-        ScrollView([.vertical, .horizontal]) {
-            VStack(alignment: .leading, spacing: 0) {
+        Toggle("Wrap lines", isOn: $wrap).toggleStyle(.checkbox).font(.gkControl)
+        ScrollView(wrap ? [.vertical] : [.vertical, .horizontal]) {
+            LazyVStack(alignment: .leading, spacing: 0) {
                 ForEach(Array(diff.components(separatedBy: "\n").enumerated()), id: \.offset) { _, line in
                     Text(verbatim: line.isEmpty ? " " : line)
                         .font(.gkCode)
+                        .fixedSize(horizontal: !wrap, vertical: true)
                         .foregroundStyle(lineColor(line))
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, 12)
                         .padding(.vertical, 3)
-                        .background(lineFill(line))
+                        .background(lineFill(line), in: Rectangle())
                 }
             }
             .textSelection(.enabled)

@@ -16,6 +16,17 @@ struct Budget: Codable, Equatable {
 
 enum PacketKind: String, CaseIterable, Codable {
     case architectureDecision, algorithmAnalysis, interfaceDesign, implementationProposal, testDesign, independentReview
+
+    var displayName: String {
+        switch self {
+        case .architectureDecision: return "Architecture Decision"
+        case .algorithmAnalysis: return "Algorithm Analysis"
+        case .interfaceDesign: return "Interface Design"
+        case .implementationProposal: return "Implementation Proposal"
+        case .testDesign: return "Test Design"
+        case .independentReview: return "Independent Review"
+        }
+    }
 }
 
 struct BriefDocument {
@@ -191,11 +202,12 @@ struct ChatMessage: Identifiable, Equatable {
     enum Role: String { case user, assistant }
     let id: UUID
     let role: Role
-    let text: String
+    var text: String
     let timestamp: Date
     let folderLabel: String?
-    let stateSaved: Bool
-    let reasoning: String?
+    var stateSaved: Bool
+    var reasoning: String?
+    var isStreaming = false
 
     init(id: UUID = UUID(), role: Role, text: String, timestamp: Date = Date(),
          folderLabel: String? = nil, stateSaved: Bool = false, reasoning: String? = nil) {

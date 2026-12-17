@@ -65,6 +65,7 @@ struct AppTests {
             try await startup(root)
             try await regressions(root)
             try await genkanUX(root)
+            try await overhaul(root)
             let prior = checks
             try await integration(root, supervisor)
             print("Live subprocess checks \(checks - prior)")
@@ -158,6 +159,21 @@ struct AppTests {
             _ = try await engine.tokenize("x")
             check(false, "expected model refusal")
         } catch FailureBanner.memory { check(true, "503 model refusal") }
+        do {
+            try await engine.chatStream(messages: [("user", "test", nil)], reasoningEffort: .off) { _, _ in
+                check(false, "no deltas on HTTP failure")
+            }
+            check(false, "expected stream refusal")
+        } catch FailureBanner.memory { check(true, "stream uses authenticated HTTP status handling") }
+        let ui = Workbench(autoStart: false)
+        ui.health = snapshot
+        ui.chatDraft = "cancel before tokenization"
+        ui.sendChat()
+        check(ui.chatBusy && ui.messages.count == 2 && ui.messages.last?.isStreaming == true,
+              "stream placeholder installed immediately")
+        ui.stop()
+        while ui.chatBusy { await Task.yield() }
+        check(ui.messages.count == 1 && ui.messages.first?.role == .user, "stop drops empty placeholder")
         check(try fm.contentsOfDirectory(atPath: dir.path).isEmpty, "no workspace artifacts")
         await engine.shutdown()
         check(kill(third.pid, 0) == -1 && errno == ESRCH, "engine reaped")
@@ -195,6 +211,10 @@ struct AppTests {
         let dir = root.appendingPathComponent("models")
         try fm.createDirectory(at: dir, withIntermediateDirectories: false)
         func path(_ name: String) -> String { dir.appendingPathComponent(name).path }
+        let linkedModels = root.appendingPathComponent("linkedModels")
+        try fm.createSymbolicLink(at: linkedModels, withDestinationURL: dir)
+        check(ModelDiscovery.isStartupDirectory(dir.path) && !ModelDiscovery.isStartupDirectory(linkedModels.path),
+              "automatic launch discovery does not follow directory symlinks")
         let xs = "z-IQ4_XS.GGUF", q4 = "q-Q4_K_M.gguf", mtp = "a-MtP-Q4_K_M.gguf"
         let others = ["alpha.gguf", "Beta.gguf"]
         for name in [xs, q4, mtp, "PLE-only.gguf", "a-Ple-Q4_K_M.gguf", "b_pLe_x.gguf", "other.txt"] + others {
@@ -777,5 +797,105 @@ struct AppTests {
             check(FileManager.default.fileExists(atPath: bundlePath + "/Resources/AppIcon.icns"), "bundled AppIcon.icns")
         }
         print("Genkan UX checks \(checks - prior)")
+    }
+
+    @MainActor
+    static func overhaul(_ root: URL) async throws {
+        let prior = checks
+        let parse = EngineSupervisor.parseSSELine
+        check(try parse(#"data: {"choices":[{"delta":{"reasoning_content":"think "}}]}"#)
+              == .delta(reasoning: "think ", content: ""), "reasoning whitespace")
+        check(try parse(#"data:{"choices":[{"delta":{"content":"\n玄関"}}]}"#)
+              == .delta(reasoning: "", content: "\n玄関"), "answer Unicode and newline")
+        check(try parse(#"data: {"choices":[{"delta":{"content":"a","reasoning_content":"r"}}]}"#)
+              == .delta(reasoning: "r", content: "a"), "both deltas")
+        check(try parse("data: [DONE]\r") == .done, "terminal event")
+        check(try parse(#"data: {"error":{"message":"generation failed"}}"#) == .error("generation failed"), "engine error")
+        for line in ["", ": keepalive", "event: message", "data:", #"data: {"choices":[],"usage":{}}"#,
+                     #"data: {"choices":[{"delta":{"role":"assistant","content":""}}]}"#,
+                     #"data: {"choices":[{"delta":{},"finish_reason":"stop"}]}"#] {
+            check(try parse(line) == nil, "ignore SSE metadata")
+        }
+        for line in ["data: [", "data: {}", #"data: {"choices":[null]}"#,
+                     #"data: {"choices":[{"delta":{"content":false}}]}"#, #"data: {"error":42}"#] {
+            reject("malformed SSE fails closed") { _ = try parse(line) }
+        }
+        for stream in [true, false] {
+            let body = EngineSupervisor.chatPayload(messages: [("assistant", "answer", "plan")],
+                                                    reasoningEffort: .high, stream: stream)
+            check(body["stream"] as? Bool == stream &&
+                  (body["messages"] as? [[String: String]])?.first?["reasoning_content"] == "plan", "stream switch")
+        }
+        check(EngineSupervisor.chatPayload(messages: [], reasoningEffort: .off)["stream"] as? Bool == false,
+              "non-streaming default")
+
+        let markdown = MarkdownParser.parse
+        for level in 1...4 {
+            check(markdown(String(repeating: "#", count: level) + " Title") == [.heading(level, "Title")], "heading level")
+        }
+        guard case .paragraph(let styled)? = markdown("**bold** *italic* `code` [link](https://example.org)").first else {
+            throw FailureBanner.invalid
+        }
+        check(String(styled.characters) == "bold italic code link", "inline syntax removed")
+        for intent in [InlinePresentationIntent.stronglyEmphasized, .emphasized, .code] {
+            check(styled.runs.contains { $0.inlinePresentationIntent?.contains(intent) == true }, "inline \(intent)")
+        }
+        check(styled.runs.contains { $0.link?.host == "example.org" }, "link retained")
+        check(markdown("```cpp\r\n  return 0;\r\n```") == [.code("cpp", "  return 0;")], "fence language and indentation")
+        check(markdown("```\n# unfinished") == [.code("", "# unfinished")], "streaming partial fence")
+        check(markdown("- first\n* second\n12. third\n> note") ==
+              [.item("•", "first"), .item("•", "second"), .item("12.", "third"), .quote("note")], "lists and quote")
+        check(markdown("| A | B |\n| :--- | ---: |\n| 1 | 2 |\n| 3 | |") ==
+              [.table([["A", "B"], ["1", "2"], ["3", ""]])], "pipe table grid")
+        check(markdown("a | b\nx | y") == [.paragraph("a | b\nx | y")], "not a table")
+        check(PacketKind.allCases.map(\.displayName) == ["Architecture Decision", "Algorithm Analysis",
+              "Interface Design", "Implementation Proposal", "Test Design", "Independent Review"], "packet display names")
+        check(PacketKind.allCases.allSatisfy { $0.displayName != $0.rawValue }, "no raw packet labels")
+
+        let suite = AppPreferences.suiteName + ".scrub." + UUID().uuidString
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let ui = Workbench(preferences: AppPreferences(suite: suite), autoStart: false)
+        reject("folder required by default") { _ = try DecompileJob(brief: ui.brief) }
+        var bad = ui.brief
+        bad.workspacePath = "relative"
+        reject("only empty may bypass canonicalization") { _ = try DecompileJob(brief: bad, allowEmptyWorkspace: true) }
+        ui.people = "Opal West"
+        ui.entities = "Canary Project"
+        ui.hosts = "hidden-box"
+        let privateTerms = [ui.people, ui.entities, ui.hosts, "10.0.0.3", "test@example.org", "/Users/test/file", "sk-canary"]
+        ui.switchMode(.threshold)
+        ui.fields.question = privateTerms.joined(separator: " and ")
+        ui.preview()
+        while ui.processing { await Task.yield() }
+        guard let job = ui.job, let packet = ui.packet else { throw FailureBanner.invalid }
+        check(ui.clean && job.workspace.isEmpty && job.scanner.files.isEmpty, "text-only preview")
+        check(ui.thresholdReceipt == ThresholdReceipt(paths: 1, hosts: 2, people: 1, companies: 1, emails: 1, secrets: 1),
+              "text-only receipt")
+        for term in privateTerms { check(!packet.text.contains(term), "redacted text-only canary") }
+        check(job.map.entries.values.allSatisfy { $0.allowedFields.isEmpty && $0.sourceRevision == nil }, "no file authority")
+        check(job.map.entries.values.filter { $0.kind == .secret }.allSatisfy { !$0.reversible }, "irreversible")
+        try job.approve([packet])
+        guard let file = ui.activeTokens.first(where: { $0.contains("FILE_") }) else { throw FailureBanner.invalid }
+        ui.incoming = """
+        {"schema_version":1,"job_id":"\(job.jobID)","packet_id":"\(packet.id)",
+         "operations":[{"op":"propose_change","target_file":"\(file)","verify_id":"text"}]}
+        """
+        reject("text alias cannot authorize file edits") {
+            _ = try FrontierImportValidator.parseAndValidateImport(Data(ui.incoming.utf8), job: job)
+        }
+        ui.reviewImport()
+        check(ui.failure == .scope && ui.plan == nil, "no import without folder")
+
+        let plain = #"    print("hello")"#
+        check(Workbench.formatDiffLine(plain) == plain, "no diff quote clutter")
+        check(Workbench.formatDiffLine("\r\0\t\u{1b}") == "␍␀␉␛", "control pictures")
+        check(Workbench.formatDiffLine("a\u{202e}b") == "a⟨U+202E⟩b", "bidi control visible")
+        check(Workbench.formatDiffLine("ok  ") == "ok··", "trailing spaces visible")
+        let plan = CompiledLocalPlan(workspace: root.path, files: try FileRevision.capture(["lines.txt"], root: root.path),
+                                     verifyID: "text")
+        try Data("one\r\ntwo".utf8).write(to: root.appendingPathComponent("lines.txt"))
+        ui.updateDiff(plan)
+        check(ui.diff.hasSuffix("+ one␍\n+ two\n⤷ No final newline"), "CRLF and no final LF")
+        print("Slice 15B checks \(checks - prior)")
     }
 }

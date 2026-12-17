@@ -122,15 +122,14 @@ final class DecompileJob {
     private(set) var approvalOrder = [String]()
     private(set) var packets = [String: Packet]()
 
-    init(brief: BriefDocument, scanner: DeterministicScanner = .init()) throws {
+    init(brief: BriefDocument, scanner: DeterministicScanner = .init(), allowEmptyWorkspace: Bool = false) throws {
         jobID = try randomHex(16)
         map = PlaceholderMap(jobID: jobID)
-        guard brief.workspacePath.hasPrefix("/") else { throw FailureBanner.scope }
-        workspace = try canonicalWorkspace(brief.workspacePath)
+        workspace = allowEmptyWorkspace && brief.workspacePath.isEmpty ? "" : try canonicalWorkspace(brief.workspacePath)
         var local = scanner
         local.workspace = workspace
         let paths = brief.normalizedAllowedPaths
-        local.files = paths.isEmpty ? [:] : try FileRevision.capture(paths, root: workspace)
+        local.files = workspace.isEmpty || paths.isEmpty ? [:] : try FileRevision.capture(paths, root: workspace)
         self.scanner = local
         policy = brief.exportPolicy
         trusted = Set(brief.verifyIDs).intersection(Verification.commands.keys)
@@ -391,6 +390,8 @@ struct FrontierImportValidator {
     static func compileLocalPlan(_ proposal: Proposal, job: DecompileJob) throws -> CompiledLocalPlan {
         guard job.active, job.jobID == proposal.jobID, job.approved[proposal.packetID] != nil,
               job.trusted.contains(proposal.verifyID) else { throw FailureBanner.expired }
+        guard !job.workspace.isEmpty, try canonicalWorkspace(job.workspace) == job.workspace,
+              !proposal.files.isEmpty else { throw FailureBanner.scope }
         let plan = CompiledLocalPlan(workspace: job.workspace, files: proposal.files, verifyID: proposal.verifyID)
         try plan.checkCurrent()
         return plan

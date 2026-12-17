@@ -10,7 +10,15 @@ enum ModelDiscovery {
         if parent.lastPathComponent == "build" {
             dirs.append(parent.deletingLastPathComponent().appendingPathComponent("models").path)
         }
-        return dirs
+        // Optional search locations can be symlinks to unresponsive external
+        // volumes. Don't follow directory links during synchronous app launch.
+        // Explicitly chosen GGUF files still go through canonicalModel.
+        return dirs.filter(isStartupDirectory)
+    }
+
+    static func isStartupDirectory(_ path: String) -> Bool {
+        var info = stat()
+        return lstat(path, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR
     }
 
     static func canonicalModel(_ path: String) -> String? {
