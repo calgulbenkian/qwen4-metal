@@ -12,6 +12,7 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <optional>
 #include <sstream>
 #include <map>
 #include <numeric>
@@ -164,7 +165,8 @@ struct GenOptions {
     bool have_prompt = false;
     bool chat = false;
     bool serve = false;
-    bool think = true;
+    std::optional<bool> think;
+    q4m::ReasoningEffort effort = q4m::ReasoningEffort::Unspecified;
     bool raw = false;
     uint32_t max_tokens = 4096;
     uint32_t dump_k = 0;
@@ -205,7 +207,8 @@ void usage(FILE* f) {
                  "                      standalone GGUF instead of the model's own (F_NOCACHE, 0 MB RAM)\n"
                  "  --profile NAME      host guardrails: macbook | m1-32gb | studio (explicit flags override)\n"
                  "  --system <text>     system message (chat template)\n"
-                 "  --think | --no-think  enable / disable the <think> block (default: --think)\n"
+                 "  --reasoning-effort off|low|high|xhigh  Qwen4 reasoning level (default: high)\n"
+                 "  --think | --no-think  enable / disable reasoning\n"
                  "  --dump-next-logits K  print next-token JSON after --prompt (1..256, --max-tokens 0 for JSON only)\n"
                  "  --raw               feed --prompt verbatim (no chat template)\n"
                  "  --max-tokens N      tokens to generate per reply (default 4096)\n"
@@ -285,6 +288,9 @@ int parse_gen_args(int argc, char** argv, GenOptions* o) {
             o->system = v;
         } else if (a == "--chat") {
             o->chat = true;
+        } else if (a == "--reasoning-effort") {
+            const char* v = val();
+            if (!v || !q4m::parse_reasoning_effort(v, &o->effort)) return bad("--reasoning-effort");
         } else if (a == "--think") {
             o->think = true;
         } else if (a == "--no-think") {
@@ -402,6 +408,10 @@ int parse_gen_args(int argc, char** argv, GenOptions* o) {
         }
     }
     std::string err;
+    if (!q4m::resolve_reasoning_effort(o->think, o->effort, &o->effort, &err)) {
+        std::fprintf(stderr, "qwen4-metal: %s\n", err.c_str());
+        return 2;
+    }
     if (o->model.empty()) {
         std::fprintf(stderr, "qwen4-metal: --model is required\n");
         return 2;
@@ -728,6 +738,7 @@ int run_serve(const GenOptions& o) {
     if (o.turn_snap_max_host_bytes) so.turn_snap_max_host_bytes = *o.turn_snap_max_host_bytes;
     so.lazy_load = o.lazy_load;
     so.think = o.think;
+    so.reasoning_effort = o.effort;
     so.max_tokens = o.max_tokens;
     so.sampling = o.sampling;
     so.system = o.system;
@@ -894,18 +905,21 @@ int run_generate(int argc, char** argv) {
     for (int32_t id : {tok.eos_id(), tok.token_id("<|im_end|>"), tok.token_id("<|endoftext|>")}) {
         if (id >= 0 && !g.is_stop(id)) g.stops.push_back(id);
     }
-    auto encode = [&](const std::string& text, std::vector<int32_t>* ids) { return tok.encode(text, ids, &err, true); };
+    auto encode_fresh = [&](const std::string& msg, std::vector<int32_t>* ids) {
+        std::vector<q4m::ChatMessage> msgs;
+        if (!o.system.empty()) msgs.push_back({"system", o.system});
+        msgs.push_back({"user", msg});
+        std::vector<q4m::EncodeSegment> segs;
+        q4m::ChatFormatOptions opt;
+        opt.reasoning_effort = o.effort;
+        return q4m::format_chat_segments(msgs, {}, opt, &segs, &err) &&
+               q4m::encode_chat_segments(tok, segs, ids, &err);
+    };
 
     if (!o.chat) {
-        std::string text = o.prompt;
-        if (!o.raw) {
-            std::vector<q4m::ChatMessage> msgs;
-            if (!o.system.empty()) msgs.push_back({"system", o.system});
-            msgs.push_back({"user", o.prompt});
-            if (!q4m::format_chat(msgs, o.think, &text, &err)) return gen_fail(err);
-        }
         std::vector<int32_t> ids;
-        if (!encode(text, &ids)) return gen_fail("encode: " + err);
+        if (!(o.raw ? tok.encode(o.prompt, &ids, &err, true) : encode_fresh(o.prompt, &ids)))
+            return gen_fail("encode: " + err);
         if (ids.empty()) return gen_fail("prompt encodes to zero tokens");
         int32_t last = -1;
         if (!g.run(ids, o.max_tokens, &last, &err, o.dump_k)) return gen_fail(err);
@@ -934,15 +948,6 @@ int run_generate(int argc, char** argv) {
             continue;
         }
         if (line.empty()) continue;
-        auto encode_fresh = [&](const std::string& msg, std::vector<int32_t>* out_ids) -> bool {
-            std::vector<q4m::ChatMessage> msgs;
-            if (!o.system.empty()) msgs.push_back({"system", o.system});
-            msgs.push_back({"user", msg});
-            std::string formatted;
-            if (!q4m::format_chat(msgs, o.think, &formatted, &err)) return false;
-            out_ids->clear();
-            return encode(formatted, out_ids);
-        };
         std::vector<int32_t> ids;
         if (fresh) {
             if (!encode_fresh(line, &ids)) return gen_fail("encode: " + err);
@@ -950,13 +955,10 @@ int run_generate(int argc, char** argv) {
             // Close the previous assistant turn, then append the new user turn.
             const int32_t im_end = tok.token_id("<|im_end|>");
             if (last >= 0) ids.push_back(last);  // sampled but not yet fed (stop token or truncation)
-            std::string text;
-            if (last < 0 || last != im_end) text = "<|im_end|>";
-            std::string turn;
-            if (!q4m::format_chat({{"user", line}}, o.think, &turn, &err)) return gen_fail(err);
-            text += "\n" + turn;
+            std::vector<q4m::EncodeSegment> turn;
             std::vector<int32_t> more;
-            if (!encode(text, &more)) return gen_fail("encode: " + err);
+            if (!q4m::format_chat_turn_continuation_segments(line, o.effort, last < 0 || last != im_end, &turn, &err) ||
+                !q4m::encode_chat_segments(tok, turn, &more, &err)) return gen_fail("encode: " + err);
             ids.insert(ids.end(), more.begin(), more.end());
         }
         if (static_cast<uint64_t>(eng.n_past()) + ids.size() + 1 > eng.max_ctx()) {

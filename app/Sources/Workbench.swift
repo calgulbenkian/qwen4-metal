@@ -30,11 +30,15 @@ final class Workbench {
     var locked: Bool { inFlight || processing || starting || waking || resting }
 
     // Work Inside — calm private chat + collapsible structured folder brief
+    var reasoningEffort: ReasoningEffort {
+        didSet { preferences.reasoningEffort = reasoningEffort }
+    }
+    var expandedReasoning = Set<UUID>()
     var messages = [ChatMessage]()
     var chatDraft = ""
     var showStructuredBrief = false
     var showBriefDetails = false
-    // Keep view disclosure/popover flags on @Observable Workbench rather than @State:
+    // Keep view disclosure/popover flags on @Observable Workbench for CLT compatibility:
     // macOS 26 stock Command Line Tools (without Xcode.app) omit SwiftUIMacros.StateMacro.
     var showSealedPopover = false
     var showOptionalThresholdFields = false
@@ -78,6 +82,7 @@ final class Workbench {
                                             specMtp: preferences.specMtp, engramCacheMB: preferences.engramCacheMB,
                                             turnSnapMaxTokens: preferences.turnSnapMaxTokens,
                                             pleGguf: preferences.pleGgufPath, ubatch: preferences.ubatch)
+        reasoningEffort = preferences.reasoningEffort
         theme = preferences.appearanceTheme
         sandboxEnabled = preferences.sandboxEnabled
         guard autoStart else { return }
@@ -460,6 +465,7 @@ final class Workbench {
         mode = .inside
         failure = nil
         messages = []
+        expandedReasoning.removeAll()
         chatDraft = ""
         showStructuredBrief = false
         showBriefDetails = false
@@ -552,7 +558,7 @@ final class Workbench {
 
     static func boundedChatHistory(system: String, messages: [ChatMessage], maxContext: Int,
                                    replyReserve: Int = 1024,
-                                   countTokens: (String) async -> Int) async -> [(role: String, content: String)]? {
+                                   countTokens: (String) async -> Int) async -> [EngineSupervisor.ChatTurn]? {
         guard !messages.isEmpty else { return nil }
         let budget = max(256, maxContext - replyReserve - 256)
         let systemTokens = await countTokens(system) + 16
@@ -560,7 +566,9 @@ final class Workbench {
         var msgTokens = [Int]()
         msgTokens.reserveCapacity(window.count)
         for m in window {
-            msgTokens.append(await countTokens(m.text) + 16)
+            var count = await countTokens(m.text) + 16
+            if let reasoning = m.reasoning { count += await countTokens(reasoning) }
+            msgTokens.append(count)
         }
         var total = systemTokens + msgTokens.reduce(0, +)
         while total > budget && window.count > 1 {
@@ -572,8 +580,8 @@ final class Workbench {
             }
         }
         guard total <= budget else { return nil }
-        return [(role: "system", content: system)] + window.map {
-            (role: $0.role == .user ? "user" : "assistant", content: $0.text)
+        return [(role: "system", content: system, reasoning: nil)] + window.map {
+            (role: $0.role == .user ? "user" : "assistant", content: $0.text, reasoning: $0.reasoning)
         }
     }
 
@@ -595,10 +603,12 @@ final class Workbench {
             ? "You are Genkan, a private local AI running completely offline on the user's Mac via qwen4-metal. Answer clearly, concisely, and honestly."
             : "You are Genkan, a private local AI running completely offline on the user's Mac via qwen4-metal. \(folderGuidance)"
         let maxCtx = health?.maxCtx ?? (configuration.maxContext ?? configuration.profile.context)
+        let effort = reasoningEffort
         let snapshot = messages
         Task {
             defer { chatBusy = false }
-            let history = await Self.boundedChatHistory(system: system, messages: snapshot, maxContext: maxCtx) { [engine] chunk in
+            let history = await Self.boundedChatHistory(system: system, messages: snapshot, maxContext: maxCtx,
+                                                        replyReserve: min(effort.maxTokens, maxCtx / 2)) { [engine] chunk in
                 if chatCancelled { return 0 }
                 if let exact = try? await engine.tokenize(chunk) { return exact }
                 return max(1, (chunk.utf8.count + 2) / 3)
@@ -616,7 +626,7 @@ final class Workbench {
                 return
             }
             do {
-                let reply = try await engine.chat(messages: history)
+                let reply = try await engine.chat(messages: history, reasoningEffort: effort)
                 if chatCancelled {
                     await engine.waitUntilIdle()
                     await refresh()
@@ -625,10 +635,10 @@ final class Workbench {
                 }
                 await refresh()
                 let saved = (health?.turnSnapBytes ?? 0) > 0
-                let trimmed = reply.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty {
+                let trimmed = reply.content.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty || reply.reasoningContent?.isEmpty == false {
                     messages.append(ChatMessage(role: .assistant, text: trimmed,
-                                                folderLabel: "Local Qwen4", stateSaved: saved))
+                                                folderLabel: "Local Qwen4", stateSaved: saved, reasoning: reply.reasoningContent))
                 }
             } catch {
                 await engine.waitUntilIdle()

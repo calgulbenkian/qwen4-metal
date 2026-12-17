@@ -112,7 +112,14 @@ enum HostProfileSpec: String, CaseIterable, Codable {
     }
 }
 
+enum ReasoningEffort: String, CaseIterable {
+    case off, low, high, xhigh
+    var label: String { self == .xhigh ? "XHigh" : rawValue.capitalized }
+    var maxTokens: Int { self == .off ? 1024 : 4096 }
+}
+
 struct HealthSnapshot: Decodable {
+    let reasoningEffort: String?
     let loaded, busy: Bool
     let generationId: UInt64
     let profile, device, kvCache, bind: String
@@ -188,15 +195,17 @@ struct ChatMessage: Identifiable, Equatable {
     let timestamp: Date
     let folderLabel: String?
     let stateSaved: Bool
+    let reasoning: String?
 
     init(id: UUID = UUID(), role: Role, text: String, timestamp: Date = Date(),
-         folderLabel: String? = nil, stateSaved: Bool = false) {
+         folderLabel: String? = nil, stateSaved: Bool = false, reasoning: String? = nil) {
         self.id = id
         self.role = role
         self.text = text
         self.timestamp = timestamp
         self.folderLabel = folderLabel
         self.stateSaved = stateSaved
+        self.reasoning = reasoning
     }
 }
 

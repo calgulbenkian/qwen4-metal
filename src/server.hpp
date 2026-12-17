@@ -37,8 +37,8 @@
 //    reply is parsed: reasoning goes to "reasoning_content", <tool_call>
 //    blocks become message.tool_calls (ids "call_q4m_<seq>_<i>") with
 //    finish_reason "tool_calls"; streaming sends text live until a
-//    <tool_call> starts, then structured delta.tool_calls. Without tools the
-//    reply bytes are exactly the Slice 4 ones.
+//    <tool_call> starts, then structured delta.tool_calls. Without tools, thinking replies split reasoning
+//    from content. With effort off, reply bytes are unchanged.
 //  * Prefix reuse: the engine's exact token sequence (live_ids) is extended
 //    in place when a request appends to it; otherwise the longest matching
 //    host-RAM snapshot is restored — either the pre-assistant-boundary turn
@@ -61,11 +61,13 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 
 #include "qwen4_model.hpp"
 #include "sampler.hpp"
+#include "tokenizer.hpp"
 
 namespace q4m {
 
@@ -81,7 +83,8 @@ struct ServerOptions {
     bool lazy_load = false;         // true: start with 0 GPU bytes, load on first chat
 
     // Request defaults (each request may override).
-    bool think = true;
+    std::optional<bool> think;
+    ReasoningEffort reasoning_effort = ReasoningEffort::Unspecified;
     uint32_t max_tokens = 4096;
     SamplerParams sampling;
     std::string system;             // default system prompt for /api/chat

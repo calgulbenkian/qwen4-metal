@@ -117,7 +117,11 @@ button.apply { margin-top: 8px; font-size: 12px; padding: 4px 10px; }
     </details>
     <textarea id="input" rows="3" placeholder="Message&hellip;  Enter or Cmd/Ctrl+Enter to send, Shift+Enter for a newline, Esc to stop"></textarea>
     <div class="row">
-      <label class="toggle"><input type="checkbox" id="think" checked> Thinking</label>
+      <label class="toggle">Thinking
+        <select id="think" title="Reasoning effort">
+          <option value="off">Off</option><option value="low">Low</option>
+          <option value="high" selected>High</option><option value="xhigh">XHigh</option>
+        </select></label>
       <label class="toggle" for="max-tokens">Max tokens
         <select id="max-tokens" title="Tokens generated per reply (reasoning included)">
           <option value="512">512</option>
@@ -153,6 +157,7 @@ button.apply { margin-top: 8px; font-size: 12px; padding: 4px 10px; }
   var log = $('log'), input = $('input'), sendBtn = $('send'), stopBtn = $('stop');
   var resetBtn = $('reset'), unloadBtn = $('unload'), thinkBox = $('think'), sysBox = $('system');
   var maxTokSel = $('max-tokens'), maxTokSynced = false;
+  var healthEffortSynced = false;
   var contBtn = $('cont'), handoffBtn = $('handoff'), sysWrap = $('sys-wrap');
   var busy = false, current = null, health = null, pollTimer = 0;
   var lastPrefill = null, lastDecode = null;
@@ -178,6 +183,7 @@ button.apply { margin-top: 8px; font-size: 12px; padding: 4px 10px; }
     busy = b;
     sendBtn.disabled = b; stopBtn.disabled = !b; resetBtn.disabled = b; unloadBtn.disabled = b;
     maxTokSel.disabled = b;
+    thinkBox.disabled = b;
     updateActions();
   }
 
@@ -325,7 +331,7 @@ button.apply { margin-top: 8px; font-size: 12px; padding: 4px 10px; }
         var limit = ctxFull ? 'context limit' : 'max_tokens limit';
         if (split(t.text, t.think).open) {
           cut = 'Stopped at ' + limit + ' during Reasoning (before final answer) — ' +
-            (ctxFull ? 'reset the conversation or uncheck Thinking' : 'raise Max tokens or uncheck Thinking');
+            (ctxFull ? 'reset the conversation or set Thinking to Off' : 'raise Max tokens or set Thinking to Off');
           why = ' • hit ' + limit + ' inside reasoning';
         } else {
           why = ' • hit ' + limit + (ctxFull ? ' (reset the conversation)' : ' (raise Max tokens or continue)');
@@ -355,8 +361,9 @@ button.apply { margin-top: 8px; font-size: 12px; padding: 4px 10px; }
     var fromInput = opts.message === undefined;
     var msg = fromInput ? input.value : String(opts.message);
     if (busy || msg.trim().length === 0) return;
-    var think = opts.think === undefined ? thinkBox.checked : Boolean(opts.think);
-    var body = { message: msg, think: think, max_tokens: Number(maxTokSel.value) };
+    var effort = opts.think === false ? 'off' : (thinkBox.value || 'high');
+    var think = effort !== 'off';
+    var body = { message: msg, think: think, reasoning_effort: effort, max_tokens: Number(maxTokSel.value) };
     if (opts.maxTokens) body.max_tokens = Number(opts.maxTokens);
     if (sysBox.value.trim().length > 0) body.system = sysBox.value;
     setBusy(true);
@@ -446,6 +453,10 @@ button.apply { margin-top: 8px; font-size: 12px; padding: 4px 10px; }
 
   function renderHealth(h) {
     health = h;
+    if (!healthEffortSynced && h.reasoning_effort) {
+      thinkBox.value = h.reasoning_effort;
+      healthEffortSynced = true;
+    }
     if (!maxTokSynced && h.max_tokens) { syncMaxTokens(h.max_tokens); maxTokSynced = true; }
     setText('pill-model', h.model || 'model');
     setText('pill-profile', h.profile || 'custom');
@@ -502,6 +513,7 @@ button.apply { margin-top: 8px; font-size: 12px; padding: 4px 10px; }
   stopBtn.addEventListener('click', stop);
   resetBtn.addEventListener('click', resetConv);
   unloadBtn.addEventListener('click', unload);
+  thinkBox.addEventListener('change', function () { healthEffortSynced = true; });
   input.addEventListener('keydown', function (e) {
     if (e.key === 'Enter' && (e.metaKey || e.ctrlKey || !e.shiftKey)) { e.preventDefault(); send(); }
   });

@@ -1126,7 +1126,7 @@ static void test_max_tokens_and_ui() {
     CHECK(contains(html, "j.finish === 'length'"));
     CHECK(contains(html, "split(t.text, t.think).open"));
     CHECK(contains(html, "during Reasoning (before final answer)"));
-    CHECK(contains(html, "raise Max tokens or uncheck Thinking"));
+    CHECK(contains(html, "raise Max tokens or set Thinking to Off"));
     CHECK(contains(html, "(raise Max tokens or continue)"));
     CHECK(contains(html, "el('div', 'cutoff', cut)"));
     // Still textContent-only, no injection sinks, no external URLs.

@@ -98,6 +98,15 @@ class TestSandboxAndURL(unittest.TestCase):
         for name in ("write_file", "edit_file", "run_cmd", "finish_task"):
             self.assertEqual(qa.extract_fallback_tool_calls(raw.replace("read_file", name), 1), [])
 
+    def test_xml_fallback(self):
+        raw = ("<tool_call>\n<function=read_file>\n<parameter=path>\ncafé.py\n</parameter>\n"
+               "<parameter=start>\n3\n</parameter>\n</function>\n</tool_call>")
+        for block in (raw, raw.replace("\n", "\r\n")):
+            call, = qa.extract_fallback_tool_calls(block, 1)
+            self.assertEqual(json.loads(call["function"]["arguments"]), {"path": "café.py", "start": 3})
+        for invalid in (raw[:-1], raw.replace("read_file", "write_file"), raw.replace("start", "path")):
+            self.assertEqual(qa.extract_fallback_tool_calls(invalid, 1), [])
+
     def test_zero_mutation_matrix(self) -> None:
         def call(name, args, cid="b"):
             return {"id": cid, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
@@ -345,6 +354,19 @@ class TestController(unittest.TestCase):
     def agent(self, *script, **opts):
         self.state.script = list(script)
         return qa.Q4MAgent(self.client, self.b, verbose=False, **opts)
+
+    def test_reasoning_effort_and_replay(self):
+        turn = reply(write("pass"))
+        turn["choices"][0]["message"]["reasoning_content"] = "plan"
+        agent = self.agent(plan(TASK), turn, reply(verify(), FINISH), reasoning_effort="low")
+        self.assertEqual(agent.run("create").tasks_completed, 1)
+        for req in self.state.counts + self.state.requests:
+            self.assertEqual(req["reasoning_effort"], "low")
+            self.assertNotIn("think", req)
+        history = self.state.requests[-1]["messages"]
+        self.assertEqual(next(m for m in history if m["role"] == "assistant")["reasoning_content"], "plan")
+        with self.assertRaises(ValueError):
+            self.client.tokenize([], [], think=False, reasoning_effort="high")
 
     def test_plan_validation(self):
         for tasks in ([], [TASK] * 9, [TASK, TASK], [dict(TASK, id=" ")], [dict(TASK, depends_on=["x"])],

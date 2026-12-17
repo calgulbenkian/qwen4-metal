@@ -1287,7 +1287,7 @@ static bool hbool(const json::Value& h, const char* k) {
 }
 
 // In-process greedy generation (the server must reproduce it byte for byte).
-static std::string greedy_text(const std::string& prompt_text, uint32_t max_tokens, uint32_t max_ctx = 64) {
+static std::string greedy_text(const std::vector<EncodeSegment>& prompt, uint32_t max_tokens, uint32_t max_ctx = 160) {
     Qwen4Engine eng;
     std::string err;
     EngineOptions eo;
@@ -1296,7 +1296,7 @@ static std::string greedy_text(const std::string& prompt_text, uint32_t max_toke
     Tokenizer tok;
     if (!tok.load(eng.model(), &err)) return "<tok failed>";
     std::vector<int32_t> ids;
-    tok.encode(prompt_text, &ids, &err, true);
+    encode_chat_segments(tok, prompt, &ids, &err);
     std::vector<float> logits;
     if (!eng.forward(ids, &logits, &err)) return "<forward failed: " + err + ">";
     const std::vector<int32_t> stops = {tok.eos_id(), tok.token_id("<|im_end|>"), tok.token_id("<|endoftext|>")};
@@ -1314,12 +1314,16 @@ static std::string greedy_text(const std::string& prompt_text, uint32_t max_toke
     return text + utf8.finish();
 }
 
-static std::string fmt_user(const std::string& msg, bool think, const std::string& system = "") {
+static std::vector<EncodeSegment> fmt_user(const std::string& msg, bool think, const std::string& system = "",
+                                          std::vector<std::string> parts = {}) {
     std::vector<ChatMessage> m;
     if (!system.empty()) m.push_back({"system", system});
     m.push_back({"user", msg});
-    std::string t;
-    format_chat(m, think, &t, nullptr);
+    m.back().content_parts = std::move(parts);
+    std::vector<EncodeSegment> t;
+    ChatFormatOptions opt;
+    opt.enable_thinking = think;
+    format_chat_segments(m, {}, opt, &t, nullptr);
     return t;
 }
 
@@ -1338,7 +1342,7 @@ struct LogSink {
 };
 static LogSink g_log;
 
-static ServerOptions base_opts(uint32_t max_ctx = 64) {
+static ServerOptions base_opts(uint32_t max_ctx = 160) {
     ServerOptions o;
     o.model_path = g_model;
     o.port = 0;
@@ -1433,7 +1437,7 @@ static void test_serve_ui_health() {
     CHECK(!h.find("device")->as_string().empty());
     CHECK(h.find("profile")->as_string() == "custom");
     CHECK(hnum(h, "gpu_resident_bytes") == srv.gpu_resident_bytes() && hnum(h, "gpu_resident_bytes") > 0);
-    CHECK(hnum(h, "max_ctx") == 64 && hnum(h, "n_past") == 0 && hnum(h, "idle_unload_sec") == 0);
+    CHECK(hnum(h, "max_ctx") == 160 && hnum(h, "n_past") == 0 && hnum(h, "idle_unload_sec") == 0);
     CHECK(h.find("bind")->as_string() == "127.0.0.1" && hnum(h, "port") == port);
     srv.stop();
     CHECK(!srv.running() && !srv.loaded() && srv.gpu_resident_bytes() == 0);
@@ -1461,7 +1465,7 @@ static void test_serve_chat_parity() {
                 json::is_valid_utf8(g_turn1) ? "yes" : "no", t1.raw_hex_events);
     CHECK(t1.status_ev.find("prompt_tokens") && hnum(t1.status_ev, "prompt_tokens") > 0 && !hbool(t1.status_ev, "auto_reset"));
     CHECK(t1.done.find("finish") && t1.done.find("prefill_tps") && t1.done.find("decode_tps"));
-    CHECK(hnum(t1.done, "max_ctx") == 64 && hnum(t1.done, "gpu_resident_bytes") > 0 && hnum(t1.done, "engram_rows_read") > 0);
+    CHECK(hnum(t1.done, "max_ctx") == 160 && hnum(t1.done, "gpu_resident_bytes") > 0 && hnum(t1.done, "engram_rows_read") > 0);
     json::Value h1 = health(port);
     const uint64_t n1 = hnum(h1, "n_past");
     CHECK(n1 > 0 && n1 == hnum(t1.done, "n_past") && hnum(h1, "engram_rows_read") > 0 && hnum(h1, "engram_bytes_read") > 0);
@@ -1476,7 +1480,7 @@ static void test_serve_chat_parity() {
         const std::string script = "hello\nworld\n/exit\n";
         write_file(in, std::vector<uint8_t>(script.begin(), script.end()));
         std::string out, eout;
-        const int rc = run_cmd("'" + g_bin + "' --model '" + g_model + "' --max-ctx 64 --chat --no-think --temp 0 --max-tokens 5 < '" + in + "'", &out, &eout);
+        const int rc = run_cmd("'" + g_bin + "' --model '" + g_model + "' --max-ctx 160 --chat --no-think --temp 0 --max-tokens 5 < '" + in + "'", &out, &eout);
         (void)rc;
         CHECK_MSG(out == t1.text + "\n" + t2.text + "\n",
                   "server multi-turn differs from CLI --chat: [" + out + "] vs [" + t1.text + "\\n" + t2.text + "]");
@@ -1508,18 +1512,18 @@ static void test_serve_chat_parity() {
 }
 
 static void test_serve_ctx_full() {
-    // max_ctx 40: turn 2 no longer fits, so the conversation is reset and the
+    // max_ctx 80: turn 2 no longer fits, so the conversation is reset and the
     // turn retried (matches the CLI); a lone oversized message is a 400.
-    Server srv(base_opts(40));
+    Server srv(base_opts(80));
     std::string err;
     CHECK_MSG(srv.start(&err), err);
     const uint16_t port = srv.bound_port();
     ChatOut a = chat(port, chat_body("hello world", 4));
     ChatOut b = chat(port, chat_body("hello", 4));
     CHECK(a.status == 200 && b.status == 200);
-    CHECK(a.text == greedy_text(fmt_user("hello world", false), 4, 40));
+    CHECK(a.text == greedy_text(fmt_user("hello world", false), 4, 80));
     CHECK(hbool(b.status_ev, "auto_reset") && hbool(b.done, "auto_reset"));
-    CHECK(b.text == greedy_text(fmt_user("hello", false), 4, 40));
+    CHECK(b.text == greedy_text(fmt_user("hello", false), 4, 80));
     CHECK(contains(g_log.get(), "context full; conversation reset"));
     std::string longmsg;
     for (int k = 0; k < 60; ++k) longmsg += "x ";
@@ -1921,7 +1925,7 @@ static void test_serve_openai() {
     const json::Value v2 = body_json(r);
     CHECK(v2.find("choices") && v2.find("choices")->size() == 1 &&
           v2.find("choices")->as_array()[0].find("message")->find("content")->as_string() ==
-              sanitize(greedy_text(fmt_user("hello", false, "be brief"), 4)));
+              sanitize(greedy_text(fmt_user("", false, "be brief", {"hel", "lo"}), 4)));
 
     // stream: true -> chat.completion.chunk SSE ending in data: [DONE].
     r = http(port, "POST", "/v1/chat/completions", req + ",\"stream\":true}");
@@ -1995,7 +1999,7 @@ static void cli_serve_case(int sig, bool lazy) {
     posix_spawn_file_actions_addclose(&fa, ep[1]);
     posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);
     posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
-    std::vector<std::string> args = {g_bin, "--max-ctx", "64", "--model", g_model, "--serve", "--profile", "m1-32gb",
+    std::vector<std::string> args = {g_bin, "--max-ctx", "160", "--model", g_model, "--serve", "--profile", "m1-32gb",
                                      "--port", "0", "--ubatch", "16"};
     if (lazy) args.push_back("--lazy-load");
     std::vector<char*> argv;
@@ -2029,7 +2033,7 @@ static void cli_serve_case(int sig, bool lazy) {
     if (port != 0) {
         const json::Value h = health(port);
         CHECK(h.find("profile") && h.find("profile")->as_string() == "m1-32gb");
-        CHECK(hnum(h, "max_ctx") == 64);                       // explicit flag before --profile wins
+        CHECK(hnum(h, "max_ctx") == 160);                       // explicit flag before --profile wins
         CHECK(hnum(h, "max_gpu_bytes") == 20937965568ull);     // profile value
         CHECK(hnum(h, "min_free_ram_bytes") == 2ull << 30);
         CHECK(hnum(h, "idle_unload_sec") == 300);
@@ -2059,7 +2063,7 @@ static void cli_serve_case(int sig, bool lazy) {
     ::close(ep[0]);
     CHECK_MSG(exited && WIFEXITED(status) && WEXITSTATUS(status) == 0, out);
     CHECK_MSG(contains(out, sig == SIGINT ? "SIGINT received" : "SIGTERM received") && contains(out, "serve: stopped"), out);
-    CHECK_MSG(contains(out, "profile: m1-32gb (max_gpu 19.50 GiB, min_free 2.00 GiB, max_ctx 64, ubatch 16, idle_unload 300 s)"), out);
+    CHECK_MSG(contains(out, "profile: m1-32gb (max_gpu 19.50 GiB, min_free 2.00 GiB, max_ctx 160, ubatch 16, idle_unload 300 s)"), out);
     if (!lazy) CHECK_MSG(contains(out, "unload: shutdown"), out);
     CHECK(!contains(out, "hello"));  // the prompt never reaches the server's stderr
     if (port != 0) CHECK(connect_port(port, 500) < 0);

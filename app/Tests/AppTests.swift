@@ -228,6 +228,23 @@ struct AppTests {
         check(prefs.lastModelPath == path(q4), "canonical saved model")
         let ui = Workbench(preferences: prefs, autoStart: false)
         check(!ui.starting && ui.configuration.model.isEmpty, "headless startup")
+        check(ui.reasoningEffort == .high, "default high reasoning")
+        for level in ReasoningEffort.allCases {
+            ui.reasoningEffort = level
+            check(AppPreferences(suite: suite).reasoningEffort == level, "persist reasoning effort")
+            let body = EngineSupervisor.chatPayload(messages: [("assistant", "ok", "plan")], reasoningEffort: level)
+            let data = try JSONSerialization.data(withJSONObject: body)
+            let sent = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+            check(sent?["reasoning_effort"] as? String == level.rawValue &&
+                  sent?["max_tokens"] as? Int == (level == .off ? 1024 : 4096) &&
+                  sent?["temperature"] as? Double == 0.7 && sent?["top_p"] as? Double == 0.95 &&
+                  sent?["min_p"] as? Double == 0.08 && sent?["top_k"] as? Int == 0 &&
+                  (sent?["messages"] as? [[String: String]])?.first?["reasoning_content"] == "plan", "chat payload")
+        }
+        let wire = Data(#"{"choices":[{"message":{"content":"answer","reasoning_content":"plan"}}]}"#.utf8)
+        let decoded = try JSONDecoder.wire.decode(EngineSupervisor.ChatResponse.self, from: wire)
+        check(decoded.choices.first?.message.reasoningContent == "plan" &&
+              decoded.choices.first?.message.content == "answer", "separate reasoning")
         let canary = UUID().uuidString
         ui.request = "prompt-" + canary
         ui.brief = BriefDocument(originalRequest: ui.request, objective: "brief-" + canary, workspacePath: "/" + canary)
@@ -238,8 +255,8 @@ struct AppTests {
         ui.theme = .cedarDark
         ui.sandboxEnabled = false
         let domain = defaults.persistentDomain(forName: suite) ?? [:]
-        check(Set(domain.keys) == ["lastModelPath", "appearanceTheme", "sandboxEnabled"] &&
-              !String(describing: domain).contains(canary), "only the three preferences survive")
+        check(Set(domain.keys) == ["lastModelPath", "appearanceTheme", "sandboxEnabled", "reasoningEffort"] &&
+              !String(describing: domain).contains(canary), "only preferences survive")
         check(domain["lastModelPath"] as? String == path(q4) && domain["sandboxEnabled"] as? Bool == false &&
               domain["appearanceTheme"] as? String == AppAppearanceTheme.cedarDark.rawValue, "exact preference values")
         let restored = Workbench(preferences: prefs, autoStart: false)

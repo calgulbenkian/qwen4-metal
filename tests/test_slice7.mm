@@ -184,7 +184,7 @@ var __els = {};
 var __empty = new Elem('div', 'empty');
 __els.empty = __empty;
 __els.log.appendChild(__empty);
-__els.think.checked = true;
+__els.think.value = 'high';
 ['512', '1024', '2048', '4096', '8192'].forEach(function (v) {
   var o = new Elem('option'); o.value = v; __els['max-tokens'].appendChild(o);
 });
@@ -264,6 +264,7 @@ function __find(root, pred) { var hit = null; __walk(root, function (e) { if (!h
     ['token', { text: 'plan</think>\n\nHello' }],
     ['done', { finish: 'length', prompt_tokens: 5, completion_tokens: 1, prefill_tps: 1, decode_tps: 1, n_past: 100,
                max_ctx: 4096, auto_reset: false }]]));
+  __els.think.value = 'xhigh';
   __els.input.value = 'hi';
   __els.send.click(); await __flush();
   var t1 = __turns()[__turns().length - 1];
@@ -277,7 +278,8 @@ function __find(root, pred) { var hit = null; __walk(root, function (e) { if (!h
   __ok(ans && ans.textContent === 'Hello', 'answer rendered via textContent');
   __ok(__els.cont.disabled === false, 'Continue enabled after finish length with room left');
   __ok(__chatBodies[0].message === 'hi' && __chatBodies[0].think === true && __chatBodies[0].max_tokens === 4096,
-       'plain send body unchanged');
+       'plain send body');
+  __ok(__chatBodies[0].reasoning_effort === 'xhigh', 'selected effort');
 
   // Continue: fixed prompt, thinking off, current max_tokens.
   __els['max-tokens'].value = '2048';
@@ -285,7 +287,7 @@ function __find(root, pred) { var hit = null; __walk(root, function (e) { if (!h
                                      decode_tps: 1, n_past: 120, max_ctx: 4096, auto_reset: false }]]));
   __els.cont.click(); await __flush();
   var b = __chatBodies[1];
-  __ok(b && b.message === 'Continue directly from where you stopped without repeating.' && b.think === false &&
+  __ok(b && b.message === 'Continue directly from where you stopped without repeating.' && b.think === false && b.reasoning_effort === 'off' &&
        b.max_tokens === 2048, 'Continue body: ' + JSON.stringify(b));
   __ok(__els.cont.disabled === true, 'Continue disabled after a stop finish');
   var t2 = __turns()[__turns().length - 1];
@@ -418,9 +420,9 @@ static const char* kSpecHead =
     "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
     "You are provided with function signatures within <tools></tools> XML tags:\n<tools>";
 static const char* kSpecTail =
-    "\n</tools>\n\nFor each function call, return a json object with function name and arguments within "
-    "<tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": "
-    "<args-json-object>}\n</tool_call>";
+    "\n</tools>\n\nIf you choose to call a function, use exactly this format:\n"
+    "<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n"
+    "</parameter>\n</function>\n</tool_call>";
 
 static std::vector<ToolDef> weather_tools() {
     ToolDef w;
@@ -453,11 +455,11 @@ static void test_s7_tool_template() {
     }
     const auto tools = weather_tools();
     const std::string tools_json =
-        "\n{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Current weather\","
-        "\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}}"
-        "\n{\"type\":\"function\",\"function\":{\"name\":\"get_time\",\"parameters\":{}}}";
+        "\n{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Current weather\", "
+        "\"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}, \"required\": [\"city\"]}}}"
+        "\n{\"type\": \"function\", \"function\": {\"name\": \"get_time\", \"parameters\": {}}}";
     const std::string spec = std::string(kSpecHead) + tools_json + kSpecTail;
-    // System message merged ahead of the tool specification.
+    // Caller system message stays separate from the tools.
     ChatMessage asst{"assistant", ""};
     asst.tool_calls = {{"call_1", "get_weather", "{\"city\": \"Paris\"}"}, {"call_2", "get_time", ""}};
     ChatMessage r1{"tool", "sunny"};
@@ -467,41 +469,39 @@ static void test_s7_tool_template() {
     r2.name = "get_time";
     std::vector<ChatMessage> conv = {{"system", "You are Cal."}, {"user", "Weather?"}, asst, r1, r2};
     CHECK(format_chat_with_tools(conv, tools, false, &out, &err));
+    const std::string off = "<|im_start|>system\nReasoning effort is set to off.";
+    const std::string time = "<tool_call>\n<function=get_time>\n</function>\n</tool_call>";
     const std::string want =
-        "<|im_start|>system\nYou are Cal.\n\n" + spec + "<|im_end|>\n" +
+        off + "\n\n" + spec + "<|im_end|>\n<|im_start|>system\nYou are Cal.<|im_end|>\n"
         "<|im_start|>user\nWeather?<|im_end|>\n"
-        "<|im_start|>assistant\n<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>\n"
-        "<tool_call>\n{\"name\": \"get_time\", \"arguments\": {}}\n</tool_call><|im_end|>\n"
-        "<|im_start|>user\n<tool_response>\nsunny\n</tool_response>\n<tool_response>\n12:00\n</tool_response><|im_end|>\n"
-        "<|im_start|>assistant\n<think>\n\n</think>\n\n";
+        "<|im_start|>assistant\n<think></think><tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n"
+        "</parameter>\n</function>\n</tool_call>" + time + "<|im_end|>\n"
+        "<|im_start|>tool\nsunny\n<|im_end|>\n<|im_start|>tool\n12:00\n<|im_end|>\n"
+        "<|im_start|>assistant\n<think></think>";
     CHECK_MSG(out == want, "\n--- got ---\n" + out + "\n--- want ---\n" + want);
-    // No system message: the system block holds the specification alone;
-    // assistant text precedes its calls; reasoning before the last user turn
-    // is stripped; a later system message renders normally.
-    ChatMessage a2{"assistant", "<think>\nplan\n</think>\n\nLet me check."};
+    ChatMessage a2{"assistant", "Let me check."};
+    a2.reasoning_content = "plan";
     a2.tool_calls = {{"", "get_time", "{}"}};
     std::vector<ChatMessage> conv2 = {{"user", "Time?"}, a2, {"tool", "noon"}, {"system", "Be brief."}, {"user", "Thanks"}};
     CHECK(format_chat_with_tools(conv2, tools, true, &out, &err));
     const std::string want2 =
-        "<|im_start|>system\n" + spec + "<|im_end|>\n" +
+        "<|im_start|>system\nReasoning effort is set to high.\n\n" + spec + "<|im_end|>\n"
         "<|im_start|>user\nTime?<|im_end|>\n"
-        "<|im_start|>assistant\nLet me check.\n<tool_call>\n{\"name\": \"get_time\", \"arguments\": {}}\n</tool_call><|im_end|>\n"
-        "<|im_start|>user\n<tool_response>\nnoon\n</tool_response><|im_end|>\n"
+        "<|im_start|>assistant\n<think>plan</think>Let me check." + time + "<|im_end|>\n"
+        "<|im_start|>tool\nnoon\n<|im_end|>\n"
         "<|im_start|>system\nBe brief.<|im_end|>\n"
         "<|im_start|>user\nThanks<|im_end|>\n"
-        "<|im_start|>assistant\n<think>\n";
+        "<|im_start|>assistant\n<think>";
     CHECK_MSG(out == want2, "\n--- got ---\n" + out + "\n--- want ---\n" + want2);
-    // Tool messages / calls without tools still render (tool_choice none).
     CHECK(format_chat_with_tools({{"user", "x"}, asst, r1}, {}, false, &out, &err, false));
-    CHECK(out.rfind("<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\n<tool_call>", 0) == 0 &&
-          s7_has(out, "<|im_start|>user\n<tool_response>\nsunny\n</tool_response><|im_end|>\n"));
-    // Tools only (no messages, no generation prompt): the system block alone.
+    CHECK(out.starts_with(off + "<|im_end|>\n<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\n<think></think><tool_call>") &&
+          s7_has(out, "<|im_start|>tool\nsunny\n<|im_end|>\n"));
     CHECK(format_chat_with_tools({}, tools, false, &out, &err, false));
-    CHECK(out == "<|im_start|>system\n" + spec + "<|im_end|>\n");
-    // Fail closed.
+    CHECK(out == off + "\n\n" + spec + "<|im_end|>\n");
     err.clear();
     CHECK(!format_chat_with_tools({{"function", "x"}}, tools, false, &out, &err) && s7_has(err, "unsupported role"));
-    CHECK(!format_chat_with_tools({{"developer", "x"}}, {}, false, &out, &err));
+    CHECK(format_chat_with_tools({{"developer", "x"}}, {}, false, &out, &err) &&
+          s7_has(out, "<|im_start|>system\nx<|im_end|>"));
     CHECK(!format_chat({{"tool", "x"}}, false, &out, &err));  // format_chat itself is unchanged
     ToolDef bad;
     bad.name = "";
@@ -855,7 +855,7 @@ static ServerOptions s7_opts(const std::string& model, uint32_t max_ctx = 2048) 
 }
 
 static std::string s7_tools_json() {
-    return "[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Current weather\","
+    return "[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"description\":\"Current weather\", "
            "\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}},"
            "{\"type\":\"function\",\"function\":{\"name\":\"get_time\",\"parameters\":{}}}]";
 }
@@ -1143,8 +1143,7 @@ static void test_s7_server() {
         CHECK_MSG(r1.status == 200 && s7_content(r1) == said && s7_cached(r1) == 0, r1.body);
         g_s7_force.set({});
         const std::string req2 =
-            "{\"messages\":[{\"role\":\"user\",\"content\":\"hello\"},{\"role\":\"assistant\",\"content\":\"<think>\\n\\n"
-            "</think>\\n\\nhello world\",\"tool_calls\":[{\"type\":\"function\",\"function\":{\"name\":\"get_time\","
+            "{\"messages\":[{\"role\":\"user\",\"content\":\"hello\"},{\"role\":\"assistant\",\"content\":\"hello world\",\"tool_calls\":[{\"type\":\"function\",\"function\":{\"name\":\"get_time\","
             "\"arguments\":\"{}\"}}]},{\"role\":\"tool\",\"content\":\"noon\"}],\"temperature\":0,\"max_tokens\":6}";
         std::string p1;
         CHECK(format_chat({{"user", "hello"}}, false, &p1, &err));
@@ -1261,7 +1260,7 @@ static void test_s7_server() {
 
     // ---- prefix reuse: multi-turn OpenAI tool loop (turn_snap) -----------------
     // Mirrors a real stateless agent loop (think=false + re-serialized tool_calls):
-    // live_ids diverges at <think>\n\n</think>\n\n, yet turn_snap reuses the
+    // live_ids diverges at the JSON vs XML call body, yet turn_snap reuses the
     // full pre-assistant-boundary prompt (> system+tools) with cold-server parity.
     {
         Server s(s7_opts(g_unmerged_path));
@@ -1271,7 +1270,7 @@ static void test_s7_server() {
         const std::string t1 =
             "{\"messages\":[{\"role\":\"system\",\"content\":\"" + sys + "\"},"
             "{\"role\":\"user\",\"content\":\"Inspect the workspace and report the weather in London.\"}],"
-            "\"tools\":" + s7_tools_json() + ",\"think\":false,\"temperature\":0,\"max_tokens\":8}";
+            "\"tools\":" + s7_tools_json() + ",\"think\":false,\"temperature\":0,\"max_tokens\":32}";
         g_s7_force.set(forced("<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"London\"}}\n</tool_call>"));
         S7Resp r1 = s7_http(p, "POST", "/v1/chat/completions", t1);
         g_s7_force.set({});

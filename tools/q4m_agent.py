@@ -201,8 +201,18 @@ class LocalLLMClient:
     def health(self):
         return self._request("/health")
 
-    def tokenize(self, messages, tools, think=False):
-        payload = dict(messages=messages, tools=tools, think=think)
+    @staticmethod
+    def _thinking(think, reasoning_effort):
+        if reasoning_effort is None:
+            return {"think": bool(think)}
+        if reasoning_effort not in ("off", "low", "high", "xhigh"):
+            raise ValueError("invalid reasoning effort")
+        if think is not None and think != (reasoning_effort != "off"):
+            raise ValueError("conflict thinking settings")
+        return {"reasoning_effort": reasoning_effort}
+
+    def tokenize(self, messages, tools, think=None, reasoning_effort=None):
+        payload = dict(messages=messages, tools=tools, **self._thinking(think, reasoning_effort))
         try:
             return self._request("/api/tokenize", payload)
         except urllib.error.HTTPError as exc:
@@ -216,13 +226,14 @@ class LocalLLMClient:
         messages: List[Dict[str, Any]],
         *,
         tools: Optional[List[Dict[str, Any]]] = None,
-        think: bool = False,
+        think: Optional[bool] = None,
+        reasoning_effort: Optional[str] = None,
         max_tokens: int = 4096,
         temperature: float = 0.1,
     ) -> Dict[str, Any]:
         payload: Dict[str, Any] = {
             "messages": messages,
-            "think": think,
+            **self._thinking(think, reasoning_effort),
             "max_tokens": max_tokens,
             "temperature": temperature,
             "stream": False,
@@ -234,7 +245,7 @@ class LocalLLMClient:
 
 
 def extract_fallback_tool_calls(content: Optional[str], step: int) -> List[Dict[str, Any]]:
-    """Recover read-only JSON calls from a normally stopped text reply."""
+    """Recover read-only JSON or Qwen4 XML calls from a normally stopped text reply."""
     if not isinstance(content, str) or "<tool_call>" not in content:
         return []
     out: List[Dict[str, Any]] = []
@@ -244,15 +255,39 @@ def extract_fallback_tool_calls(content: Optional[str], step: int) -> List[Dict[
         idx = content.find("<tool_call>", pos)
         if idx == -1:
             break
-        start = content.find("{", idx + len("<tool_call>"))
-        if start == -1:
-            break
-        try:
-            obj, end = decoder.raw_decode(content, start)
-        except json.JSONDecodeError:
-            pos = idx + len("<tool_call>")
-            continue
-        pos = end
+        pos = idx + len("<tool_call>")
+        start = pos
+        while start < len(content) and content[start].isspace():
+            start += 1
+        if content.startswith("<function=", start):
+            end = content.find("</tool_call>", start)
+            if end == -1:
+                break
+            pos = end + len("</tool_call>")
+            block = content[start:end].strip()
+            match = re.fullmatch(r"<function=([^<>\s]+)>\r?\n(.*)</function>", block, re.S)
+            if not match:
+                continue
+            name, body = match.groups()
+            args = {}
+            offset = 0
+            for param in re.finditer(r"<parameter=([^<>\r\n]+)>\r?\n(.*?)\r?\n</parameter>\r?\n", body, re.S):
+                key, value = param.groups()
+                if param.start() != offset or key in args or "<parameter=" in value:
+                    break
+                try:
+                    args[key] = json.loads(value)
+                except ValueError:
+                    args[key] = value
+                offset = param.end()
+            if offset != len(body):
+                continue
+            obj = {"name": name, "arguments": args}
+        else:
+            try:
+                obj, pos = decoder.raw_decode(content, start)
+            except json.JSONDecodeError:
+                continue
         if not isinstance(obj, dict):
             continue
         name = obj.get("name")
@@ -506,7 +541,7 @@ class Q4MAgent:
                  plan_max_tokens=2048, compact_ratio=.75, plan_think=True,
                  temperature=.1, verbose=True, events=None, control=None,
                  require_approval=False, no_disk_artifacts=False, default_verify_id=None,
-                 fallback_recovery=True):
+                 fallback_recovery=True, reasoning_effort=None):
         self.client = client
         self.broker = broker
         self.max_steps_per_task = max_steps_per_task
@@ -517,6 +552,7 @@ class Q4MAgent:
         self.plan_max_tokens = plan_max_tokens
         self.compact_ratio = compact_ratio
         self.plan_think = plan_think
+        self.reasoning_effort = reasoning_effort
         self.temperature = temperature
         self.verbose = verbose
         self.tel = AgentTelemetry(sandbox=broker.sandbox)
@@ -572,7 +608,7 @@ class Q4MAgent:
 
     def _count(self, messages):
         self._check()
-        info = self.client.tokenize(messages=messages, tools=self.tools, think=False)
+        info = self.client.tokenize(messages=messages, tools=self.tools, reasoning_effort=self.reasoning_effort)
         n = info["tokens"]
         if type(n) is not int or n < 0:
             raise ValueError("invalid tokenizer count")
@@ -837,7 +873,7 @@ class Q4MAgent:
             # A duplicate gets one full turn of deterministic guidance at
             # the original temperature before any sampling adjustment.
             temp = max(.3, self.temperature) if duplicate_turns >= 2 else self.temperature
-            resp = self.client.chat_completions(messages, tools=self.tools, think=False,
+            resp = self.client.chat_completions(messages, tools=self.tools, reasoning_effort=self.reasoning_effort,
                                                 max_tokens=budget, temperature=temp)
             self._usage(resp)
             choice = resp["choices"][0]
@@ -851,6 +887,9 @@ class Q4MAgent:
             content = choice["message"].get("content")
             messages.append({"role": "assistant", "tool_calls": calls,
                              "content": None if "<tool_call>" in (content or "") else content})
+            reasoning = choice["message"].get("reasoning_content")
+            if isinstance(reasoning, str) and reasoning:
+                messages[-1]["reasoning_content"] = reasoning
             results = {}
             # Evaluate finish only after the entire validated batch has executed.
             for call in calls:
@@ -890,7 +929,9 @@ class Q4MAgent:
         resp = self.client.chat_completions(
             [{"role": "system", "content": PLANNER_SYSTEM_PROMPT},
              {"role": "user", "content": json.dumps(request)}],
-            tools=None, think=self.plan_think, max_tokens=self.plan_max_tokens, temperature=self.temperature)
+            tools=None, think=self.plan_think if self.reasoning_effort is None else None,
+            reasoning_effort=self.reasoning_effort if self.plan_think else "off",
+            max_tokens=self.plan_max_tokens, temperature=self.temperature)
         self._usage(resp)
         choice = resp["choices"][0]
         if choice.get("finish_reason") != "stop":
@@ -1048,6 +1089,7 @@ def parse_args(argv=None):
     p.add_argument("--compact-ratio", type=float, default=.75)
     p.add_argument("--cmd-timeout", type=int, default=60)
     p.add_argument("--temp", type=float, default=.1)
+    p.add_argument("--reasoning-effort", choices=("off", "low", "high", "xhigh"))
     p.add_argument("--no-plan-think", action="store_true")
     p.add_argument("--no-fallback-recovery", action="store_true")
     p.add_argument("--report-json")
@@ -1099,7 +1141,8 @@ def main(argv=None):
                 repair_steps=args.repair_steps, repair_max_cmds=args.repair_max_cmds,
                 repair_timeout_s=args.repair_timeout_s, max_tokens=args.max_tokens,
                 plan_max_tokens=args.plan_max_tokens, compact_ratio=args.compact_ratio,
-                plan_think=not args.no_plan_think, temperature=args.temp, verbose=not args.quiet,
+                plan_think=not args.no_plan_think, reasoning_effort=args.reasoning_effort,
+                temperature=args.temp, verbose=not args.quiet,
                 events=events, control=control, require_approval=args.require_approval,
                 no_disk_artifacts=args.no_disk_artifacts,
                 default_verify_id=profiles[0].id if profiles else None,
