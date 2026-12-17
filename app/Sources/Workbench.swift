@@ -16,7 +16,10 @@ final class Workbench {
     var inspecting = false
     var mode = GenkanMode.inside
     var stage = WorkbenchStage.draft
-    var failure: FailureBanner?
+    var failure: FailureBanner? {
+        didSet { failureDetail = nil }
+    }
+    var failureDetail: String?
     var health: HealthSnapshot?
     var configuration: EngineConfiguration
     private var poller: Task<Void, Never>?
@@ -25,7 +28,9 @@ final class Workbench {
     var resting = false
     var processing = false
     var chatBusy = false
-    private var chatCancelled = false
+    private var chatTask: Task<Void, Never>?
+    private var stopTask: Task<Void, Never>?
+    var wrapDiff = true
     var inFlight: Bool { stage == .running || stage == .waitingApproval || chatBusy }
     var locked: Bool { inFlight || processing || starting || waking || resting }
 
@@ -187,8 +192,28 @@ final class Workbench {
             : "\(fileCount) \(fileCount == 1 ? "file" : "files") in scope · \(verify) · Seatbelt OFF"
     }
 
+    func failureBannerText(_ failure: FailureBanner) -> String {
+        if let detail = failureDetail, !detail.isEmpty { return detail }
+        switch failure {
+        case .stale:
+            return "Folder changed on disk. Refresh before stepping forward."
+        case .unresolved:
+            return "Paused at the threshold: unresolved or ambiguous spans found. Revise before copying out."
+        default:
+            return failure.rawValue
+        }
+    }
+
     var footerIsolationText: String {
         sandboxEnabled ? "Loopback 127.0.0.1 · Seatbelt on" : "Loopback engine · Seatbelt OFF"
+    }
+
+    var checkName: String {
+        switch plan?.verifyID {
+        case "python_syntax": return "Python syntax check"
+        case "text": return "UTF-8 readability check"
+        default: return "local check"
+        }
     }
 
     var stepCheckHeadline: String {
@@ -196,7 +221,7 @@ final class Workbench {
             let paths = plan?.files.keys.sorted { $0.utf8.lexicographicallyPrecedes($1.utf8) } ?? []
             let index = event.data.fileIndex ?? -1
             if event.data.tool == "run_verify" {
-                return "Step check · Run \(plan?.verifyID ?? "check")?"
+                return "Step check · Run \(checkName)?"
             } else if paths.indices.contains(index) {
                 return "Step check · Edit \(paths[index])?"
             }
@@ -225,7 +250,12 @@ final class Workbench {
     }
 
     var stepCheckApprovalNotice: String {
-        effectiveRunSandboxed
+        if pending?.data.tool == "run_verify" {
+            return effectiveRunSandboxed
+                ? "This check runs inside Seatbelt. Changes already written to disk will remain."
+                : "Seatbelt is OFF for this check. Changes already written to disk will remain."
+        }
+        return effectiveRunSandboxed
             ? "Disk writes cannot be undone automatically. Approving applies this exact change and runs your local check inside Seatbelt."
             : "Disk writes cannot be undone automatically. Seatbelt is OFF for this run; approving applies this exact change on disk."
     }
@@ -330,7 +360,7 @@ final class Workbench {
         } else if overwrite {
             fields.minimalContext = ""
         }
-        let inv = brief.thresholdInvariants
+        let inv = brief.workspacePath.isEmpty ? "" : brief.thresholdInvariants
         if (overwrite || fields.invariants.isEmpty) && !inv.isEmpty {
             fields.invariants = inv
         } else if overwrite {
@@ -594,7 +624,6 @@ final class Workbench {
         messages.append(userMessage)
         chatDraft = ""
         failure = nil
-        chatCancelled = false
         chatBusy = true
         let folderGuidance = sandboxEnabled
             ? "The user has attached folder \(workspaceShortPath) with Seatbelt sandbox enabled. Answer clearly; if they want verified file edits inside Seatbelt, remind them they can open Structured Brief and run a Step Check."
@@ -605,50 +634,58 @@ final class Workbench {
         let maxCtx = health?.maxCtx ?? (configuration.maxContext ?? configuration.profile.context)
         let effort = reasoningEffort
         let snapshot = messages
-        Task {
-            defer { chatBusy = false }
+        var reply = ChatMessage(role: .assistant, text: "", folderLabel: "Local Qwen4")
+        reply.isStreaming = true
+        let index = messages.count
+        messages.append(reply)
+        chatTask = Task {
+            defer {
+                messages[index].isStreaming = false
+                if messages[index].text.isEmpty && messages[index].reasoning?.isEmpty != false {
+                    messages.removeLast()
+                    if failure == .badRequest {
+                        messages.removeLast()
+                        if chatDraft.isEmpty { chatDraft = text }
+                    }
+                }
+                chatBusy = false
+                chatTask = nil
+                stopTask = nil
+            }
             let history = await Self.boundedChatHistory(system: system, messages: snapshot, maxContext: maxCtx,
                                                         replyReserve: min(effort.maxTokens, maxCtx / 2)) { [engine] chunk in
-                if chatCancelled { return 0 }
+                if Task.isCancelled { return 0 }
                 if let exact = try? await engine.tokenize(chunk) { return exact }
                 return max(1, (chunk.utf8.count + 2) / 3)
             }
-            if chatCancelled {
-                failure = .cancelled
-                return
-            }
-            guard let history = history else {
-                if messages.last?.id == userMessage.id {
-                    messages.removeLast()
-                    if chatDraft.isEmpty { chatDraft = text }
-                }
-                failure = .badRequest
-                return
-            }
             do {
-                let reply = try await engine.chat(messages: history, reasoningEffort: effort)
-                if chatCancelled {
+                try Task.checkCancellation()
+                guard let history else { throw FailureBanner.badRequest }
+                try await engine.chatStream(messages: history, reasoningEffort: effort) { reasoning, content in
+                    guard !Task.isCancelled else { return }
+                    if !reasoning.isEmpty {
+                        if self.messages[index].reasoning == nil { self.messages[index].reasoning = "" }
+                        self.messages[index].reasoning?.append(reasoning)
+                    }
+                    self.messages[index].text.append(content)
+                }
+                await refresh()
+                try Task.checkCancellation()
+                messages[index].stateSaved = (health?.turnSnapBytes ?? 0) > 0
+            } catch {
+                if Task.isCancelled {
+                    await stopTask?.value
+                } else {
                     await engine.waitUntilIdle()
                     await refresh()
-                    failure = .cancelled
-                    return
+                    if let streamError = error as? EngineSupervisor.StreamFailure {
+                        failure = .interrupted
+                        let detail = streamError.message.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !detail.isEmpty { failureDetail = detail }
+                    } else {
+                        failure = error as? FailureBanner ?? .interrupted
+                    }
                 }
-                await refresh()
-                let saved = (health?.turnSnapBytes ?? 0) > 0
-                let trimmed = reply.content.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty || reply.reasoningContent?.isEmpty == false {
-                    messages.append(ChatMessage(role: .assistant, text: trimmed,
-                                                folderLabel: "Local Qwen4", stateSaved: saved, reasoning: reply.reasoningContent))
-                }
-            } catch {
-                await engine.waitUntilIdle()
-                await refresh()
-                let banner = chatCancelled ? FailureBanner.cancelled : (error as? FailureBanner ?? .unavailable)
-                if banner == .badRequest, messages.last?.id == userMessage.id {
-                    messages.removeLast()
-                    if chatDraft.isEmpty { chatDraft = text }
-                }
-                failure = banner
             }
         }
     }
@@ -734,7 +771,7 @@ final class Workbench {
             do {
                 let scanner = DeterministicScanner(people: Self.lines(people), entities: Self.lines(entities), hosts: Self.lines(hosts))
                 let boundary: DecompileJob
-                let canon = try canonicalWorkspace(brief.workspacePath)
+                let canon = brief.workspacePath.isEmpty ? "" : try canonicalWorkspace(brief.workspacePath)
                 if let existing = job, jobMatchesBrief(existing, workspace: canon),
                    existing.scanner.people == scanner.people,
                    existing.scanner.entities == scanner.entities,
@@ -742,7 +779,7 @@ final class Workbench {
                     boundary = existing
                 } else {
                     job?.end()
-                    let fresh = try DecompileJob(brief: brief, scanner: scanner)
+                    let fresh = try DecompileJob(brief: brief, scanner: scanner, allowEmptyWorkspace: true)
                     job = fresh
                     boundary = fresh
                 }
@@ -859,22 +896,44 @@ final class Workbench {
         }
     }
 
+    static func formatDiffLine(_ raw: String) -> String {
+        var result = ""
+        for scalar in raw.unicodeScalars {
+            switch scalar.value {
+            case 0...31: result.unicodeScalars.append(UnicodeScalar(0x2400 + scalar.value)!)
+            case 127: result.append("␡")
+            default:
+                switch scalar.properties.generalCategory {
+                case .format, .control, .lineSeparator, .paragraphSeparator:
+                    result += String(format: "⟨U+%04X⟩", scalar.value)
+                default: result.unicodeScalars.append(scalar)
+                }
+            }
+        }
+        let trailing = result.reversed().prefix { $0 == " " }.count
+        return String(result.dropLast(trailing)) + String(repeating: "·", count: trailing)
+    }
+
     // A full replace hunk avoids eliding repeated lines. Escape controls so
     // carriage returns and missing final newlines remain visible.
     func updateDiff(_ plan: CompiledLocalPlan) {
         func lines(_ data: Data?, _ sign: String) -> String {
-            guard let data = data else { return "" }
-            return String(decoding: data, as: UTF8.self).components(separatedBy: "\n")
-                .map { sign + $0.debugDescription }.joined(separator: "\n")
+            guard let data, !data.isEmpty else { return "" }
+            // Split bytes so Swift's single CRLF grapheme never hides a carriage return.
+            var rows = data.split(separator: 10, omittingEmptySubsequences: false)
+            if data.last == 10 { rows.removeLast() }
+            let body = rows.map { sign + Self.formatDiffLine(String(decoding: $0, as: UTF8.self)) }
+            return body.joined(separator: "\n") + (data.last == 10 ? "" : "\n⤷ No final newline")
         }
         diff = plan.files.keys.sorted().map { path in
+            let safePath = Self.formatDiffLine(path)
             let old = plan.files[path]!
             guard let new = try? FileRevision.read(path, root: plan.workspace) else {
                 failure = .stale
-                return "\(path) • Unreadable"
+                return "\(safePath) • Unreadable"
             }
-            if old == new { return "\(path) • Unchanged • \(old.digest)" }
-            return "--- \(path)  \(old.digest)\n+++ \(path)  \(new.digest)\n" +
+            if old == new { return "\(safePath) • Unchanged • \(old.digest)" }
+            return "--- \(safePath)  \(old.digest)\n+++ \(safePath)  \(new.digest)\n" +
                 lines(old.bytes, "- ") + "\n" + lines(new.bytes, "+ ")
         }.joined(separator: "\n\n")
     }
@@ -892,7 +951,16 @@ final class Workbench {
 
     func stop() {
         pending = nil
-        if chatBusy { chatCancelled = true }
+        if let chatTask {
+            guard stopTask == nil else { return }
+            chatTask.cancel()
+            stopTask = Task {
+                await engine.stop()
+                await engine.waitUntilIdle()
+                await refresh()
+            }
+            return
+        }
         if stage == .waitingApproval { stage = .running }
         Task { await engine.stop() }
     }

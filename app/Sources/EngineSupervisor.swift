@@ -220,7 +220,7 @@ actor EngineSupervisor {
         case stop = "/api/stop", chat = "/v1/chat/completions"
     }
 
-    private func request(_ route: Route, _ payload: [String: Any]? = nil, authenticate: Bool = true) async throws -> Data {
+    private func prepare(_ route: Route, _ payload: [String: Any]?, authenticate: Bool = true) throws -> (URLSession, URLRequest) {
         guard let endpoint = ready, engine?.running == true, let client = session,
               let url = URL(string: "http://127.0.0.1:\(endpoint.port)\(route.rawValue)"),
               url.host == "127.0.0.1", url.port == endpoint.port else { throw FailureBanner.unavailable }
@@ -231,10 +231,21 @@ actor EngineSupervisor {
             req.httpBody = try JSONSerialization.data(withJSONObject: payload)
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
-        guard let (bytes, response) = try? await client.data(for: req), client === session, response.url == url,
+        return (client, req)
+    }
+
+    private func request(_ route: Route, _ payload: [String: Any]? = nil, authenticate: Bool = true) async throws -> Data {
+        let (client, req) = try prepare(route, payload, authenticate: authenticate)
+        guard let (bytes, response) = try? await client.data(for: req) else { throw FailureBanner.unavailable }
+        try validate(response, request: req, client: client)
+        return bytes
+    }
+
+    private func validate(_ response: URLResponse, request: URLRequest, client: URLSession) throws {
+        guard client === session, response.url == request.url,
               let http = response as? HTTPURLResponse else { throw FailureBanner.unavailable }
         switch http.statusCode {
-        case 200: return bytes
+        case 200: return
         case 400: throw FailureBanner.badRequest
         case 409: throw FailureBanner.busy
         case 503: throw FailureBanner.memory
@@ -273,14 +284,75 @@ actor EngineSupervisor {
 
     typealias ChatTurn = (role: String, content: String, reasoning: String?)
 
-    static func chatPayload(messages: [ChatTurn], reasoningEffort: ReasoningEffort) -> [String: Any] {
+    static func chatPayload(messages: [ChatTurn], reasoningEffort: ReasoningEffort, stream: Bool = false) -> [String: Any] {
         let turns = messages.map { turn in
             var message = ["role": turn.role, "content": turn.content]
             if turn.role == "assistant" { message["reasoning_content"] = turn.reasoning }
             return message
         }
-        return ["messages": turns, "stream": false, "reasoning_effort": reasoningEffort.rawValue,
+        return ["messages": turns, "stream": stream, "reasoning_effort": reasoningEffort.rawValue,
                 "max_tokens": reasoningEffort.maxTokens, "temperature": 0.7, "top_p": 0.95, "min_p": 0.08, "top_k": 0]
+    }
+
+    enum StreamEvent: Equatable {
+        case delta(reasoning: String, content: String)
+        case done
+        case error(String)
+    }
+
+    static func parseSSELine(_ line: String) throws -> StreamEvent? {
+        guard line.hasPrefix("data:") else { return nil }
+        let data = line.dropFirst(5).trimmingCharacters(in: .whitespacesAndNewlines)
+        if data == "[DONE]" { return .done }
+        if data.isEmpty { return nil }
+        struct Frame: Decodable {
+            struct Choice: Decodable {
+                struct Delta: Decodable { let reasoningContent, content: String? }
+                let delta: Delta
+            }
+            struct Problem: Decodable { let message: String }
+            let choices: [Choice]?
+            let error: Problem?
+        }
+        guard let frame = try? JSONDecoder.wire.decode(Frame.self, from: Data(data.utf8)) else {
+            throw FailureBanner.invalid
+        }
+        if let error = frame.error { return .error(error.message) }
+        guard let choices = frame.choices else { throw FailureBanner.invalid }
+        guard let delta = choices.first?.delta else { return nil } // Usage frame
+        let reasoning = delta.reasoningContent ?? "", content = delta.content ?? ""
+        return reasoning.isEmpty && content.isEmpty ? nil : .delta(reasoning: reasoning, content: content)
+    }
+
+    struct StreamFailure: Error { let message: String }
+
+    func chatStream(messages: [ChatTurn], reasoningEffort: ReasoningEffort,
+                    onDelta: @MainActor (String, String) -> Void) async throws {
+        guard !generating, agent == nil else { throw FailureBanner.busy }
+        let payload = Self.chatPayload(messages: messages, reasoningEffort: reasoningEffort, stream: true)
+        let (client, req) = try prepare(.chat, payload)
+        generating = true
+        defer { if client === session { generating = false } }
+        do {
+            try Task.checkCancellation()
+            let (bytes, response) = try await client.bytes(for: req)
+            defer { bytes.task.cancel() }
+            try validate(response, request: req, client: client)
+            for try await line in bytes.lines {
+                try Task.checkCancellation()
+                guard client === session else { throw FailureBanner.unavailable }
+                switch try Self.parseSSELine(line) {
+                case .delta(let reasoning, let content): await onDelta(reasoning, content)
+                case .error(let message): throw StreamFailure(message: message)
+                case .done: return
+                case nil: continue
+                }
+            }
+            throw FailureBanner.interrupted
+        } catch {
+            if !Task.isCancelled { await stopActiveGeneration(expectedSession: client) }
+            throw error
+        }
     }
 
     func ask(_ prompt: String) async throws -> String {

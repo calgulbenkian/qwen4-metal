@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 swift=(/usr/bin/swiftc -swift-version 5 -target arm64-apple-macosx14.0 -O -warnings-as-errors)
 mkdir -p build
 if [[ "${1:-app}" == test ]]; then
-    "${swift[@]}" app/Sources/{Models,ModelDiscovery,Decompiler,Scanner,StrictJSON,Workspace,EngineSupervisor,Workbench}.swift \
+    "${swift[@]}" app/Sources/{Models,MarkdownView,Theme,ModelDiscovery,Decompiler,Scanner,StrictJSON,Workspace,EngineSupervisor,Workbench}.swift \
         app/Tests/AppTests.swift -o build/test_app
     exec build/test_app
 fi
