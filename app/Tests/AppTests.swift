@@ -896,6 +896,19 @@ struct AppTests {
         try Data("one\r\ntwo".utf8).write(to: root.appendingPathComponent("lines.txt"))
         ui.updateDiff(plan)
         check(ui.diff.hasSuffix("+ one␍\n+ two\n⤷ No final newline"), "CRLF and no final LF")
+        let bidiName = "head\u{202e}txt"
+        let bidiPlan = CompiledLocalPlan(workspace: root.path, files: try FileRevision.capture([bidiName], root: root.path),
+                                         verifyID: "text")
+        try Data("ok\n".utf8).write(to: root.appendingPathComponent(bidiName))
+        ui.updateDiff(bidiPlan)
+        check(ui.diff.contains("--- head⟨U+202E⟩txt") && ui.diff.contains("+++ head⟨U+202E⟩txt"),
+              "diff headers escape bidi/control characters")
+        ui.failure = .interrupted
+        ui.failureDetail = "generation failed: kv cache full"
+        check(ui.failureBannerText(.interrupted) == "generation failed: kv cache full", "SSE error message surfaced")
+        ui.failure = .unavailable
+        check(ui.failureDetail == nil && ui.failureBannerText(.unavailable) == FailureBanner.unavailable.rawValue,
+              "changing failure clears stale stream detail")
         print("Slice 15B checks \(checks - prior)")
     }
 }

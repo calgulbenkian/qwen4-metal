@@ -223,7 +223,9 @@ struct WorkbenchView: View {
                             if [.running, .waitingApproval, .reviewing, .complete].contains(model.stage) {
                                 folderActivityCard
                             }
-                            if model.showStructuredBrief && !model.inFlight { structuredBriefDrawer }
+                            if model.showStructuredBrief && model.stage != .running && model.stage != .waitingApproval {
+                                structuredBriefDrawer.disabled(model.chatBusy)
+                            }
                             if model.messages.isEmpty && !model.showStructuredBrief && model.stage == .draft {
                                 workInsideEmptyState.frame(minHeight: max(0, geometry.size.height - 64))
                             }
@@ -1030,15 +1032,7 @@ struct WorkbenchView: View {
         let isSevere = failure == .unresolved || failure == .unauthorized || failure == .memory
         let fg = isSevere ? GenkanPalette.shu : GenkanPalette.kitsune
         let bg = isSevere ? GenkanPalette.shuTint : GenkanPalette.kitsuneTint
-        let message: String
-        switch failure {
-        case .stale:
-            message = "Folder changed on disk. Refresh before stepping forward."
-        case .unresolved:
-            message = "Paused at the threshold: unresolved or ambiguous spans found. Revise before copying out."
-        default:
-            message = failure.rawValue
-        }
+        let message = model.failureBannerText(failure)
         return HStack(spacing: 8) {
             Image(systemName: "exclamationmark.triangle.fill")
             Text(message)

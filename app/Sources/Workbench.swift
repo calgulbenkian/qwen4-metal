@@ -16,7 +16,10 @@ final class Workbench {
     var inspecting = false
     var mode = GenkanMode.inside
     var stage = WorkbenchStage.draft
-    var failure: FailureBanner?
+    var failure: FailureBanner? {
+        didSet { failureDetail = nil }
+    }
+    var failureDetail: String?
     var health: HealthSnapshot?
     var configuration: EngineConfiguration
     private var poller: Task<Void, Never>?
@@ -187,6 +190,18 @@ final class Workbench {
         return sandboxEnabled
             ? "\(fileCount) \(fileCount == 1 ? "file" : "files") in scope · \(verify)"
             : "\(fileCount) \(fileCount == 1 ? "file" : "files") in scope · \(verify) · Seatbelt OFF"
+    }
+
+    func failureBannerText(_ failure: FailureBanner) -> String {
+        if let detail = failureDetail, !detail.isEmpty { return detail }
+        switch failure {
+        case .stale:
+            return "Folder changed on disk. Refresh before stepping forward."
+        case .unresolved:
+            return "Paused at the threshold: unresolved or ambiguous spans found. Revise before copying out."
+        default:
+            return failure.rawValue
+        }
     }
 
     var footerIsolationText: String {
@@ -661,7 +676,15 @@ final class Workbench {
                 if Task.isCancelled {
                     await stopTask?.value
                 } else {
-                    failure = error as? FailureBanner ?? .interrupted
+                    await engine.waitUntilIdle()
+                    await refresh()
+                    if let streamError = error as? EngineSupervisor.StreamFailure {
+                        failure = .interrupted
+                        let detail = streamError.message.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !detail.isEmpty { failureDetail = detail }
+                    } else {
+                        failure = error as? FailureBanner ?? .interrupted
+                    }
                 }
             }
         }
@@ -903,13 +926,14 @@ final class Workbench {
             return body.joined(separator: "\n") + (data.last == 10 ? "" : "\n⤷ No final newline")
         }
         diff = plan.files.keys.sorted().map { path in
+            let safePath = Self.formatDiffLine(path)
             let old = plan.files[path]!
             guard let new = try? FileRevision.read(path, root: plan.workspace) else {
                 failure = .stale
-                return "\(path) • Unreadable"
+                return "\(safePath) • Unreadable"
             }
-            if old == new { return "\(path) • Unchanged • \(old.digest)" }
-            return "--- \(path)  \(old.digest)\n+++ \(path)  \(new.digest)\n" +
+            if old == new { return "\(safePath) • Unchanged • \(old.digest)" }
+            return "--- \(safePath)  \(old.digest)\n+++ \(safePath)  \(new.digest)\n" +
                 lines(old.bytes, "- ") + "\n" + lines(new.bytes, "+ ")
         }.joined(separator: "\n\n")
     }
@@ -932,6 +956,7 @@ final class Workbench {
             chatTask.cancel()
             stopTask = Task {
                 await engine.stop()
+                await engine.waitUntilIdle()
                 await refresh()
             }
             return
