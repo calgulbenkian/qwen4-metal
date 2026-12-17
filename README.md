@@ -2,7 +2,7 @@
 
 Single-model, zero-dependency **C++20 / Objective-C++ + Metal** inference engine built from scratch for **`Qwen4-35B-A3B`** (`qwen4exp` architecture), targeting [`OBLITERATUS/Qwen4-35B-A3B-OBLITERATED`](https://huggingface.co/OBLITERATUS/Qwen4-35B-A3B-OBLITERATED) and compatible `qwen4exp` GGUF exports (including `SC117/Qwen4-35B-A3B-abliterated-UD-GGUF` and stock `Qwen/Qwen4-35B-A3B`).
 
-No `llama.cpp`. No MLX. No Xcode.app required. The core engine (`src/`) builds with stock macOS Command Line Tools (`clang++`) and compiles `.metal` shaders at runtime via Apple's public Metal API (macOS 15+ and macOS Tahoe 26.3+). Optional layers stay zero-external-dependency as well: the autonomous workspace harness (`tools/`, 1,692 lines) uses Python 3.9+ stdlib only, and the native macOS workbench (`app/`) compiles with stock CLT `swiftc -swift-version 5`.
+No `llama.cpp`. No MLX. No Xcode.app required. The core engine (`src/`) builds with stock macOS Command Line Tools (`clang++`) and compiles `.metal` shaders at runtime via Apple's public Metal API (macOS 15+ and macOS Tahoe 26.3+). Optional layers stay zero-external-dependency as well: the autonomous workspace harness (`tools/`) uses Python 3.9+ stdlib only, and the native macOS workbench (`app/`) compiles with stock CLT `swiftc -swift-version 5`.
 
 ## Why a single-model engine?
 
@@ -38,6 +38,12 @@ Additional verified highlights on the Slice 14A engine binary (`0508aab`, with s
 - **Multi-turn `turn_snap` prefix reuse:** **4.00x** wall-time speedup on M3 Ultra and **4.04x** on M4 Pro across the 10-turn fixed coding transcript (0.4K to 16.3K tokens, **4.91x** fewer fresh prompt tokens, **10/10** cross-host exact SHA-256; **10/10** within-host OFF vs ON exact in the archived `--ubatch 64` control).
 
 Built-in `--profile` guardrails: `macbook` and `studio` default to `max_ctx = 32768` (`studio` locks `min_free_ram_bytes >= 16 GiB` so resident Ollama services are never starved); `m1-32gb` defaults to `max_ctx = 4096` with a strict 19.5 GiB GPU cap. An explicit `--max-ctx N` always wins, subject to pre-load working-set admission.
+
+## Qwen4 chat
+
+Use `--reasoning-effort off|low|high|xhigh` with `--prompt`, `--chat` or `--serve` (default `high`). `--no-think` selects `off`. Conflicting controls fail. The official Qwen4 text template uses a leading effort instruction, tight think tags, XML function calls and separate tool turns. Only template segments recognize control tokens. `--raw` bypasses chat formatting.
+
+HTTP chat requests accept `reasoning_effort`, `think` or `enable_thinking`. OpenAI completions separate reasoning into `reasoning_content`, including streaming deltas. Replay that field for history, or use `preserve_thinking: false` to drop reasoning before the last user message. CLI output includes generated reasoning. Keep sensitive data out of prompts when a caller lacks access.
 
 ## Core engine flags & kernels
 

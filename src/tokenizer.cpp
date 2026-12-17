@@ -2,6 +2,7 @@
 #include "tokenizer.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -845,47 +846,7 @@ bool Tokenizer::decode(std::span<const int32_t> ids, std::string* out, std::stri
 // ---------------------------------------------------------------------------
 // Chat template
 // ---------------------------------------------------------------------------
-bool format_chat(const std::vector<ChatMessage>& messages, bool enable_thinking, std::string* out, std::string* err,
-                 bool add_generation_prompt) {
-    out->clear();
-    size_t last_user = std::string::npos;
-    for (size_t i = 0; i < messages.size(); ++i) {
-        const std::string& r = messages[i].role;
-        if (r != "system" && r != "user" && r != "assistant") {
-            set_err(err, "format_chat: unsupported role '" + r + "'");
-            return false;
-        }
-        if (r == "user") last_user = i;
-    }
-    for (size_t i = 0; i < messages.size(); ++i) {
-        const ChatMessage& msg = messages[i];
-        std::string content = msg.content;
-        if (msg.role == "assistant" && last_user != std::string::npos && i < last_user) {
-            const size_t p = content.rfind("</think>");
-            if (p != std::string::npos) {
-                content.erase(0, p + std::strlen("</think>"));
-                const size_t nl = content.find_first_not_of('\n');
-                content.erase(0, nl == std::string::npos ? content.size() : nl);
-            }
-        }
-        out->append("<|im_start|>");
-        out->append(msg.role);
-        out->push_back('\n');
-        out->append(content);
-        out->append("<|im_end|>\n");
-    }
-    if (add_generation_prompt) {
-        out->append("<|im_start|>assistant\n");
-        out->append(enable_thinking ? "<think>\n" : "<think>\n\n</think>\n\n");
-    }
-    return true;
-}
-
-// ---------------------------------------------------------------------------
-// Tool calling (Qwen's official tool template + output parser)
-// ---------------------------------------------------------------------------
 namespace {
-
 constexpr std::string_view kToolCallOpen = "<tool_call>";
 constexpr std::string_view kToolCallClose = "</tool_call>";
 
@@ -895,18 +856,6 @@ std::string_view trim_space(std::string_view s) {
     while (!s.empty() && is_space(s.front())) s.remove_prefix(1);
     while (!s.empty() && is_space(s.back())) s.remove_suffix(1);
     return s;
-}
-
-// Assistant reasoning removal for turns before the last user turn (the
-// format_chat rule: drop through the last "</think>", then leading newlines).
-std::string strip_reasoning(std::string content) {
-    const size_t p = content.rfind("</think>");
-    if (p != std::string::npos) {
-        content.erase(0, p + std::strlen("</think>"));
-        const size_t nl = content.find_first_not_of('\n');
-        content.erase(0, nl == std::string::npos ? content.size() : nl);
-    }
-    return content;
 }
 
 // A Qwen XML parameter VALUE: JSON objects / arrays / numbers / true /
@@ -943,8 +892,10 @@ bool parse_xml_call(std::string_view t, ToolCall* tc) {
         if (vend == std::string_view::npos) return false;
         std::string_view value = rest.substr(kgt + 1, vend - kgt - 1);
         if (value.find(kParam) != std::string_view::npos) return false;  // unterminated earlier parameter
-        if (!value.empty() && value.front() == '\n') value.remove_prefix(1);
-        if (!value.empty() && value.back() == '\n') value.remove_suffix(1);
+        if (value.starts_with("\r\n")) value.remove_prefix(2);
+        else if (value.starts_with('\n')) value.remove_prefix(1);
+        if (value.ends_with("\r\n")) value.remove_suffix(2);
+        else if (value.ends_with('\n')) value.remove_suffix(1);
         args.set(key, xml_param_value(std::string(value)));
         rest = rest.substr(vend + kParamEnd.size());
     }
@@ -1063,104 +1014,316 @@ ParsedAssistantOutput parse_assistant_output(std::string_view raw, bool started_
     return p;
 }
 
-bool format_chat_with_tools(const std::vector<ChatMessage>& messages, const std::vector<ToolDef>& tools,
-                            bool enable_thinking, std::string* out, std::string* err, bool add_generation_prompt) {
-    out->clear();
-    size_t last_user = std::string::npos;
-    for (size_t i = 0; i < messages.size(); ++i) {
-        const std::string& r = messages[i].role;
-        if (r != "system" && r != "user" && r != "assistant" && r != "tool") {
-            set_err(err, "format_chat_with_tools: unsupported role '" + r + "'");
+std::string_view reasoning_effort_name(ReasoningEffort e) {
+    switch (e) {
+        case ReasoningEffort::Off: return "off";
+        case ReasoningEffort::Low: return "low";
+        case ReasoningEffort::High: return "high";
+        case ReasoningEffort::XHigh: return "xhigh";
+        case ReasoningEffort::Unspecified: return {};
+    }
+    return {};
+}
+
+bool parse_reasoning_effort(std::string_view s, ReasoningEffort* out) {
+    for (auto e : {ReasoningEffort::Off, ReasoningEffort::Low, ReasoningEffort::High, ReasoningEffort::XHigh}) {
+        if (s == reasoning_effort_name(e)) {
+            *out = e;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool resolve_reasoning_effort(std::optional<bool> enabled, ReasoningEffort effort,
+                              ReasoningEffort* effective, std::string* err) {
+    if (effort == ReasoningEffort::Unspecified) {
+        effort = enabled.value_or(true) ? ReasoningEffort::High : ReasoningEffort::Off;
+    } else if (reasoning_effort_name(effort).empty()) {
+        set_err(err, "unsupported reasoning effort");
+        return false;
+    }
+    if (enabled && *enabled != (effort != ReasoningEffort::Off)) {
+        set_err(err, "conflict thinking settings: enable_thinking and reasoning_effort disagree");
+        return false;
+    }
+    *effective = effort;
+    return true;
+}
+
+namespace {
+
+// Python str.strip includes four additional ASCII separators.
+std::string_view strip(std::string_view s, bool left = true, bool right = true) {
+    size_t first = s.size(), end = 0;
+    for (size_t i = 0, len = 0; i < s.size(); i += len) {
+        const auto cp = utf8_decode_one(s, i, &len);
+        if (!unicode_is_whitespace(cp) && !(cp >= 0x1c && cp <= 0x1f)) {
+            first = std::min(i, first);
+            end = i + len;
+        }
+    }
+    if (!end) return {};
+    return s.substr(left ? first : 0, (right ? end : s.size()) - (left ? first : 0));
+}
+
+// json.dumps(ensure_ascii=False) uses insertion order, spaced separators,
+// exact integers and shortest floats with fixed notation for exponents -4..15.
+void append_json(const json::Value& v, std::string& out) {
+    if (v.is_array() || v.is_object()) {
+        out += v.is_array() ? '[' : '{';
+        size_t n = 0;
+        if (v.is_object()) {
+            for (const auto& [key, value] : v.as_object()) {
+                if (n++) out += ", ";
+                json::escape_string(key, &out);
+                out += ": ";
+                append_json(value, out);
+            }
+        } else {
+            for (const auto& value : v.as_array()) {
+                if (n++) out += ", ";
+                append_json(value, out);
+            }
+        }
+        out += v.is_array() ? ']' : '}';
+    } else if (v.is_number() && v.lexeme().find_first_of(".eE") != std::string::npos) {
+        char buf[64];
+        auto end = std::to_chars(buf, buf + sizeof(buf), v.as_number(), std::chars_format::scientific).ptr;
+        const char* exp = std::find(buf, end, 'e');
+        int power = 0;
+        std::from_chars(exp + 2, end, power);
+        if (exp[1] == '-') power = -power;
+        if (power >= -4 && power < 16) {
+            end = std::to_chars(buf, buf + sizeof(buf), v.as_number(), std::chars_format::fixed).ptr;
+            out.append(buf, end);
+            if (std::find(buf, end, '.') == end) out += ".0";
+        } else {
+            out.append(buf, end);
+        }
+    } else if (v.is_number() && v.lexeme() == "-0") {
+        out += '0';
+    } else {
+        json::serialize_to(v, &out);
+    }
+}
+
+using Segments = std::vector<EncodeSegment>;
+
+bool render_tools(const std::vector<ToolDef>& tools, Segments& s, std::string* err) {
+    s.push_back({"\n\n", true});
+    s.push_back({"# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+                 "You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n", true});
+    for (const auto& t : tools) {
+        json::Value params;
+        if (t.name.empty() || !json::parse(t.parameters_json.empty() ? "{}" : t.parameters_json, &params, nullptr) ||
+            !params.is_object()) {
+            set_err(err, "tool requires a non-empty name and JSON object parameters");
             return false;
         }
-        if (r != "assistant" && !messages[i].tool_calls.empty()) {
-            set_err(err, "format_chat_with_tools: only assistant messages may carry tool_calls");
-            return false;
-        }
-        if (r == "user") last_user = i;
+        auto fn = json::Value::object();
+        fn.set("name", t.name);
+        if (!t.description.empty()) fn.set("description", t.description);
+        fn.set("parameters", params);
+        auto tool = json::Value::object();
+        tool.set("type", "function");
+        tool.set("function", fn);
+        s.emplace_back();
+        append_json(tool, s.back().text);
+        s.push_back({"\n", true});
     }
-    if (!tools.empty()) {
-        std::string spec =
-            "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
-            "You are provided with function signatures within <tools></tools> XML tags:\n<tools>";
-        for (const ToolDef& t : tools) {
-            if (t.name.empty()) {
-                set_err(err, "format_chat_with_tools: tool name must be non-empty");
+    s.push_back({"</tools>\n\nIf you choose to call a function, use exactly this format:\n", true});
+    s.push_back({"<tool_call>\n", true});
+    s.push_back({"<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n"
+                 "</parameter>\n</function>\n", false});
+    s.push_back({"</tool_call>", true});
+    return true;
+}
+
+bool render_call(const ToolCall& tc, Segments& s, std::string* err) {
+    auto args = json::Value::object();
+    const auto text = strip(tc.arguments);
+    if (tc.name.empty() || (!text.empty() && !json::parse(text, &args, nullptr)) ||
+        (!args.is_object() && !args.is_array())) {
+        set_err(err, "tool call requires a name and JSON object or array of objects as arguments");
+        return false;
+    }
+    std::string body = "<function=" + tc.name + ">\n";
+    auto parameters = [&](const json::Value& obj) {
+        for (const auto& [key, v] : obj.as_object()) {
+            body += "<parameter=" + key + ">\n";
+            if (v.is_string()) body += v.as_string();
+            else append_json(v, body);
+            body += "\n</parameter>\n";
+        }
+    };
+    if (args.is_object()) parameters(args);
+    else {
+        for (const auto& obj : args.as_array()) {
+            if (!obj.is_object()) {
+                set_err(err, "tool call argument array must contain only objects");
                 return false;
             }
-            json::Value params;
-            const std::string& pj = t.parameters_json.empty() ? std::string("{}") : t.parameters_json;
-            if (!json::parse(pj, &params, nullptr) || !params.is_object()) {
-                set_err(err, "format_chat_with_tools: parameters of tool '" + t.name + "' must be a JSON object");
-                return false;
-            }
-            json::Value fn = json::Value::object();
-            fn.set("name", t.name);
-            if (!t.description.empty()) fn.set("description", t.description);
-            fn.set("parameters", params);
-            json::Value tool = json::Value::object();
-            tool.set("type", "function");
-            tool.set("function", fn);
-            spec += "\n";
-            spec += json::serialize(tool);
+            parameters(obj);
         }
-        spec +=
-            "\n</tools>\n\nFor each function call, return a json object with function name and arguments within "
-            "<tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": "
-            "<args-json-object>}\n</tool_call>";
-        out->append("<|im_start|>system\n");
-        if (!messages.empty() && messages[0].role == "system") {
-            out->append(messages[0].content);
-            out->append("\n\n");
-        }
-        out->append(spec);
-        out->append("<|im_end|>\n");
     }
-    for (size_t i = 0; i < messages.size(); ++i) {
-        const ChatMessage& msg = messages[i];
-        if (i == 0 && !tools.empty() && msg.role == "system") continue;  // merged into the tools block
-        if (msg.role == "tool") {
-            if (i == 0 || messages[i - 1].role != "tool") out->append("<|im_start|>user");
-            out->append("\n<tool_response>\n");
-            out->append(msg.content);
-            out->append("\n</tool_response>");
-            if (i + 1 == messages.size() || messages[i + 1].role != "tool") out->append("<|im_end|>\n");
+    body += "</function>\n";
+    s.push_back({"<tool_call>\n", true});
+    s.push_back({std::move(body), false});
+    s.push_back({"</tool_call>", true});
+    return true;
+}
+
+void render_content(const ChatMessage& msg, Segments& s) {
+    const size_t start = s.size();
+    if (msg.content_parts.empty()) {
+        if (!msg.content.empty()) s.push_back({msg.content, false});
+    } else {
+        for (const auto& part : msg.content_parts)
+            if (!part.empty()) s.push_back({part, false});
+    }
+    if (msg.role != "assistant") return;
+    // The reference retains text parts emptied by trimming.
+    for (size_t i = start; i < s.size(); ++i) {
+        s[i].text = strip(s[i].text, true, false);
+        if (!s[i].text.empty()) break;
+    }
+    for (size_t i = s.size(); i > start; --i) {
+        s[i - 1].text = strip(s[i - 1].text, false, true);
+        if (!s[i - 1].text.empty()) break;
+    }
+}
+
+void generation_prompt(ReasoningEffort effort, Segments& s) {
+    s.push_back({"<|im_start|>assistant\n", true});
+    s.push_back({"<think>", true});
+    if (effort == ReasoningEffort::Off) s.push_back({"</think>", true});
+}
+
+}  // namespace
+
+bool format_chat_segments(const std::vector<ChatMessage>& messages, const std::vector<ToolDef>& tools,
+                          const ChatFormatOptions& opt, Segments* out, std::string* err) {
+    ReasoningEffort effort;
+    if (!resolve_reasoning_effort(opt.enable_thinking, opt.reasoning_effort, &effort, err)) return false;
+    Segments s{{"<|im_start|>system\n", true},
+               {"Reasoning effort is set to " + std::string(reasoning_effort_name(effort)) + ".", false}};
+    if (!tools.empty() && !render_tools(tools, s, err)) return false;
+    s.push_back({"<|im_end|>\n", true});
+
+    size_t last_user = 0;
+    std::vector<const ChatMessage*> order;
+    std::unordered_map<std::string, size_t> positions;
+    for (size_t i = 0; i < messages.size();) {
+        const auto& m = messages[i];
+        if (m.role == "assistant") {
+            positions.clear();
+            for (size_t j = 0; j < m.tool_calls.size(); ++j) {
+                const auto& id = m.tool_calls[j].id;
+                if (!id.empty()) positions.emplace(id, j);
+            }
+        }
+        if (m.role == "user") last_user = i;
+        if (m.role != "tool") {
+            order.push_back(&m);
+            ++i;
             continue;
         }
-        std::string content = msg.content;
-        if (msg.role == "assistant" && last_user != std::string::npos && i < last_user) {
-            content = strip_reasoning(std::move(content));
+        const size_t begin = i;
+        bool resolved = true;
+        while (i < messages.size() && messages[i].role == "tool") {
+            resolved &= positions.contains(messages[i].tool_call_id);
+            order.push_back(&messages[i++]);
         }
-        out->append("<|im_start|>");
-        out->append(msg.role);
-        out->push_back('\n');
-        out->append(content);
-        for (size_t k = 0; k < msg.tool_calls.size(); ++k) {
-            const ToolCall& tc = msg.tool_calls[k];
-            if (tc.name.empty()) {
-                set_err(err, "format_chat_with_tools: tool call name must be non-empty");
-                return false;
-            }
-            const std::string args = tc.arguments.empty() ? std::string("{}") : tc.arguments;
-            json::Value parsed;
-            if (!json::parse(args, &parsed, nullptr)) {
-                set_err(err, "format_chat_with_tools: arguments of tool call '" + tc.name + "' are not valid JSON");
-                return false;
-            }
-            if (k > 0 || !content.empty()) out->push_back('\n');
-            out->append("<tool_call>\n{\"name\": ");
-            json::escape_string(tc.name, out);
-            out->append(", \"arguments\": ");
-            out->append(args);
-            out->append("}\n</tool_call>");
+        if (resolved) {
+            std::stable_sort(order.begin() + begin, order.end(), [&](auto a, auto b) {
+                return positions.at(a->tool_call_id) < positions.at(b->tool_call_id);
+            });
         }
-        out->append("<|im_end|>\n");
     }
-    if (add_generation_prompt) {
-        out->append("<|im_start|>assistant\n");
-        out->append(enable_thinking ? "<think>\n" : "<think>\n\n</think>\n\n");
+    for (size_t i = 0; i < order.size(); ++i) {
+        const auto& m = *order[i];
+        if (m.role == "assistant") {
+            s.push_back({"<|im_start|>assistant\n", true});
+            s.push_back({"<think>", true});
+            if (opt.preserve_thinking || i >= last_user) {
+                const auto reasoning = strip(m.reasoning_content);
+                if (!reasoning.empty()) s.push_back({std::string(reasoning), false});
+            }
+            s.push_back({"</think>", true});
+            render_content(m, s);
+            for (const auto& tc : m.tool_calls)
+                if (!render_call(tc, s, err)) return false;
+            s.push_back({"<|im_end|>", true});
+            s.push_back({"\n", true});
+        } else {
+            if (!m.tool_calls.empty()) {
+                set_err(err, "only assistant messages may carry tool_calls");
+                return false;
+            }
+            if (m.role == "developer" || m.role == "system") s.push_back({"<|im_start|>system\n", true});
+            else if (m.role == "user") s.push_back({"<|im_start|>user\n", true});
+            else if (m.role == "tool") s.push_back({"<|im_start|>tool\n", true});
+            else {
+                set_err(err, "unsupported role '" + m.role + "'");
+                return false;
+            }
+            render_content(m, s);
+            s.push_back({m.role == "tool" ? "\n<|im_end|>\n" : "<|im_end|>\n", true});
+        }
+    }
+    if (opt.add_generation_prompt) generation_prompt(effort, s);
+    *out = std::move(s);
+    return true;
+}
+
+bool format_chat_turn_continuation_segments(std::string_view message, ReasoningEffort effort,
+                                            bool prepend_im_end, Segments* out, std::string* err) {
+    if (!resolve_reasoning_effort({}, effort, &effort, err)) return false;
+    out->clear();
+    if (prepend_im_end) out->push_back({"<|im_end|>", true});
+    out->push_back({"\n", true});
+    out->push_back({"<|im_start|>user\n", true});
+    out->push_back({std::string(message), false});
+    out->push_back({"<|im_end|>\n", true});
+    generation_prompt(effort, *out);
+    return true;
+}
+
+bool encode_chat_segments(const Tokenizer& tok, const Segments& segs, std::vector<int32_t>* ids,
+                          std::string* err, std::vector<size_t>* ends) {
+    ids->clear();
+    if (ends) ends->clear();
+    std::vector<int32_t> part;
+    for (const auto& seg : segs) {
+        if (!tok.encode(seg.text, &part, err, seg.allow_special)) return false;
+        ids->insert(ids->end(), part.begin(), part.end());
+        if (ends) ends->push_back(ids->size());
     }
     return true;
+}
+
+bool format_chat_with_tools(const std::vector<ChatMessage>& messages, const std::vector<ToolDef>& tools,
+                            bool enable_thinking, std::string* out, std::string* err, bool add_generation_prompt) {
+    Segments s;
+    ChatFormatOptions opt;
+    opt.enable_thinking = enable_thinking;
+    opt.add_generation_prompt = add_generation_prompt;
+    if (!format_chat_segments(messages, tools, opt, &s, err)) return false;
+    out->clear();
+    for (const auto& seg : s) *out += seg.text;
+    return true;
+}
+
+bool format_chat(const std::vector<ChatMessage>& messages, bool enable_thinking, std::string* out, std::string* err,
+                 bool add_generation_prompt) {
+    for (const auto& m : messages) {
+        if (m.role == "tool") {
+            set_err(err, "format_chat: unsupported role 'tool'");
+            return false;
+        }
+    }
+    return format_chat_with_tools(messages, {}, enable_thinking, out, err, add_generation_prompt);
 }
 
 }  // namespace q4m

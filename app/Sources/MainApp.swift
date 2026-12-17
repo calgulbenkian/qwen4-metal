@@ -237,6 +237,13 @@ private struct GenkanSettingsView: View {
                     .disabled(model.locked)
             }
             Section("Local Model") {
+                Picker("Reasoning effort", selection: $model.reasoningEffort) {
+                    ForEach(ReasoningEffort.allCases, id: \.self) { level in
+                        Text(level.label).tag(level)
+                    }
+                }
+                .controlSize(.small)
+                .disabled(model.locked)
                 if !model.detectedModels.isEmpty {
                     Picker("Detected GGUF", selection: Binding(
                         get: { model.configuration.model },

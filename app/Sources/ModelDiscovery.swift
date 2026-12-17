@@ -136,6 +136,11 @@ struct AppPreferences {
         nonmutating set { defaults.set(newValue.flatMap(ModelDiscovery.canonicalPleModel), forKey: "pleGgufPath") }
     }
 
+    var reasoningEffort: ReasoningEffort {
+        get { (saved["reasoningEffort"] as? String).flatMap(ReasoningEffort.init(rawValue:)) ?? .high }
+        nonmutating set { defaults.set(newValue.rawValue, forKey: "reasoningEffort") }
+    }
+
     var appearanceTheme: AppAppearanceTheme {
         get { (saved["appearanceTheme"] as? String).flatMap(AppAppearanceTheme.init(rawValue:)) ?? .snowCountry }
         nonmutating set { defaults.set(newValue.rawValue, forKey: "appearanceTheme") }

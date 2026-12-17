@@ -376,6 +376,20 @@ struct WorkbenchView: View {
                     .font(.gkCode)
                     .foregroundStyle(GenkanPalette.nezumi)
             }
+            if let reasoning = msg.reasoning, !reasoning.isEmpty {
+                DisclosureGroup("Reasoning", isExpanded: Binding(
+                    get: { model.expandedReasoning.contains(msg.id) },
+                    set: { expanded in
+                        if expanded { model.expandedReasoning.insert(msg.id) }
+                        else { model.expandedReasoning.remove(msg.id) }
+                    }
+                )) {
+                    Text(verbatim: reasoning).textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .font(.gkControl)
+                .foregroundStyle(GenkanPalette.nezumi)
+            }
             Text(verbatim: msg.text)
                 .font(.gkBody)
                 .foregroundStyle(GenkanPalette.sumi)
@@ -397,6 +411,9 @@ struct WorkbenchView: View {
 
     private var chatComposerBar: some View {
         HStack(spacing: 10) {
+            Text("Reasoning · \(model.reasoningEffort.label)")
+                .font(.caption)
+                .foregroundStyle(GenkanPalette.nezumi)
             TextField(
                 model.brief.workspacePath.isEmpty
                     ? "Ask anything privately inside your Mac (zero internet)…"
@@ -1200,6 +1217,14 @@ struct WorkbenchView: View {
                         .font(.system(size: 11.5))
                         .foregroundStyle(GenkanPalette.nezumi)
                 }
+
+                Picker("Reasoning effort", selection: $model.reasoningEffort) {
+                    ForEach(ReasoningEffort.allCases, id: \.self) { level in
+                        Text(level.label).tag(level)
+                    }
+                }
+                .controlSize(.small)
+                .disabled(model.locked)
 
                 // Plain-English RAM & Model Card
                 VStack(alignment: .leading, spacing: 8) {

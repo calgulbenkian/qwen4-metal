@@ -260,44 +260,59 @@ actor EngineSupervisor {
         _ = try await request(.unload, [:])
     }
 
-    private struct ChatResponse: Decodable {
+    struct ChatResponse: Decodable {
         struct Choice: Decodable {
-            struct Message: Decodable { let content: String }
+            struct Message: Decodable {
+                let content: String
+                let reasoningContent: String?
+            }
             let message: Message
         }
         let choices: [Choice]
     }
 
-    func ask(_ prompt: String) async throws -> String {
-        try await complete(messages: [["role": "user", "content": prompt]], maxTokens: 1024, temperature: 0)
+    typealias ChatTurn = (role: String, content: String, reasoning: String?)
+
+    static func chatPayload(messages: [ChatTurn], reasoningEffort: ReasoningEffort) -> [String: Any] {
+        let turns = messages.map { turn in
+            var message = ["role": turn.role, "content": turn.content]
+            if turn.role == "assistant" { message["reasoning_content"] = turn.reasoning }
+            return message
+        }
+        return ["messages": turns, "stream": false, "reasoning_effort": reasoningEffort.rawValue,
+                "max_tokens": reasoningEffort.maxTokens, "temperature": 0.7, "top_p": 0.95, "min_p": 0.08, "top_k": 0]
     }
 
-    func chat(messages: [(role: String, content: String)]) async throws -> String {
-        let payload = messages.map { ["role": $0.role, "content": $0.content] }
-        return try await complete(messages: payload, maxTokens: 1024, temperature: 0.2)
+    func ask(_ prompt: String) async throws -> String {
+        try await complete(["messages": [["role": "user", "content": prompt]], "stream": false,
+                            "reasoning_effort": "off", "max_tokens": 1024, "temperature": 0]).content
+    }
+
+    func chat(messages: [ChatTurn], reasoningEffort: ReasoningEffort) async throws -> ChatResponse.Choice.Message {
+        try await complete(Self.chatPayload(messages: messages, reasoningEffort: reasoningEffort))
     }
 
     func wake() async throws {
-        _ = try await complete(messages: [["role": "user", "content": "."]], maxTokens: 1, temperature: 0)
+        _ = try await complete(["messages": [["role": "user", "content": "."]], "stream": false,
+                                "reasoning_effort": "off", "max_tokens": 1, "temperature": 0])
     }
 
-    private func complete(messages: [[String: String]], maxTokens: Int, temperature: Double) async throws -> String {
+    private func complete(_ payload: [String: Any]) async throws -> ChatResponse.Choice.Message {
         guard !generating, agent == nil else { throw FailureBanner.busy }
         generating = true
         let current = session
         defer { if current === session { generating = false } }
         let bytes: Data
         do {
-            bytes = try await request(.chat, ["messages": messages, "stream": false, "think": false,
-                                              "max_tokens": maxTokens, "temperature": temperature])
+            bytes = try await request(.chat, payload)
         } catch {
             await stopActiveGeneration(expectedSession: current)
             throw error
         }
-        guard let reply = try JSONDecoder().decode(ChatResponse.self, from: bytes).choices.first else {
+        guard let reply = try JSONDecoder.wire.decode(ChatResponse.self, from: bytes).choices.first else {
             throw FailureBanner.invalid
         }
-        return reply.message.content
+        return reply.message
     }
 
     func waitUntilIdle(timeoutSeconds: Double = 5.0) async {

@@ -412,8 +412,8 @@ public:
         std::string text;
     };
 
-    explicit ToolStreamer(bool started_inside_think)
-        : in_think_(started_inside_think), maybe_open_think_(!started_inside_think) {}
+    ToolStreamer(bool started_inside_think, bool tools)
+        : tools_(tools), in_think_(started_inside_think), maybe_open_think_(!started_inside_think) {}
 
     void push(std::string_view piece, std::vector<Delta>* out) {
         pending_.append(piece);
@@ -508,6 +508,11 @@ private:
                 if (pending_.empty()) return;
                 body_lead_ = false;
             }
+            if (!tools_) {
+                emit(false, pending_, out);
+                pending_.clear();
+                return;
+            }
             const size_t a = pending_.find(kCall);
             if (a != std::string::npos) {
                 emit(false, std::string_view(pending_).substr(0, a), out);
@@ -524,6 +529,7 @@ private:
         }
     }
 
+    bool tools_;
     bool in_think_ = false;
     bool maybe_open_think_ = false;
     bool body_lead_ = false;
@@ -545,7 +551,6 @@ struct Prefill {
 struct ToolRequest {
     std::vector<ToolDef> tools;   // as declared
     std::vector<ToolDef> active;  // offered to the template (after tool_choice)
-    bool tool_syntax = false;     // tools active, or tool messages / tool calls in the history
 };
 
 // Parses OpenAI "tools" + "tool_choice" (fails closed with a client message).
@@ -1321,6 +1326,7 @@ struct Server::Impl {
         Value v = Value::object();
         v.set("ok", true);
         v.set("loaded", s_loaded.load());
+        v.set("reasoning_effort", reasoning_effort_name(opt.reasoning_effort));
         const uint64_t active = active_gen_id.load();
         v.set("busy", active != 0);
         v.set("generation_id", active);
@@ -1566,33 +1572,49 @@ struct Server::Impl {
         log(buf);
     }
 
-    bool encode_text(const std::string& text, std::vector<int32_t>* ids, std::string* err) {
-        ids->clear();
-        return tok->encode(text, ids, err, true);
+    // Any explicit request controls override the server default as a group.
+    bool chat_options(const Value& body, ChatFormatOptions* fmt, std::string* err) const {
+        std::optional<bool> enabled;
+        for (const char* key : {"think", "enable_thinking"}) {
+            if (const auto* v = body.find(key); v && !v->is_null()) {
+                if (!v->is_bool()) {
+                    *err = std::string(key) + " must be a boolean";
+                    return false;
+                }
+                if (enabled && *enabled != v->as_bool()) {
+                    *err = "conflict thinking settings: think and enable_thinking disagree";
+                    return false;
+                }
+                enabled = v->as_bool();
+            }
+        }
+        auto effort = ReasoningEffort::Unspecified;
+        if (const auto* v = body.find("reasoning_effort"); v && !v->is_null()) {
+            if (!v->is_string() || !parse_reasoning_effort(v->as_string(), &effort)) {
+                *err = "reasoning_effort must be off, low, high or xhigh";
+                return false;
+            }
+        } else if (!enabled) {
+            effort = opt.reasoning_effort;
+        }
+        return opt_bool(body, "preserve_thinking", &fmt->preserve_thinking, err) &&
+               resolve_reasoning_effort(enabled, effort, &fmt->reasoning_effort, err);
     }
 
-    bool encode_fresh(const std::string& system, const std::string& msg, bool think, std::vector<int32_t>* ids,
-                      std::string* err) {
+    bool encode_fresh(const std::string& system, const std::string& msg, const ChatFormatOptions& fmt,
+                      std::vector<int32_t>* ids, std::string* err) {
         std::vector<ChatMessage> msgs;
         if (!system.empty()) msgs.push_back({"system", system});
         msgs.push_back({"user", msg});
-        std::string text;
-        return format_chat(msgs, think, &text, err) && encode_text(text, ids, err);
+        std::vector<EncodeSegment> segs;
+        return format_chat_segments(msgs, {}, fmt, &segs, err) && encode_chat_segments(*tok, segs, ids, err);
     }
 
-    // Close the previous assistant turn, then append the new user turn
-    // (identical to the CLI --chat continuation).
-    bool encode_continue(const std::string& msg, bool think, std::vector<int32_t>* ids, std::string* err) {
-        ids->clear();
-        if (conv.last >= 0) ids->push_back(conv.last);
-        std::string text;
-        if (conv.last < 0 || conv.last != im_end) text = "<|im_end|>";
-        std::string turn;
-        if (!format_chat({{"user", msg}}, think, &turn, err)) return false;
-        text += "\n" + turn;
-        std::vector<int32_t> more;
-        if (!encode_text(text, &more, err)) return false;
-        ids->insert(ids->end(), more.begin(), more.end());
+    bool encode_continue(const std::string& msg, ReasoningEffort effort, std::vector<int32_t>* ids, std::string* err) {
+        std::vector<EncodeSegment> segs;
+        if (!format_chat_turn_continuation_segments(msg, effort, conv.last < 0 || conv.last != im_end, &segs, err) ||
+            !encode_chat_segments(*tok, segs, ids, err)) return false;
+        if (conv.last >= 0) ids->insert(ids->begin(), conv.last);
         return true;
     }
 
@@ -1606,10 +1628,11 @@ struct Server::Impl {
             if (!s->is_string()) return send_error(fd, 400, "'system' must be a string");
             system = s->as_string();
         }
-        bool think = opt.think, reset = false;
+        ChatFormatOptions fmt;
+        bool reset = false;
         uint64_t max_tokens = opt.max_tokens;
         SamplerParams sp;
-        if (!opt_bool(body, "think", &think, &err) || !opt_bool(body, "reset", &reset, &err) ||
+        if (!chat_options(body, &fmt, &err) || !opt_bool(body, "reset", &reset, &err) ||
             !opt_u64(body, "max_tokens", 1u << 24, &max_tokens, &err) || !parse_sampling(body, opt.sampling, &sp, &err)) {
             return send_error(fd, 400, err);
         }
@@ -1631,7 +1654,8 @@ struct Server::Impl {
             conv.system = system;
         }
         std::vector<int32_t> ids;
-        if (!(conv.fresh ? encode_fresh(system, message, think, &ids, &err) : encode_continue(message, think, &ids, &err))) {
+        if (!(conv.fresh ? encode_fresh(system, message, fmt, &ids, &err)
+                         : encode_continue(message, fmt.reasoning_effort, &ids, &err))) {
             return send_error(fd, 400, "encode failed: " + err);
         }
         bool auto_reset = false;
@@ -1642,7 +1666,7 @@ struct Server::Impl {
                 conv.system = system;
                 auto_reset = true;
                 log("chat: context full; conversation reset and turn retried");
-                if (!encode_fresh(system, message, think, &ids, &err)) return send_error(fd, 400, "encode failed: " + err);
+                if (!encode_fresh(system, message, fmt, &ids, &err)) return send_error(fd, 400, "encode failed: " + err);
             }
             if (ids.size() + 1 > eng.max_ctx()) {
                 update_snapshot();
@@ -1725,11 +1749,22 @@ struct Server::Impl {
             return false;
         }
         const std::string& r = role->as_string();
-        if (r != "system" && r != "user" && r != "assistant" && r != "tool") {
-            *err = "message role must be system, user, assistant or tool";
+        if (r != "system" && r != "developer" && r != "user" && r != "assistant" && r != "tool") {
+            *err = "message role must be system, developer, user, assistant or tool";
             return false;
         }
-        m->role = r;
+        m->role = r == "developer" ? "system" : r;
+        if (r == "assistant") {
+            const auto* reasoning = mv.find("reasoning_content");
+            if (!reasoning) reasoning = mv.find("reasoning");
+            if (reasoning && !reasoning->is_null()) {
+                if (!reasoning->is_string()) {
+                    *err = "assistant reasoning must be a string";
+                    return false;
+                }
+                m->reasoning_content = reasoning->as_string();
+            }
+        }
         if (const Value* tcs = mv.find("tool_calls"); tcs && !tcs->is_null()) {
             if (r != "assistant") {
                 *err = "'tool_calls' is only valid on assistant messages";
@@ -1761,13 +1796,8 @@ struct Server::Impl {
                 if (!args || args->is_null()) {
                     call.arguments = "{}";
                 } else if (args->is_string()) {
-                    Value parsed;
-                    if (!json::parse(args->as_string(), &parsed, nullptr)) {
-                        *err = "tool call 'arguments' must be a JSON string";
-                        return false;
-                    }
-                    call.arguments = args->as_string();
-                } else if (args->is_object()) {
+                    call.arguments = args->as_string();  // formatter validates objects and arrays
+                } else if (args->is_object() || args->is_array()) {
                     call.arguments = json::serialize(*args);
                 } else {
                     *err = "tool call 'arguments' must be a JSON string";
@@ -1787,7 +1817,7 @@ struct Server::Impl {
                     *err = "only text content parts are supported";
                     return false;
                 }
-                m->content += pt->as_string();
+                m->content_parts.push_back(pt->as_string());
             }
         } else if ((!content || content->is_null()) && !m->tool_calls.empty()) {
             m->content.clear();  // assistant tool-call turn without text
@@ -1796,54 +1826,34 @@ struct Server::Impl {
             return false;
         }
         if (r == "tool") {
-            for (const char* key : {"tool_call_id", "name"}) {
+            for (const char* key : {mv.find("tool_call_id") ? "tool_call_id" : "id", "name"}) {
                 if (const Value* v = mv.find(key); v && !v->is_null()) {
                     if (!v->is_string()) {
                         *err = std::string("tool message '") + key + "' must be a string";
                         return false;
                     }
-                    (key[0] == 't' ? m->tool_call_id : m->name) = v->as_string();
+                    (key[0] == 'n' ? m->name : m->tool_call_id) = v->as_string();
                 }
             }
         }
         return true;
     }
 
-    // gen_mu held. Token count of the leading system (+ tools) block of the
-    // prompt `text` / `ids`, or 0 when there is none or it is not an exact
-    // token prefix of ids.
-    size_t leading_system_tokens(const std::vector<ChatMessage>& msgs, const ToolRequest& tr, bool think,
-                                 const std::string& text, const std::vector<int32_t>& ids) {
-        const bool lead_sys = !msgs.empty() && msgs[0].role == "system";
-        if (!lead_sys && tr.active.empty()) return 0;
-        std::vector<ChatMessage> head;
-        if (lead_sys) head.push_back(msgs[0]);
-        std::string sys_text, e;
-        const bool ok = tr.tool_syntax ? format_chat_with_tools(head, tr.active, think, &sys_text, &e, false)
-                                       : format_chat(head, think, &sys_text, &e, false);
-        if (!ok || sys_text.empty() || text.compare(0, sys_text.size(), sys_text) != 0) return 0;
-        std::vector<int32_t> sys_ids;
-        if (!encode_text(sys_text, &sys_ids, &e) || sys_ids.size() > ids.size() ||
-            !std::equal(sys_ids.begin(), sys_ids.end(), ids.begin())) {
-            return 0;
+    // Only trusted role headers delimit checkpoints. Use cumulative token
+    // offsets from the same encode pass as inference, including the tools.
+    static size_t leading_system_tokens(const std::vector<EncodeSegment>& segs, const std::vector<size_t>& ends) {
+        for (size_t i = 1; i < segs.size(); ++i) {
+            if (segs[i].allow_special && segs[i].text.starts_with("<|im_start|>") &&
+                segs[i].text != "<|im_start|>system\n") return ends[i - 1];
         }
-        return sys_ids.size();
+        return 0;
     }
 
-    // gen_mu held. Token count of the prompt before the assistant generation
-    // header (<|im_start|>assistant\n...), or 0 if not an exact token prefix.
-    size_t prompt_body_tokens(const std::vector<ChatMessage>& msgs, const ToolRequest& tr, bool think,
-                              const std::string& text, const std::vector<int32_t>& ids) {
-        std::string body_text, e;
-        const bool ok = tr.tool_syntax ? format_chat_with_tools(msgs, tr.active, think, &body_text, &e, false)
-                                       : format_chat(msgs, think, &body_text, &e, false);
-        if (!ok || body_text.empty() || text.compare(0, body_text.size(), body_text) != 0) return 0;
-        std::vector<int32_t> body_ids;
-        if (!encode_text(body_text, &body_ids, &e) || body_ids.size() >= ids.size() ||
-            !std::equal(body_ids.begin(), body_ids.end(), ids.begin())) {
-            return 0;
+    static size_t prompt_body_tokens(const std::vector<EncodeSegment>& segs, const std::vector<size_t>& ends) {
+        for (size_t i = segs.size(); i > 1; --i) {
+            if (segs[i - 1].allow_special && segs[i - 1].text == "<|im_start|>assistant\n") return ends[i - 2];
         }
-        return body_ids.size();
+        return 0;
     }
 
     bool snapshot_fits(const char* what, uint64_t cap, SnapshotStats& stats, std::string* reason = nullptr) {
@@ -1867,18 +1877,17 @@ struct Server::Impl {
     // equals a fresh prefill of the whole prompt), with exact-prefix KV / GDN
     // reuse underneath.
     struct CompletionInput {
-        std::vector<ChatMessage> msgs;
-        ToolRequest tr;
-        bool stream = false, think = false, include_usage = false;
+        bool stream = false, tools_mode = false, include_usage = false;
+        ChatFormatOptions fmt;
         uint64_t max_tokens = 0;
         SamplerParams sp;
-        std::string text;
+        std::vector<EncodeSegment> segs;
     };
 
-    // Token counting and generation must render exactly the same bytes.
     bool render_completion(const Value& body, CompletionInput& input, std::string& err) {
-        auto& [msgs, tr, stream, think, include_usage, max_tokens, sp, text] = input;
-        think = opt.think;
+        auto& [stream, tools_mode, include_usage, fmt, max_tokens, sp, segs] = input;
+        std::vector<ChatMessage> msgs;
+        ToolRequest tr;
         max_tokens = opt.max_tokens;
         auto invalid = [&](const std::string& reason) {
             err = reason;
@@ -1914,9 +1923,8 @@ struct Server::Impl {
         }
         if (remaining) return invalid("missing tool response");
         if (!parse_tools(body, &tr, &err)) return false;
-        tr.tool_syntax = !tr.active.empty();
-        for (const ChatMessage& m : msgs) tr.tool_syntax = tr.tool_syntax || m.role == "tool" || !m.tool_calls.empty();
-        if (!opt_bool(body, "stream", &stream, &err) || !opt_bool(body, "think", &think, &err) ||
+        tools_mode = !tr.active.empty();
+        if (!opt_bool(body, "stream", &stream, &err) || !chat_options(body, &fmt, &err) ||
             !opt_u64(body, "max_tokens", 1u << 24, &max_tokens, &err) || !parse_sampling(body, opt.sampling, &sp, &err)) {
             return false;
         }
@@ -1926,8 +1934,7 @@ struct Server::Impl {
             }
         }
 
-        return tr.tool_syntax ? format_chat_with_tools(msgs, tr.active, think, &text, &err)
-                              : format_chat(msgs, think, &text, &err);
+        return format_chat_segments(msgs, tr.active, fmt, &segs, &err);
     }
 
     void api_tokenize(int fd, const Value& body) {
@@ -1937,7 +1944,8 @@ struct Server::Impl {
             if (!raw->is_string() || body.find("messages") || body.find("tools")) {
                 return send_error(fd, 400, "expected text or messages");
             }
-            input.text = raw->as_string();
+            if (!chat_options(body, &input.fmt, &err)) return send_error(fd, 400, err);
+            input.segs.push_back({raw->as_string(), true});  // explicit raw text, like CLI --raw
         } else if (!render_completion(body, input, err)) {
             return send_error(fd, 400, err);
         }
@@ -1952,7 +1960,7 @@ struct Server::Impl {
             tok = std::move(t);
         }
         std::vector<int32_t> ids;
-        if (!encode_text(input.text, &ids, &err)) return send_error(fd, 400, "encode failed: " + err);
+        if (!encode_chat_segments(*tok, input.segs, &ids, &err)) return send_error(fd, 400, "encode failed: " + err);
         const uint32_t n = static_cast<uint32_t>(ids.size());
         const uint64_t est = eng.estimate_snapshot_bytes(n), cap = opt.turn_snap_max_host_bytes;
         g.unlock();
@@ -1971,14 +1979,15 @@ struct Server::Impl {
         std::string err;
         CompletionInput input;
         if (!render_completion(body, input, err)) return send_error(fd, 400, err);
-        const auto& [msgs, tr, stream, think, include_usage, max_tokens, sp, text] = input;
-        const bool tools_mode = !tr.active.empty();
+        const auto& [stream, tools_mode, include_usage, fmt, max_tokens, sp, segs] = input;
+        const bool think = fmt.reasoning_effort != ReasoningEffort::Off;
         std::unique_lock<std::mutex> g(gen_mu, std::try_to_lock);
         if (!g.owns_lock()) return send_error(fd, 409, "a generation is already in progress");
         BusyScope busy(*this);
         if (!eng.loaded() && !ensure_loaded(&err)) return send_error(fd, 503, "model load refused: " + err);
         std::vector<int32_t> ids;
-        if (!encode_text(text, &ids, &err)) return send_error(fd, 400, "encode failed: " + err);
+        std::vector<size_t> ends;
+        if (!encode_chat_segments(*tok, segs, &ids, &err, &ends)) return send_error(fd, 400, "encode failed: " + err);
         if (ids.empty() || ids.size() + 1 > eng.max_ctx()) {
             return send_error(fd, 400, "prompt (" + std::to_string(ids.size()) + " tokens) exceeds max_ctx (" +
                                            std::to_string(eng.max_ctx()) + ")");
@@ -1992,7 +2001,7 @@ struct Server::Impl {
         std::string snapshot_status = "full_prefill", turn_reason = "ineligible";
         bool turn_saved = false;
         size_t sys_split = 0;
-        const size_t turn_end = prompt_body_tokens(msgs, tr, think, text, ids);
+        const size_t turn_end = prompt_body_tokens(segs, ends);
         if (!live_ids.empty() && eng.n_past() == live_ids.size() && ids.size() > live_ids.size() &&
             std::equal(live_ids.begin(), live_ids.end(), ids.begin())) {
             snapshot_status = "live_extend";
@@ -2029,7 +2038,7 @@ struct Server::Impl {
             }
             if (pf.skip == 0) {
                 if (!eng.reset_state(&err)) return send_error(fd, 500, "reset failed: " + err);
-                const size_t sys = leading_system_tokens(msgs, tr, think, text, ids);
+                const size_t sys = leading_system_tokens(segs, ends);
                 if (sys >= kPrefixMinTokens && sys <= kPrefixMaxTokens && sys < ids.size()) {
                     sys_split = sys;
                     pf.splits.emplace_back(sys, [this, &ids, sys] {
@@ -2129,7 +2138,7 @@ struct Server::Impl {
             if (!alive) return;
         }
         GenResult res;
-        ToolStreamer splitter(think);
+        ToolStreamer splitter(think, tools_mode);
         std::vector<ToolStreamer::Delta> deltas;
         auto send_deltas = [&]() {
             for (const ToolStreamer::Delta& dl : deltas) {
@@ -2147,7 +2156,7 @@ struct Server::Impl {
                 return true;
             }
             if (!alive) return false;
-            if (tools_mode) {
+            if (tools_mode || think) {
                 splitter.push(piece, &deltas);
                 return send_deltas();
             }
@@ -2195,7 +2204,7 @@ struct Server::Impl {
         usage.set("prompt_tokens_details", details);
         if (stream) {
             if (!alive) return;
-            if (tools_mode) {
+            if (tools_mode || think) {
                 if (splitter.buffering()) {
                     std::vector<ToolCall> calls;
                     const std::string rest = parse_calls ? trim_blank_lines(extract_tool_calls(splitter.tail(), &calls))
@@ -2237,9 +2246,9 @@ struct Server::Impl {
         }
         Value msg = Value::object();
         msg.set("role", "assistant");
-        if (parse_calls) {
+        if (parse_calls || (!tools_mode && think)) {
             const ParsedAssistantOutput po = parse_assistant_output(content, think);
-            if (!po.tool_calls.empty()) {
+            if (parse_calls && !po.tool_calls.empty()) {
                 msg.set("content", po.content.empty() ? Value(nullptr) : Value(po.content));
                 if (!po.reasoning.empty()) msg.set("reasoning_content", po.reasoning);
                 Value calls = Value::array();
@@ -2247,7 +2256,7 @@ struct Server::Impl {
                 msg.set("tool_calls", calls);
                 finish = "tool_calls";
             } else {
-                msg.set("content", po.content);
+                msg.set("content", tools_mode ? po.content : trim_blank_lines(po.body));
                 if (!po.reasoning.empty()) msg.set("reasoning_content", po.reasoning);
             }
         } else {
@@ -2307,6 +2316,7 @@ struct Server::Impl {
             *err = "server: already started";
             return false;
         }
+        if (!resolve_reasoning_effort(opt.think, opt.reasoning_effort, &opt.reasoning_effort, err)) return false;
         started = true;
         start_ts.store(static_cast<uint64_t>(std::time(nullptr)));
         if (opt.ready_fd >= 0 && ::fcntl(opt.ready_fd, F_GETFD) < 0) {

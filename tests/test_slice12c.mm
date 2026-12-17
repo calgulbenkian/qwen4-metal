@@ -31,7 +31,7 @@ void counting() {
     std::string err;
     auto opt = s7_opts(g_unmerged_path, 1024);
     opt.lazy_load = true;
-    opt.engine.max_ubatch = 128;
+    opt.engine.max_ubatch = 192;
     opt.turn_snap_max_host_bytes = 1;
     std::atomic<int> steps{0};
     opt.on_prefill_step = [&] { ++steps; };
@@ -78,7 +78,7 @@ void counting() {
     CHECK(post("/v1/chat/completions", R"({"messages":[{"role":"user","content":"hello"}]})").status == 200);
     CHECK(post("/api/tokenize", tools).status == 200);
     const std::string extension =
-        R"({"messages":[{"role":"user","content":"hello"},{"role":"assistant","content":"<think>\n\n</think>\n\nz",)"
+        R"({"messages":[{"role":"user","content":"hello"},{"role":"assistant","content":"z",)"
         R"("tool_calls":[{"type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","content":"ok"}]})";
     r = post("/v1/chat/completions", extension);
     CHECK_MSG(jstr(jpath(r.json, {"usage", "prompt_tokens_details", "snapshot_status"})) == "live_extend", r.body);

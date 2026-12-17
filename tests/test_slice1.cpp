@@ -1976,17 +1976,17 @@ static void test_chat_format() {
     std::string out, err;
     const std::vector<ChatMessage> msgs = {{"system", "You are Cal."}, {"user", "hi"}};
     CHECK(format_chat(msgs, true, &out, &err));
-    CHECK(out ==
-          "<|im_start|>system\nYou are Cal.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n");
+    const std::string turns = "<|im_start|>system\nYou are Cal.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n"
+                              "<|im_start|>assistant\n<think>";
+    const std::string high = "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n";
+    CHECK(out == high + turns);
     CHECK(format_chat(msgs, false, &out, &err));
-    CHECK(out == "<|im_start|>system\nYou are Cal.<|im_end|>\n<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n"
-                 "<think>\n\n</think>\n\n");
-    // Earlier assistant reasoning is dropped; the final turn's content is kept verbatim.
+    CHECK(out == "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n" + turns + "</think>");
     const std::vector<ChatMessage> multi = {
-        {"user", "q1"}, {"assistant", "<think>\nr1\n</think>\n\na1"}, {"user", "q2"}, {"assistant", "<think>r2</think>a2"}};
+        {"user", "q1"}, {"assistant", "a1", {}, {}, {}, "r1"}, {"user", "q2"}, {"assistant", "a2", {}, {}, {}, "r2"}};
     CHECK(format_chat(multi, true, &out, &err, false));
-    CHECK(out == "<|im_start|>user\nq1<|im_end|>\n<|im_start|>assistant\na1<|im_end|>\n<|im_start|>user\nq2<|im_end|>\n"
-                 "<|im_start|>assistant\n<think>r2</think>a2<|im_end|>\n");
+    CHECK(out == high + "<|im_start|>user\nq1<|im_end|>\n<|im_start|>assistant\n<think>r1</think>a1<|im_end|>\n"
+                        "<|im_start|>user\nq2<|im_end|>\n<|im_start|>assistant\n<think>r2</think>a2<|im_end|>\n");
     CHECK(!format_chat({{"tool", "x"}}, true, &out, &err) && err.find("role") != std::string::npos);
     // The formatted prompt tokenizes with atomic control tokens.
     Tokenizer tok;
@@ -1995,8 +1995,8 @@ static void test_chat_format() {
     std::vector<int32_t> ids;
     CHECK(format_chat({{"user", "hello"}}, false, &out, &err) && tok.encode(out, &ids, &err));
     CHECK(!ids.empty() && ids.front() == v.id("<|im_start|>"));
-    CHECK(std::count(ids.begin(), ids.end(), v.id("<|im_start|>")) == 2 &&
-          std::count(ids.begin(), ids.end(), v.id("<|im_end|>")) == 1 &&
+    CHECK(std::count(ids.begin(), ids.end(), v.id("<|im_start|>")) == 3 &&
+          std::count(ids.begin(), ids.end(), v.id("<|im_end|>")) == 2 &&
           std::count(ids.begin(), ids.end(), v.id("<think>")) == 1 &&
           std::count(ids.begin(), ids.end(), v.id("</think>")) == 1);
     std::string back;

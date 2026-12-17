@@ -542,7 +542,7 @@ void telemetry() {
                 CHECK(jnum(h.find(key + "_bytes")) > 0 && jnum(h.find(key + "_tokens")) >= 64);
             }
             ask(one, "full_prefill", "ineligible");
-            ask(one + R"(,{"role":"assistant","content":"<think>\n\n</think>\n\nz","tool_calls":[{"type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","content":"ok"})",
+            ask(one + R"(,{"role":"assistant","content":"z","tool_calls":[{"type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","content":"ok"})",
                 "live_extend", "none");
         }
         CHECK(s7_http(port, "POST", "/api/unload", "{}").status == 200);

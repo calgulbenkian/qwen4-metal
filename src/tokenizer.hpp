@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -113,40 +114,46 @@ struct ToolDef {
 // The trailing members are defaulted, so every existing {role, content}
 // initializer keeps compiling (and meaning) exactly what it did.
 struct ChatMessage {
-    std::string role;                      // "system" | "user" | "assistant" | "tool"
+    std::string role;                      // "system" | "developer" | "user" | "assistant" | "tool"
     std::string content;
     std::string tool_call_id = {};         // optional (role == "tool")
     std::string name = {};                 // optional (role == "tool")
     std::vector<ToolCall> tool_calls = {};  // optional (role == "assistant")
+    std::string reasoning_content = {};
+    std::vector<std::string> content_parts = {};  // preserve text-part BPE boundaries when supplied
 };
 
-// Qwen4 ChatML:
-//   <|im_start|>{role}\n{content}<|im_end|>\n ...
-// Assistant turns before the last user turn have their reasoning removed
-// (text up to and including the last "</think>", then leading newlines).
-// With add_generation_prompt: "<|im_start|>assistant\n" followed by
-// "<think>\n" (enable_thinking) or "<think>\n\n</think>\n\n" (disabled).
-// Fails on an unknown role.
+enum class ReasoningEffort { Unspecified, Off, Low, High, XHigh };
+bool parse_reasoning_effort(std::string_view s, ReasoningEffort* out);
+std::string_view reasoning_effort_name(ReasoningEffort e);
+bool resolve_reasoning_effort(std::optional<bool> enable_thinking, ReasoningEffort reasoning_effort,
+                              ReasoningEffort* effective, std::string* err);
+
+struct EncodeSegment {
+    std::string text;
+    bool allow_special = false;
+    bool operator==(const EncodeSegment&) const = default;
+};
+
+struct ChatFormatOptions {
+    std::optional<bool> enable_thinking;
+    ReasoningEffort reasoning_effort = ReasoningEffort::Unspecified;
+    bool add_generation_prompt = true;
+    bool preserve_thinking = true;
+};
+
+bool format_chat_segments(const std::vector<ChatMessage>& messages, const std::vector<ToolDef>& tools,
+                          const ChatFormatOptions& opt, std::vector<EncodeSegment>* out, std::string* err);
+bool format_chat_turn_continuation_segments(std::string_view user_message, ReasoningEffort effective_effort,
+                                            bool prepend_im_end, std::vector<EncodeSegment>* out, std::string* err);
+// Optional cumulative offsets let cache checkpoints use the actual encoded prefix.
+bool encode_chat_segments(const Tokenizer& tok, const std::vector<EncodeSegment>& segs,
+                          std::vector<int32_t>* ids, std::string* err, std::vector<size_t>* ends = nullptr);
+
+// Display helpers only. Inference must preserve each segment's allow_special flag.
 bool format_chat(const std::vector<ChatMessage>& messages, bool enable_thinking, std::string* out, std::string* err,
                  bool add_generation_prompt = true);
 
-// Qwen ChatML with OpenAI tool calling (Qwen's official tool template):
-//  * Non-empty `tools`: the system block opens with messages[0].content +
-//    "\n\n" when messages[0] is a system message (which is then not
-//    rendered again), followed by the "# Tools" specification listing one
-//    {"type":"function","function":{"name","description","parameters"}}
-//    JSON object per line inside <tools></tools>. Without a leading system
-//    message the system block holds the specification alone.
-//  * Assistant messages render their content (reasoning stripped before the
-//    last user turn, exactly as format_chat) followed by one
-//    "<tool_call>\n{"name": "...", "arguments": {...}}\n</tool_call>" per
-//    tool call ("\n"-separated; a leading "\n" when the content is non-empty).
-//  * Consecutive "tool" messages merge into one <|im_start|>user turn of
-//    "\n<tool_response>\n{content}\n</tool_response>" blocks.
-//  * Unknown roles, an empty tool name, tool parameters that are not a JSON
-//    object, and tool-call arguments that are not valid JSON fail closed.
-// With no tools and no tool messages / tool calls the output is identical
-// to format_chat().
 bool format_chat_with_tools(const std::vector<ChatMessage>& messages, const std::vector<ToolDef>& tools,
                             bool enable_thinking, std::string* out, std::string* err,
                             bool add_generation_prompt = true);

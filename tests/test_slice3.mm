@@ -1407,9 +1407,13 @@ struct SynthModel {
     }
     void vec(const std::string& name, size_t n, float lo, float hi, Rng& r) { v[name] = rand_f32(r, n, lo, hi); }
 
-    void init(uint64_t seed) {
+    void init(uint64_t seed, bool tool_tokens = false) {
         using namespace synth;
         vocab = make_vocab();
+        if (tool_tokens) {
+            vocab.tokens.insert(vocab.tokens.end(), {"<tool_call>", "</tool_call>"});
+            vocab.types.insert(vocab.types.end(), {4, 4});
+        }
         n_vocab = static_cast<uint32_t>(vocab.tokens.size());
         eos = vocab.id("<|endoftext|>");
         Rng r(seed);
@@ -2423,7 +2427,7 @@ static int run_cmd(const std::string& cmd, std::string* out, std::string* errout
 static std::string greedy_text(const std::string& path, const std::string& prompt_text, uint32_t max_tokens) {
     Qwen4Engine eng;
     std::string err;
-    if (!load_engine(eng, path, &err, 256, 64)) return "<load failed: " + err + ">";
+    if (!load_engine(eng, path, &err, 256, 160)) return "<load failed: " + err + ">";
     Tokenizer tok;
     if (!tok.load(eng.model(), &err)) return "<tok failed>";
     std::vector<int32_t> ids;
@@ -2449,7 +2453,7 @@ static void test_cli() {
     if (g_bin.empty()) return;
     ensure_synth_files();
     const std::string bin = "'" + g_bin + "'";
-    const std::string model = " --model '" + g_merged_path + "' --max-ctx 64";
+    const std::string model = " --model '" + g_merged_path + "' --max-ctx 160";
     std::string out, eout;
     // --prompt --raw greedy.
     int rc = run_cmd(bin + model + " --prompt 'hello world' --raw --temp 0 --max-tokens 6", &out, &eout);
@@ -2497,7 +2501,7 @@ static void test_cli() {
     std::string turn1_txt, turn2_txt;
     format_chat({{"user", "hello world"}}, false, &turn1_txt, nullptr);
     format_chat({{"user", "hello"}}, false, &turn2_txt, nullptr);
-    rc = run_cmd(bin + " --model '" + g_merged_path + "' --max-ctx 40 --chat --temp 0 --max-tokens 4 --no-think < '" +
+    rc = run_cmd(bin + " --model '" + g_merged_path + "' --max-ctx 80 --chat --temp 0 --max-tokens 4 --no-think < '" +
                      in_full + "'",
                  &out, &eout);
     CHECK_MSG(rc == 0, eout);
