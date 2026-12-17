@@ -286,13 +286,27 @@ void http_protocol() {
     CHECK(chat_count_body(chat) == count(std::vector<ChatMessage>{{"user", tags}}, true));
     CHECK(format_chat_turn_continuation_segments(tags, Effort::Low, false, &segs, &err));
     CHECK(chat_count_body(chat) == encode(segs).size() + 1); // previous sampled im_end
-    // Changing reasoning_effort mid-conversation resets /api/chat so the effort system turn updates.
+    // A one-off think:false / effort:off turn (Continue / Handoff) preserves conversation
+    // context in place without resetting or overwriting the active low-effort prefix.
+    const std::string chat_off = "{\"message\":\"" + tags + "\",\"think\":false,\"reasoning_effort\":\"off\"}";
+    CHECK(format_chat_turn_continuation_segments(tags, Effort::Off, false, &segs, &err));
+    CHECK(chat_count_body(chat_off) == encode(segs).size() + 1);
+    CHECK(format_chat_turn_continuation_segments(tags, Effort::Low, false, &segs, &err));
+    CHECK(chat_count_body(chat) == encode(segs).size() + 1);
+    // Changing to a different non-off reasoning_effort resets /api/chat so the effort system turn updates.
     fmt.reasoning_effort = Effort::XHigh;
     fmt.preserve_thinking = true;
     const std::string chat_xhigh = "{\"message\":\"" + tags + "\",\"reasoning_effort\":\"xhigh\"}";
     CHECK(chat_count_body(chat_xhigh) == count(std::vector<ChatMessage>{{"user", tags}}, true));
     CHECK(format_chat_turn_continuation_segments(tags, Effort::XHigh, false, &segs, &err));
     CHECK(chat_count_body(chat_xhigh) == encode(segs).size() + 1);
+    // Starting fresh at off and then switching to high also resets so the effort system turn updates.
+    CHECK(post("/api/reset", "{}").status == 200);
+    fmt.reasoning_effort = Effort::Off;
+    CHECK(chat_count_body(chat_off) == count(std::vector<ChatMessage>{{"user", tags}}, true));
+    fmt.reasoning_effort = Effort::High;
+    const std::string chat_high = "{\"message\":\"" + tags + "\",\"reasoning_effort\":\"high\"}";
+    CHECK(chat_count_body(chat_high) == count(std::vector<ChatMessage>{{"user", tags}}, true));
     srv.stop();
     g_s7_force.set({});
 }

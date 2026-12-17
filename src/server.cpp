@@ -1649,7 +1649,14 @@ struct Server::Impl {
         invalidate_reuse(false);
         turn_snap.clear();
 
-        if (reset || conv.fresh || conv.system != system || conv.effort != fmt.reasoning_effort) {
+        // Switching to a different non-off effort requires rebuilding the
+        // leading "Reasoning effort is set to <level>." system turn. A turn
+        // with effort == Off (including Continue / Handoff) suppresses
+        // thinking in place via a closed <think></think> header without
+        // wiping the active conversation or overwriting conv.effort.
+        const bool effort_reset =
+            !conv.fresh && fmt.reasoning_effort != ReasoningEffort::Off && conv.effort != fmt.reasoning_effort;
+        if (reset || conv.fresh || conv.system != system || effort_reset) {
             if (!eng.reset_state(&err)) return send_error(fd, 500, "reset failed: " + err);
             conv = Conv();
             conv.system = system;
@@ -1717,10 +1724,10 @@ struct Server::Impl {
             return;
         }
         if (res.prefilled != 0) {
+            if (conv.fresh) conv.effort = fmt.reasoning_effort;
             conv.fresh = false;
             conv.last = res.last;
             conv.system = system;
-            conv.effort = fmt.reasoning_effort;
             if (spec.enabled()) {
                 conv.remember(ids);
                 conv.remember(res.fed_ids);
