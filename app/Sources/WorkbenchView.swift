@@ -478,14 +478,14 @@ struct WorkbenchView: View {
                         Text("text · UTF-8 readability").tag("text")
                         Text("python_syntax · Python syntax check").tag("python_syntax")
                     }
-                    .frame(maxWidth: .infinity)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     HStack(spacing: 12) {
                         Stepper("Turns: \(model.brief.budget.maxTurns)", value: $model.brief.budget.maxTurns, in: 1...24)
-                            .frame(maxWidth: .infinity)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         Stepper("Checks: \(model.brief.budget.maxCommands)", value: $model.brief.budget.maxCommands, in: 1...12)
-                            .frame(maxWidth: .infinity)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         Stepper("Timeout (s): \(model.brief.budget.timeoutSeconds)", value: $model.brief.budget.timeoutSeconds, in: 30...600, step: 30)
-                            .frame(maxWidth: .infinity)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .font(.system(size: 12))
 
@@ -1122,15 +1122,17 @@ struct WorkbenchView: View {
 
                     HStack(spacing: 6) {
                         if model.health?.loaded == true {
-                            Button("Rest Model") { model.restModel() }
-                                .buttonStyle(GenkanSecondaryButtonStyle())
-                                .frame(maxWidth: .infinity)
-                                .disabled(model.locked)
+                            Button { model.restModel() } label: {
+                                Text("Rest Model").frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(GenkanSecondaryButtonStyle())
+                            .disabled(model.locked)
                         } else if !model.configuration.model.isEmpty {
-                            Button(model.waking ? "Waking…" : "Wake Model") { model.wakeModel() }
-                                .buttonStyle(GenkanSecondaryButtonStyle())
-                                .frame(maxWidth: .infinity)
-                                .disabled(model.locked)
+                            Button { model.wakeModel() } label: {
+                                Text(model.waking ? "Waking…" : "Wake Model").frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(GenkanSecondaryButtonStyle())
+                            .disabled(model.locked)
                         }
                         Button("Choose…") { model.select(model: true) }
                             .buttonStyle(GenkanSecondaryButtonStyle())
